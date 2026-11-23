@@ -43,6 +43,10 @@ pub(crate) enum Command {
     /// of them (the oldest, or the one --prompt names) on the
     /// broker's session decision socket
     Decide(DecideArgs),
+    /// Pre-authorize one clipboard read (a paste) for one apse
+    /// instance: the next matching read by that instance goes through
+    /// without the broker's consent prompt (one-shot, TTL-bounded)
+    Arm(ArmArgs),
     /// Bridge the session bus to the per-instance D-Bus socket (a host
     /// sidecar wrapping xdg-dbus-proxy; the app's
     /// DBUS_SESSION_BUS_ADDRESS points at the public socket)
@@ -116,6 +120,21 @@ impl Cli {
             Command::Decide(d) => {
                 if let Some(s) = &d.decision {
                     apse::broker::parse_decision(s).map_err(|e| anyhow::anyhow!("{e}"))?;
+                }
+            }
+            Command::Arm(a) => {
+                if a.focus == (a.app_id.is_some() && a.instance_id.is_some()) {
+                    bail!(
+                        "exactly one of --focus or --app <app> --instance <inst> \
+                         is required: --focus targets the keyboard-focused window, \
+                         the explicit pair names an instance directly"
+                    );
+                }
+                if let Some(s) = &a.selection {
+                    match s.as_str() {
+                        "clipboard" | "primary" => {}
+                        other => bail!("--selection must be clipboard or primary (got {other:?})"),
+                    }
                 }
             }
             Command::Run(_) => {}
@@ -330,6 +349,42 @@ pub(crate) struct DecideArgs {
     pub(crate) prompt: Option<u32>,
 }
 
+/// Arguments of `apse arm`: pre-authorize one clipboard read for one
+/// apse instance (PLAN 6.5.8). The arm is sent to the broker over its
+/// main socket; the next matching `clipboard-read` from the named
+/// instance is answered `allow` without a prompt (one-shot, TTL-
+/// bounded — a second read falls back to the interactive prompt).
+#[derive(Args, Debug)]
+pub(crate) struct ArmArgs {
+    /// Target the keyboard-focused window (resolved through the
+    /// compositor's i3-IPC tree, by the node's pid — never its
+    /// app_id, which is the app's self-reported Wayland identity).
+    /// Mutually exclusive with the explicit `--app`/`--instance`
+    #[arg(long)]
+    pub(crate) focus: bool,
+    /// Application id of the target instance (with --instance)
+    #[arg(long, value_name = "APP")]
+    pub(crate) app_id: Option<String>,
+    /// Instance id of the target instance (with --app)
+    #[arg(long, value_name = "INSTANCE")]
+    pub(crate) instance_id: Option<String>,
+    /// Which selection the arm covers: clipboard or primary.
+    /// Omitted: the arm matches either
+    #[arg(long, value_name = "SELECTION")]
+    pub(crate) selection: Option<String>,
+    /// Which mime type the arm covers (for example text/plain).
+    /// Omitted: the arm matches any type
+    #[arg(long, value_name = "TYPE")]
+    pub(crate) mime: Option<String>,
+    /// How long the arm stays armed, in milliseconds (default 10000;
+    /// a stale arm is dropped, never consumed)
+    #[arg(long, value_name = "MS")]
+    pub(crate) ttl_millis: Option<u64>,
+    /// Path of the broker's socket (default `$XDG_RUNTIME_DIR/apse-broker`)
+    #[arg(long, env = "APSE_BROKER_SOCKET")]
+    pub(crate) broker_socket: Option<path::PathBuf>,
+}
+
 /// Arguments of `apse dbus-proxy`: a host sidecar wrapping
 /// `xdg-dbus-proxy` that bridges the session bus to the per-instance
 /// public D-Bus socket the sandboxed app points at.
@@ -460,7 +515,7 @@ impl TypedValueParser for NonEmpty {
 
 #[cfg(test)]
 mod tests {
-    use super::{BrokerArgs, Cli, Command, DecideArgs, WaylandArgs};
+    use super::{ArmArgs, BrokerArgs, Cli, Command, DecideArgs, WaylandArgs};
     use crate::testutil::{with_env, without_apse_env};
     use clap::Parser;
     use clap::error::ErrorKind;
@@ -486,6 +541,14 @@ mod tests {
         Ok(match cli.command {
             Command::Decide(args) => args,
             _ => unreachable!("parse_decide must only parse the decide subcommand"),
+        })
+    }
+
+    fn parse_arm(argv: &[&str]) -> Result<ArmArgs, clap::Error> {
+        let cli = Cli::try_parse_from(argv)?;
+        Ok(match cli.command {
+            Command::Arm(args) => args,
+            _ => unreachable!("parse_arm must only parse the arm subcommand"),
         })
     }
 
@@ -1235,6 +1298,102 @@ mod tests {
             let args =
                 parse_decide(&["apse", "decide", "--prompt", "3"]).expect("--prompt must parse");
             assert_eq!(args.prompt, Some(3));
+        });
+    }
+
+    // -----------------------------------------------------------------
+
+    #[test]
+    fn arm_targets_focus_xor_explicit_pair() {
+        without_apse_env(|| {
+            // Neither: the target is unknown, refuse.
+            let cli = Cli::try_parse_from(["apse", "arm"]).expect("parses at parse time");
+            let err = cli.validate().expect_err("no target must be rejected");
+            assert!(err.to_string().contains("--focus"), "{err}");
+
+            // --app without --instance: incomplete pair.
+            let cli = Cli::try_parse_from(["apse", "arm", "--app-id", "foot"]).expect("parses");
+            let err = cli
+                .validate()
+                .expect_err("--instance is required with --app");
+            assert!(err.to_string().contains("--instance"), "{err}");
+
+            // Both: the explicit pair and the focus flag conflict.
+            let cli = Cli::try_parse_from([
+                "apse",
+                "arm",
+                "--focus",
+                "--app-id",
+                "foot",
+                "--instance-id",
+                "1",
+            ])
+            .expect("parses");
+            let err = cli
+                .validate()
+                .expect_err("focus and the explicit pair conflict");
+            assert!(err.to_string().contains("--focus"), "{err}");
+
+            // Each valid on its own.
+            for argv in [
+                &["apse", "arm", "--focus"] as &[&str],
+                &["apse", "arm", "--app-id", "foot", "--instance-id", "1"] as &[&str],
+            ] {
+                let cli = Cli::try_parse_from(argv).expect("a valid target parses");
+                cli.validate().expect("a valid target validates");
+            }
+            let args = parse_arm(&["apse", "arm", "--app-id", "foot", "--instance-id", "1"])
+                .expect("the explicit pair must parse");
+            assert_eq!(args.app_id.as_deref(), Some("foot"));
+            assert_eq!(args.instance_id.as_deref(), Some("1"));
+            assert!(!args.focus);
+        });
+    }
+
+    #[test]
+    fn arm_selection_is_clipboard_or_primary() {
+        without_apse_env(|| {
+            for s in ["clipboard", "primary"] {
+                let args = parse_arm(&[
+                    "apse",
+                    "arm",
+                    "--app-id",
+                    "foot",
+                    "--instance-id",
+                    "1",
+                    "--selection",
+                    s,
+                ])
+                .expect("a valid selection must parse");
+                assert_eq!(args.selection.as_deref(), Some(s));
+                let cli = Cli::try_parse_from([
+                    "apse",
+                    "arm",
+                    "--app-id",
+                    "foot",
+                    "--instance-id",
+                    "1",
+                    "--selection",
+                    s,
+                ])
+                .expect("a valid selection must validate");
+                cli.validate().expect("a valid selection must validate");
+            }
+            let cli = Cli::try_parse_from([
+                "apse",
+                "arm",
+                "--app-id",
+                "foot",
+                "--instance-id",
+                "1",
+                "--selection",
+                "other",
+            ])
+            .expect("the value is free text at parse time; validate() checks it");
+            let err = cli
+                .validate()
+                .expect_err("an unknown selection must be rejected");
+            assert!(err.to_string().contains("other"), "{err}");
         });
     }
 

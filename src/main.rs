@@ -12,6 +12,7 @@
 //! (`src/lib.rs`) and are driven by the subcommands below.
 
 mod cli;
+mod focus;
 mod profile;
 mod sandbox;
 mod systemd;
@@ -26,7 +27,9 @@ use std::io::Write as _;
 use std::path;
 use std::time::Duration;
 
-use crate::cli::{BrokerArgs, Cli, Command, DbusProxyArgs, DecideArgs, WaylandArgs, XwaylandArgs};
+use crate::cli::{
+    ArmArgs, BrokerArgs, Cli, Command, DbusProxyArgs, DecideArgs, WaylandArgs, XwaylandArgs,
+};
 use crate::wayland::context::create_security_context;
 use crate::wayland::listener::obtain_listener;
 use apse::proxy::LoopEnd;
@@ -133,6 +136,7 @@ fn main() -> Result<()> {
         }
         Command::Broker(args) => run_broker(&args)?,
         Command::Decide(args) => run_decide(&args)?,
+        Command::Arm(args) => run_arm(&args)?,
         Command::DbusProxy(args) => run_dbus_proxy(&args)?,
         Command::Xwayland(args) => run_xwayland(&args)?,
     }
@@ -522,6 +526,107 @@ fn run_decide(args: &DecideArgs) -> Result<()> {
         }
         _ => Err(anyhow::anyhow!(
             "malformed reply from the broker decision socket: {line:?}"
+        )),
+    }
+}
+
+/// Arm mode (PLAN 6.5.8): pre-authorize one clipboard read for one
+/// apse instance over the broker's main socket. The next matching
+/// read by that instance is answered `allow` without a prompt
+/// (one-shot, TTL-bounded). `--focus` resolves the keyboard-focused
+/// window to an instance via the compositor's i3-IPC tree (by the
+/// node's pid, never its app_id).
+fn run_arm(args: &ArmArgs) -> Result<()> {
+    let xdg = xdg::BaseDirectories::new()
+        .get_runtime_directory()
+        .with_context(|| {
+            "XDG_RUNTIME_DIR must be set: the broker socket lives under it \
+             (and --focus needs it for the compositor's i3-IPC socket)"
+        })?
+        .clone();
+
+    let (app, instance) = if args.focus {
+        let uid = nix::unistd::getuid().as_raw();
+        crate::focus::resolve_focus(&xdg, uid).with_context(|| {
+            "resolving the keyboard-focused window to an apse instance failed; \
+             name the instance directly with --app/--instance"
+        })?
+    } else {
+        (
+            args.app_id.clone().expect("checked by validate()"),
+            args.instance_id.clone().expect("checked by validate()"),
+        )
+    };
+
+    let socket = args
+        .broker_socket
+        .clone()
+        .unwrap_or_else(|| xdg.join("apse-broker"));
+
+    let request = apse::broker::encode_arm_request(&apse::broker::ClipboardArm {
+        v: apse::broker::PROTOCOL_VERSION,
+        kind: apse::broker::ARM_KIND.to_string(),
+        app,
+        instance,
+        selection: args.selection.clone(),
+        mime: args.mime.clone(),
+        ttl_ms: args.ttl_millis,
+    })?;
+
+    let mut stream = std::os::unix::net::UnixStream::connect(&socket).with_context(|| {
+        format!(
+            "connecting to the broker socket {socket:?} failed (is the broker \
+             running — check the apse-broker unit?)"
+        )
+    })?;
+    let _ = stream.set_read_timeout(Some(apse::broker::DECIDER_READ_TIMEOUT));
+    stream
+        .write_all(request.as_bytes())
+        .context("writing to the broker socket failed")?;
+
+    let mut line = String::new();
+    apse::broker::read_line(&mut stream, &mut line)
+        .context("reading the broker's reply on the broker socket failed")?;
+    if line.is_empty() {
+        anyhow::bail!("the broker socket closed without a reply");
+    }
+
+    match (
+        apse::broker::decode_arm_ack(&line),
+        apse::broker::decode_error_reply(&line),
+    ) {
+        (Ok(ack), _) => {
+            let expiry = std::time::SystemTime::UNIX_EPOCH
+                + std::time::Duration::from_millis(ack.expires_at_ms);
+            let expires_in = expiry
+                .duration_since(std::time::SystemTime::now())
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            let selection = ack.selection.as_deref().unwrap_or("any selection");
+            let mime = ack.mime.as_deref().unwrap_or("any mime");
+            println!(
+                "armed {} / {} ({}, {}, {} left): the next matching read goes \
+                 through without a prompt",
+                ack.app,
+                ack.instance,
+                selection,
+                mime,
+                format_secs(expires_in)
+            );
+            Ok(())
+        }
+        (_, Ok(err)) => {
+            let msg = match err.reason.as_str() {
+                apse::broker::REASON_ARM_AUTO_DECIDE => {
+                    "the broker runs with --auto-decide and refuses arms (it \
+                     answers prompts itself; an arm would be inert)"
+                }
+                other => other,
+            };
+            Err(anyhow::anyhow!("{msg}"))
+        }
+        _ => Err(anyhow::anyhow!(
+            "malformed reply from the broker socket: {line:?}"
         )),
     }
 }
