@@ -10,8 +10,9 @@
 //!   drag's data on the drag selection). The copy-*out*: from that
 //!   moment the data is reachable by every client on the desktop.
 //! * **`read`** — the app asked to receive selection data
-//!   (`receive`), with the gate's decision: forwarded, dropped, or
-//!   approved through the prompt broker.
+//!   (`receive`), with the gate's decision: forwarded, dropped,
+//!   approved through the prompt broker, or armed (Phase 6.5.8: a
+//!   consumed pre-authorization).
 //! * **`clear`** — the app cleared a selection (`set_selection` with
 //!   a NULL source).
 //! * **`serve`** — the app is writing its own data into the fd a
@@ -152,8 +153,11 @@ pub struct AuditRecord {
     pub mime: Option<String>,
     /// The decision on a `read`: `forward` (the policy let it
     /// through), `dropped` (the gate, or a broker deny — the app's
-    /// fd stays empty), or `approved` (the user approved it through
-    /// the prompt broker).
+    /// fd stays empty), `approved` (the user approved it through
+    /// the prompt broker), or `armed` (Phase 6.5.8: the broker
+    /// consumed an arm the user had pre-authorized for this
+    /// instance — a deliberate gesture, audited apart from a
+    /// per-prompt approval).
     pub gate: Option<&'static str>,
     /// The class of the fd the data travels through (a `read`: the
     /// app's receive fd; a `serve`: the requester's fd): `memfd`,

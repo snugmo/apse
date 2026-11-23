@@ -3321,6 +3321,7 @@ fn run_broker_session(
                     thread::sleep(Duration::from_secs(2));
                     let line = apse::broker::encode_decision(&apse::broker::Decision::Allow {
                         window_ms: apse::broker::INTENT_WINDOW_MS,
+                        via: None,
                     })
                     .unwrap();
                     let _ = stream.write_all(line.as_bytes());

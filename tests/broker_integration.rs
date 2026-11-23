@@ -196,7 +196,8 @@ fn multi_prompt_session_is_listed_and_decided() {
     assert_eq!(
         proxy_decision(&mut a),
         Decision::Allow {
-            window_ms: apse::broker::INTENT_WINDOW_MS
+            window_ms: apse::broker::INTENT_WINDOW_MS,
+            via: None
         }
     );
 

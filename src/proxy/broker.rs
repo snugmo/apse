@@ -36,8 +36,23 @@ use log::warn;
 
 use crate::broker::{
     ClipboardRead, ClipboardWrite, Decision, NOTIFY_KIND, PROTOCOL_VERSION, REQUEST_KIND,
-    encode_notification, encode_request,
+    VIA_ARMED, encode_notification, encode_request,
 };
+
+/// The broker's answer to a dropped read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AskOutcome {
+    /// The read is allowed: the caller opens the intent window and
+    /// forwards. `via` says how the allow came about — `None`: the
+    /// user's (or the auto-decider's) decision; [`VIA_ARMED`]: the
+    /// broker consumed an arm the user had pre-authorized for this
+    /// instance (Phase 6.5.8), which the audit records as `armed`,
+    /// not `approved`.
+    Allow { via: Option<&'static str> },
+    /// The broker (or the user) denied the read (the reason is
+    /// logged by the ask).
+    Deny,
+}
 
 #[derive(Clone, Debug)]
 pub struct BrokerConfig {
@@ -93,11 +108,13 @@ impl Default for BrokerConfig {
 impl BrokerConfig {
     /// Ask the broker whether the dropped read of `mime` from
     /// `selection` (`"clipboard"` or `"primary"`) should be allowed.
-    /// `Ok(true)`: the user allowed it (the relay opens the intent
-    /// window and forwards); `Ok(false)`: the broker (or the user)
+    /// `Ok(AskOutcome::Allow { .. })`: the broker allows it (the
+    /// relay opens the intent window and forwards; the `via` field
+    /// distinguishes a user approval from a consumed arm, Phase
+    /// 6.5.8); `Ok(AskOutcome::Deny)`: the broker (or the user)
     /// denied it; `Err`: the ask failed (broker missing, timeout,
     /// malformed answer) — the caller must fail closed.
-    pub fn ask(&self, selection: &str, mime: &str) -> Result<bool, String> {
+    pub fn ask(&self, selection: &str, mime: &str) -> Result<AskOutcome, String> {
         let mut stream = UnixStream::connect(&self.socket)
             .map_err(|e| format!("connecting to the broker socket {:?}: {e}", self.socket))?;
         let _ = stream.set_read_timeout(Some(self.timeout));
@@ -128,10 +145,21 @@ impl BrokerConfig {
         })?;
         let decision: Decision = crate::broker::decode_decision(&line)?;
         match decision {
-            Decision::Allow { .. } => Ok(true),
+            Decision::Allow { via, .. } => {
+                // A `via` the relay does not recognize (a future
+                // broker) reads as an ordinary approval: still an
+                // allow, never a drop.
+                Ok(AskOutcome::Allow {
+                    via: if via.as_deref() == Some(VIA_ARMED) {
+                        Some(VIA_ARMED)
+                    } else {
+                        None
+                    },
+                })
+            }
             Decision::Deny { reason } => {
                 warn!("broker denied the {selection} read ({reason})");
-                Ok(false)
+                Ok(AskOutcome::Deny)
             }
         }
     }

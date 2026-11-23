@@ -39,6 +39,23 @@
 //!   placed is now reachable by every client on the desktop (the
 //!   consent flow above covers the copy-*in* direction). See Phase 6
 //!   in the README threat model.
+//! * An *arm request* (Phase 6.5.8, request/response): the host
+//!   pre-authorizes **one** read of a selection **for one instance**,
+//!   so the next paste into that instance is delivered without the
+//!   prompt round-trip:
+//!   `{"v":1,"kind":"clipboard-arm","app":"…","instance":"…",
+//!   "selection":"…"?,"mime":"…"?,"ttl_ms":N?}`. The broker records
+//!   a one-shot, TTL-bounded token keyed by (app, instance) (one arm
+//!   per instance; a re-arm replaces it) and answers with
+//!   `{"v":1,"kind":"clipboard-arm-ack",…,"one_shot":true,
+//!   "ttl_ms":N,"expires_at_ms":…}`. A later `clipboard-read` from
+//!   the same (app, instance) that matches the token's
+//!   selection/mime consumes it atomically and is answered with an
+//!   `allow` whose `via` field is `"armed"` (the relay audits the
+//!   read as `armed`, not `approved`); any other read falls through
+//!   to the interactive prompt. Sent by `apse arm`, never by the
+//!   relay. A `--auto-decide` broker refuses the request (an arm
+//!   would be inert there; the reply is an `error` line).
 //!
 //! **The decision socket** (`apse decide` → the broker): bound
 //! **once, for the life of the session** (in interactive mode), at
@@ -73,7 +90,7 @@
 //! missing, a timeout, a malformed answer — fails closed on both
 //! sides and the read is dropped as if there were no broker.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, Write};
 use std::os::fd::FromRawFd;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
@@ -82,7 +99,7 @@ use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use log::{info, warn};
 use rustix::event::{PollFd, PollFlags, poll};
@@ -97,6 +114,22 @@ pub const REQUEST_KIND: &str = "clipboard-read";
 /// The copy-out notification kind (Phase 6): the app wrote to a
 /// selection (one-way; the broker notifies and never answers).
 pub const NOTIFY_KIND: &str = "clipboard-write";
+/// The arm request kind (Phase 6.5.8): the host pre-authorizes one
+/// read for one instance (request/response; the broker records a
+/// one-shot, TTL-bounded token and answers with an ack).
+pub const ARM_KIND: &str = "clipboard-arm";
+/// The response kind to an accepted [`ARM_KIND`] request.
+pub const ARM_ACK_KIND: &str = "clipboard-arm-ack";
+/// The default arm TTL (milliseconds): shorter than the 30 s prompt
+/// timeout — a standing pre-authorization, and a stale arm must not
+/// silently permit a later paste.
+pub const DEFAULT_ARM_TTL_MS: u64 = 10_000;
+/// The `via` value on an allow that came from a consumed arm (the
+/// relay audits the read as `armed`, not `approved`).
+pub const VIA_ARMED: &str = "armed";
+/// The reason an arm request was refused: the broker runs in
+/// `--auto-decide` mode, where an arm would be inert.
+pub const REASON_ARM_AUTO_DECIDE: &str = "auto-decide";
 /// The protocol version in every line (both directions).
 pub const PROTOCOL_VERSION: u8 = 1;
 
@@ -174,13 +207,78 @@ pub struct ClipboardWrite {
     pub selection: String,
 }
 
+/// An arm request (Phase 6.5.8): the host pre-authorizes **one**
+/// read of a selection **for one instance**, so the next paste into
+/// that instance is delivered without the prompt round-trip. Sent by
+/// `apse arm` on the broker socket (the relay itself never arms).
+/// The token is keyed by (app, instance); the first matching
+/// `clipboard-read` from that instance consumes it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipboardArm {
+    /// The protocol version (currently 1).
+    pub v: u8,
+    /// The request kind ([`ARM_KIND`]).
+    pub kind: String,
+    /// The app ID the read is pre-authorized for.
+    pub app: String,
+    /// The instance ID the read is pre-authorized for.
+    pub instance: String,
+    /// The selection the read is pre-authorized for: `"clipboard"` or
+    /// `"primary"`. Absent covers both.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection: Option<String>,
+    /// The mime type the read is pre-authorized for. Absent covers
+    /// all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime: Option<String>,
+    /// The token's TTL in milliseconds. Absent: [`DEFAULT_ARM_TTL_MS`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_ms: Option<u64>,
+}
+
+/// The broker's ack for an accepted arm request: the effective
+/// token (what was armed and when it expires), so the CLI can print
+/// the user the visible feedback a keybinding should give.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArmAck {
+    /// The protocol version (currently 1).
+    pub v: u8,
+    /// The response kind ([`ARM_ACK_KIND`]).
+    pub kind: String,
+    pub app: String,
+    pub instance: String,
+    /// The armed selection, if one was armed (absent: any).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selection: Option<String>,
+    /// The armed mime type, if one was armed (absent: any).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mime: Option<String>,
+    /// Arms are always one-shot: the first matching read consumes
+    /// the token.
+    pub one_shot: bool,
+    /// The effective TTL that was armed (milliseconds; the request's
+    /// or [`DEFAULT_ARM_TTL_MS`]).
+    pub ttl_ms: u64,
+    /// When the token expires (epoch milliseconds).
+    pub expires_at_ms: u64,
+}
+
 /// The broker's answer to the proxy: allow the read (opening an
 /// intent window of `window_ms`) or drop it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "decision", rename_all = "snake_case")]
 pub enum Decision {
     /// Serve the read; the proxy unlocks foreign reads for `window_ms`.
-    Allow { window_ms: u64 },
+    Allow {
+        window_ms: u64,
+        /// How the allow came about: [`VIA_ARMED`] when a consumed
+        /// arm (Phase 6.5.8) answered the read instead of an
+        /// interactive prompt; absent for a user's or the
+        /// auto-decider's decision. Optional on the wire: a peer
+        /// without the field (an older build) reads as `None`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        via: Option<String>,
+    },
     /// Drop the read; the app sees an empty clipboard.
     Deny { reason: String },
 }
@@ -319,6 +417,44 @@ pub fn decode_notification(line: &str) -> Result<ClipboardWrite, String> {
         return Err(format!("unknown notification kind {:?}", note.kind));
     }
     Ok(note)
+}
+
+pub fn encode_arm_request(req: &ClipboardArm) -> io::Result<String> {
+    encode(req)
+}
+
+/// Decode an arm request line; the version and kind must match.
+pub fn decode_arm_request(line: &str) -> Result<ClipboardArm, String> {
+    let req = decode::<ClipboardArm>(line)?;
+    if req.v != PROTOCOL_VERSION {
+        return Err(format!(
+            "unsupported protocol version {} (the broker speaks {PROTOCOL_VERSION})",
+            req.v
+        ));
+    }
+    if req.kind != ARM_KIND {
+        return Err(format!("unknown request kind {:?}", req.kind));
+    }
+    Ok(req)
+}
+
+pub fn encode_arm_ack(ack: &ArmAck) -> io::Result<String> {
+    encode(ack)
+}
+
+/// Decode an arm ack line; the version and kind must match.
+pub fn decode_arm_ack(line: &str) -> Result<ArmAck, String> {
+    let ack = decode::<ArmAck>(line)?;
+    if ack.v != PROTOCOL_VERSION {
+        return Err(format!(
+            "unsupported protocol version {} (the broker speaks {PROTOCOL_VERSION})",
+            ack.v
+        ));
+    }
+    if ack.kind != ARM_ACK_KIND {
+        return Err(format!("unknown response kind {:?}", ack.kind));
+    }
+    Ok(ack)
 }
 
 /// The minimal envelope the daemon sniffs to decide the handling path
@@ -535,12 +671,26 @@ struct PendingPrompt {
     waker: Condvar,
 }
 
+/// One armed, one-shot read token (Phase 6.5.8), keyed by
+/// (app, instance): the facts the CLI armed, and the TTL deadline.
+#[derive(Clone)]
+struct ArmToken {
+    /// The selection the read is pre-authorized for (absent: any).
+    selection: Option<String>,
+    /// The mime type the read is pre-authorized for (absent: any).
+    mime: Option<String>,
+    /// When the token stops covering reads (a stale arm must not
+    /// silently permit a later paste).
+    expires_at: Instant,
+}
+
 /// The broker's session state: the queue of pending prompts (in
-/// arrival order, oldest first) and whether the decision socket is
-/// usable. A decided prompt leaves the queue **atomically with its
-/// decision** ([`BrokerCore::decide`]), so a second decide for the
-/// same id is a clean `unknown-prompt`, never a double resolution; an
-/// expired prompt is removed by its own waiting thread.
+/// arrival order, oldest first), the arm tokens (Phase 6.5.8), and
+/// whether the decision socket is usable. A decided prompt leaves the
+/// queue **atomically with its decision** ([`BrokerCore::decide`]),
+/// so a second decide for the same id is a clean `unknown-prompt`,
+/// never a double resolution; an expired prompt is removed by its own
+/// waiting thread.
 pub struct BrokerCore {
     queue: Mutex<Queue>,
     /// The session decision socket could not be bound: interactive
@@ -554,6 +704,10 @@ struct Queue {
     next_id: u32,
     /// The pending prompts, oldest first.
     prompts: VecDeque<Arc<PendingPrompt>>,
+    /// The armed one-shot read tokens, keyed by (app, instance)
+    /// (Phase 6.5.8): one arm per instance, consumed atomically by
+    /// the first matching read.
+    arms: HashMap<(String, String), ArmToken>,
 }
 
 impl Default for BrokerCore {
@@ -569,6 +723,7 @@ impl BrokerCore {
             queue: Mutex::new(Queue {
                 next_id: 0,
                 prompts: VecDeque::new(),
+                arms: HashMap::new(),
             }),
             degraded: false,
         }
@@ -682,6 +837,100 @@ impl BrokerCore {
         if let Some(pos) = q.prompts.iter().position(|p| p.id == id) {
             q.prompts.remove(pos);
         }
+    }
+
+    /// Record (or replace) the arm for one instance (Phase 6.5.8):
+    /// one arm per instance, one-shot, TTL-bounded. Expired entries
+    /// are swept while the lock is held, so the map stays bounded by
+    /// the number of live instances. Returns the ack describing the
+    /// effective token (the CLI prints it: a keybinding should give
+    /// visible feedback).
+    pub fn arm(&self, req: &ClipboardArm) -> ArmAck {
+        let ttl = req.ttl_ms.unwrap_or(DEFAULT_ARM_TTL_MS);
+        let sys_now = SystemTime::now();
+        let now = Instant::now();
+        let mut q = self.queue.lock().unwrap();
+        q.arms.retain(|_, t| t.expires_at > now);
+        let expires_at = now + Duration::from_millis(ttl);
+        q.arms.insert(
+            (req.app.clone(), req.instance.clone()),
+            ArmToken {
+                selection: req.selection.clone(),
+                mime: req.mime.clone(),
+                expires_at,
+            },
+        );
+        ArmAck {
+            v: PROTOCOL_VERSION,
+            kind: ARM_ACK_KIND.to_string(),
+            app: req.app.clone(),
+            instance: req.instance.clone(),
+            selection: req.selection.clone(),
+            mime: req.mime.clone(),
+            one_shot: true,
+            ttl_ms: ttl,
+            expires_at_ms: sys_now
+                .checked_add(Duration::from_millis(ttl))
+                .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0),
+        }
+    }
+
+    /// Insert a token with an explicit deadline (a test hook: the
+    /// public [`Self::arm`] takes its TTL from the request, which
+    /// cannot express a token that is already expired).
+    #[cfg(test)]
+    fn insert_arm(
+        &self,
+        app: &str,
+        instance: &str,
+        selection: Option<&str>,
+        mime: Option<&str>,
+        expires_at: Instant,
+    ) {
+        let mut q = self.queue.lock().unwrap();
+        q.arms.insert(
+            (app.to_string(), instance.to_string()),
+            ArmToken {
+                selection: selection.map(str::to_string),
+                mime: mime.map(str::to_string),
+                expires_at,
+            },
+        );
+    }
+
+    /// Consume the arm matching this read, if any (Phase 6.5.8):
+    /// called *before* the interactive prompt. A matching token —
+    /// same (app, instance); `selection` and `mime` must match when
+    /// armed for a specific one — is removed **atomically**: one-shot,
+    /// gone after the first matching read. A mismatch (a different
+    /// selection or mime) leaves the token in place, as does an
+    /// expired one (which is dropped, not covered).
+    pub fn consume_arm(&self, req: &ClipboardRead) -> bool {
+        let key = (req.app.clone(), req.instance.clone());
+        let now = Instant::now();
+        let mut q = self.queue.lock().unwrap();
+        let token = match q.arms.get(&key) {
+            Some(t) => t.clone(),
+            None => return false,
+        };
+        if token.expires_at <= now {
+            q.arms.remove(&key);
+            return false;
+        }
+        if let Some(s) = &token.selection
+            && s != &req.selection
+        {
+            return false;
+        }
+        if let Some(m) = &token.mime
+            && m != &req.mime
+        {
+            return false;
+        }
+        q.arms.remove(&key);
+        true
     }
 }
 
@@ -924,7 +1173,10 @@ fn handle_decider(mut stream: UnixStream, core: &BrokerCore) {
 /// (`clipboard-read`) is answered (the connection stays open until
 /// the decision — on the user, via the session decision socket, or on
 /// the deadline) and a *copy-out notification* (`clipboard-write`)
-/// fires a desktop notification and closes with no reply.
+/// fires a desktop notification and closes with no reply. An *arm
+/// request* (`clipboard-arm`, Phase 6.5.8) is answered at once with
+/// an ack (or an `error` line when the broker auto-decides or the
+/// line is malformed).
 ///
 /// `seq` is the connection's arrival sequence, stamped by the
 /// caller's accept loop (the broker's main loop in production;
@@ -969,6 +1221,56 @@ pub fn handle_connection(mut stream: UnixStream, args: &BrokerArgs, core: &Broke
             };
             handle_write(&note);
         }
+        // Phase 6.5.8: the host pre-authorizes one read for one
+        // instance. Answered at once with an ack (or an error line).
+        ARM_KIND => {
+            if args.auto_decide.is_some() {
+                // In auto-decide the broker answers prompts itself,
+                // so an arm would be inert: refuse it (the read path
+                // needs no special-casing — the map stays empty).
+                warn!(
+                    "broker: refusing the arm request (the broker auto-decides; an arm would be inert)"
+                );
+                let reply = encode_error_reply(&ErrorReply {
+                    v: PROTOCOL_VERSION,
+                    kind: ERROR_KIND.to_string(),
+                    prompt: None,
+                    reason: REASON_ARM_AUTO_DECIDE.to_string(),
+                });
+                if let Ok(reply) = reply {
+                    let _ = stream.write_all(reply.as_bytes());
+                }
+                return;
+            }
+            let req = match decode_arm_request(&line) {
+                Ok(req) => req,
+                Err(e) => {
+                    warn!("broker: rejecting the arm request: {e}");
+                    let reply = encode_error_reply(&ErrorReply {
+                        v: PROTOCOL_VERSION,
+                        kind: ERROR_KIND.to_string(),
+                        prompt: None,
+                        reason: REASON_PROTOCOL.to_string(),
+                    });
+                    if let Ok(reply) = reply {
+                        let _ = stream.write_all(reply.as_bytes());
+                    }
+                    return;
+                }
+            };
+            let ack = core.arm(&req);
+            info!(
+                "arm: app {}/{} pre-authorized for one {} read ({}; ttl {} ms)",
+                ack.app,
+                ack.instance,
+                ack.selection.as_deref().unwrap_or("any selection"),
+                ack.mime.as_deref().unwrap_or("any mime"),
+                ack.ttl_ms
+            );
+            if let Ok(reply) = encode_arm_ack(&ack) {
+                let _ = stream.write_all(reply.as_bytes());
+            }
+        }
         _ => {
             warn!("broker: unknown request kind {kind:?}");
             deny_reply(&mut stream, "unknown-kind");
@@ -991,21 +1293,45 @@ fn handle_read(
         req.mime
     );
 
-    let decision = match args.auto_decide {
-        Some(AutoDecide::Allow) => Decision::Allow {
+    let decision = if let Some(auto) = args.auto_decide {
+        match auto {
+            AutoDecide::Allow => Decision::Allow {
+                window_ms: INTENT_WINDOW_MS,
+                via: None,
+            },
+            AutoDecide::Deny => Decision::Deny {
+                reason: "auto".into(),
+            },
+        }
+    } else if core.consume_arm(req) {
+        // Phase 6.5.8: a consumed arm answers the read with a normal
+        // intent window, so the relay's existing ask → unlock →
+        // forward flow runs unchanged; the `via` field is what the
+        // audit distinguishes `armed` from `approved`. Consulted
+        // before the degraded check on purpose: the arm is a
+        // deliberate user gesture, and a degraded core has no prompt
+        // to fall back to in the first place.
+        info!(
+            "arm consumed for app {}/{} ({} `{}`): the read is allowed without a prompt",
+            req.app,
+            req.instance,
+            selection_name(&req.selection),
+            req.mime
+        );
+        Decision::Allow {
             window_ms: INTENT_WINDOW_MS,
-        },
-        Some(AutoDecide::Deny) => Decision::Deny {
-            reason: "auto".into(),
-        },
+            via: Some(VIA_ARMED.to_string()),
+        }
+    } else if core.is_degraded() {
         // Interactive, but the session decision socket could not be
         // bound: deny at once rather than hanging on a prompt nobody
         // can answer (the old per-prompt bind failure behaved the
         // same way, per prompt).
-        None if core.is_degraded() => Decision::Deny {
+        Decision::Deny {
             reason: "no-decision-socket".into(),
-        },
-        None => decide_interactive(req, args, core, seq),
+        }
+    } else {
+        decide_interactive(req, args, core, seq)
     };
 
     let answered = match encode_decision(&decision) {
@@ -1061,7 +1387,10 @@ fn decision_reason(d: &Decision) -> &'static str {
 
 fn decision_detail(d: &Decision) -> String {
     match d {
-        Decision::Allow { window_ms } => format!("intent window {window_ms} ms"),
+        Decision::Allow { window_ms, via } => match via {
+            Some(v) => format!("intent window {window_ms} ms (via {v})"),
+            None => format!("intent window {window_ms} ms"),
+        },
         Decision::Deny { reason } => format!("reason: {reason}"),
     }
 }
@@ -1103,6 +1432,7 @@ fn decide_interactive(
     match answer {
         Some(UserDecision::Allow) => Decision::Allow {
             window_ms: INTENT_WINDOW_MS,
+            via: None,
         },
         Some(UserDecision::Deny) => Decision::Deny {
             reason: "user".into(),
@@ -1309,16 +1639,387 @@ mod tests {
     fn decision_roundtrip() {
         let a = Decision::Allow {
             window_ms: INTENT_WINDOW_MS,
+            via: None,
         };
         let d = Decision::Deny {
             reason: "timeout".into(),
         };
         assert_eq!(decode_decision(&encode_decision(&a).unwrap()).unwrap(), a);
         assert_eq!(decode_decision(&encode_decision(&d).unwrap()).unwrap(), d);
-        // The on-the-wire shape: tagged enum, snake_case.
+        // The on-the-wire shape: tagged enum, snake_case; the `via`
+        // field is omitted for an ordinary allow, so an older peer's
+        // lines are byte-identical to this build's.
         assert_eq!(
             encode_decision(&a).unwrap().trim(),
             r#"{"decision":"allow","window_ms":1500}"#
+        );
+    }
+
+    #[test]
+    fn decision_armed_roundtrip_and_backward_compatible() {
+        // An armed allow (Phase 6.5.8): the `via` field is present.
+        let armed = Decision::Allow {
+            window_ms: INTENT_WINDOW_MS,
+            via: Some(VIA_ARMED.to_string()),
+        };
+        assert_eq!(
+            encode_decision(&armed).unwrap().trim(),
+            r#"{"decision":"allow","window_ms":1500,"via":"armed"}"#
+        );
+        assert_eq!(
+            decode_decision(&encode_decision(&armed).unwrap()).unwrap(),
+            armed
+        );
+        // A line from an older broker (no `via` field) still decodes,
+        // reading as an ordinary allow.
+        let old = r#"{"decision":"allow","window_ms":1500}"#;
+        assert_eq!(
+            decode_decision(old).unwrap(),
+            Decision::Allow {
+                window_ms: INTENT_WINDOW_MS,
+                via: None
+            }
+        );
+    }
+
+    fn sample_arm() -> ClipboardArm {
+        ClipboardArm {
+            v: PROTOCOL_VERSION,
+            kind: ARM_KIND.to_string(),
+            app: "jetbrains".into(),
+            instance: "rustrover".into(),
+            selection: Some("primary".into()),
+            mime: None,
+            ttl_ms: Some(2500),
+        }
+    }
+
+    #[test]
+    fn arm_request_roundtrip() {
+        let r = sample_arm();
+        let line = encode_arm_request(&r).unwrap();
+        assert!(line.ends_with('\n'));
+        assert_eq!(decode_arm_request(&line).unwrap(), r);
+    }
+
+    #[test]
+    fn arm_request_optional_fields_default_to_absent() {
+        // A peer that omits the optional fields arms any selection,
+        // any mime, at the default TTL.
+        let line = r#"{"v":1,"kind":"clipboard-arm","app":"a","instance":"i"}"#;
+        let r = decode_arm_request(line).unwrap();
+        assert!(r.selection.is_none());
+        assert!(r.mime.is_none());
+        assert!(r.ttl_ms.is_none());
+    }
+
+    #[test]
+    fn arm_request_rejects_other_versions_and_kinds() {
+        let mut r = sample_arm();
+        r.v = 2;
+        assert!(decode_arm_request(&encode_arm_request(&r).unwrap()).is_err());
+        let mut r = sample_arm();
+        r.kind = "clipboard-read".into();
+        assert!(decode_arm_request(&encode_arm_request(&r).unwrap()).is_err());
+    }
+
+    #[test]
+    fn arm_ack_roundtrip() {
+        let ack = ArmAck {
+            v: PROTOCOL_VERSION,
+            kind: ARM_ACK_KIND.to_string(),
+            app: "jetbrains".into(),
+            instance: "rustrover".into(),
+            selection: Some("primary".into()),
+            mime: None,
+            one_shot: true,
+            ttl_ms: 2500,
+            expires_at_ms: 1_700_000_000_000,
+        };
+        let line = encode_arm_ack(&ack).unwrap();
+        assert!(line.ends_with('\n'));
+        assert_eq!(decode_arm_ack(&line).unwrap(), ack);
+        assert!(
+            !line.contains("\"mime\""),
+            "a None mime must not be serialized: {line}"
+        );
+        // A different response kind is not an arm ack.
+        assert!(
+            decode_arm_ack(
+                &encode_resolution(&Resolution {
+                    v: PROTOCOL_VERSION,
+                    kind: RESOLVED_KIND.to_string(),
+                    prompt: 1,
+                    decision: "allow".into(),
+                })
+                .unwrap()
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn envelope_sniffs_the_arm_kind() {
+        assert_eq!(
+            decode_envelope(&encode_arm_request(&sample_arm()).unwrap())
+                .unwrap()
+                .kind,
+            ARM_KIND
+        );
+    }
+
+    fn arm_request_for(app: &str, instance: &str, selection: Option<&str>) -> ClipboardArm {
+        ClipboardArm {
+            v: PROTOCOL_VERSION,
+            kind: ARM_KIND.to_string(),
+            app: app.into(),
+            instance: instance.into(),
+            selection: selection.map(str::to_string),
+            mime: None,
+            ttl_ms: None,
+        }
+    }
+
+    #[test]
+    fn core_arm_replaces_and_reports_the_effective_token() {
+        let core = BrokerCore::new();
+        let first = core.arm(&arm_request_for("app-a", "inst-1", Some("clipboard")));
+        assert!(first.one_shot);
+        assert_eq!(first.ttl_ms, DEFAULT_ARM_TTL_MS);
+        assert!(
+            first.expires_at_ms >= 1_700_000_000_000 && first.expires_at_ms < 2_000_000_000_000,
+            "expires_at_ms is epoch milliseconds: {}",
+            first.expires_at_ms
+        );
+        // Re-arming the same instance *replaces* the token (one arm
+        // per instance): the selection and the TTL change.
+        let replaced = core.arm(&ClipboardArm {
+            ttl_ms: Some(5000),
+            selection: Some("primary".into()),
+            mime: Some("text/uri-list".into()),
+            ..arm_request_for("app-a", "inst-1", None)
+        });
+        assert_eq!(replaced.selection.as_deref(), Some("primary"));
+        assert_eq!(replaced.ttl_ms, 5000);
+        // The replaced token now covers only primary, not clipboard.
+        assert!(!core.consume_arm(&arm_read("app-a", "inst-1", "clipboard", "text/plain")));
+        assert!(core.consume_arm(&arm_read("app-a", "inst-1", "primary", "text/uri-list")));
+        // A second primary read finds no token (one-shot).
+        assert!(!core.consume_arm(&arm_read("app-a", "inst-1", "primary", "text/uri-list")));
+        // Another instance is unaffected.
+        core.arm(&arm_request_for("app-a", "inst-2", Some("clipboard")));
+        assert!(core.consume_arm(&arm_read("app-a", "inst-2", "clipboard", "text/plain")));
+    }
+
+    #[test]
+    fn core_consume_arm_selection_and_mime_mismatch_neither_consumes_nor_covers() {
+        let core = BrokerCore::new();
+        core.arm(&ClipboardArm {
+            selection: Some("clipboard".into()),
+            mime: Some("text/plain".into()),
+            ttl_ms: Some(60_000),
+            ..arm_request_for("app-a", "inst-1", None)
+        });
+        // A different selection: not covered, token stays.
+        assert!(!core.consume_arm(&arm_read("app-a", "inst-1", "primary", "text/plain")));
+        // A different mime: not covered, token stays.
+        assert!(!core.consume_arm(&arm_read("app-a", "inst-1", "clipboard", "text/uri-list")));
+        // A different instance: not covered, token stays (the cross-
+        // instance leak is closed by construction).
+        assert!(!core.consume_arm(&arm_read("app-a", "inst-2", "clipboard", "text/plain")));
+        // The original match still works (the token survived).
+        assert!(core.consume_arm(&arm_read("app-a", "inst-1", "clipboard", "text/plain")));
+        // …and is now gone.
+        assert!(!core.consume_arm(&arm_read("app-a", "inst-1", "clipboard", "text/plain")));
+    }
+
+    #[test]
+    fn core_consume_arm_expired_token_is_gone_not_covered() {
+        let core = BrokerCore::new();
+        core.insert_arm(
+            "app-a",
+            "inst-1",
+            Some("clipboard"),
+            None,
+            Instant::now() - Duration::from_secs(5),
+        );
+        // An expired arm is dropped, never covered — a stale arm
+        // must not silently permit a later paste.
+        assert!(!core.consume_arm(&arm_read("app-a", "inst-1", "clipboard", "text/plain")));
+        // And it is removed: a fresh arm works again.
+        core.arm(&arm_request_for("app-a", "inst-1", Some("clipboard")));
+        assert!(core.consume_arm(&arm_read("app-a", "inst-1", "clipboard", "text/plain")));
+    }
+
+    /// An arm request through the daemon's real per-connection path
+    /// (`handle_connection`): the interactive broker answers with an
+    /// ack on the spot (no prompt, no decision socket involved).
+    #[test]
+    fn handle_connection_serves_an_arm_with_an_ack() {
+        use std::io::{Read as _, Write as _};
+
+        let (mut client, broker_end) = UnixStream::pair().unwrap();
+        let line =
+            encode_arm_request(&arm_request_for("app-a", "inst-1", Some("clipboard"))).unwrap();
+        client.write_all(line.as_bytes()).unwrap();
+        let args = BrokerArgs {
+            runtime_dir: std::env::temp_dir().join("apse-broker-arm-test"),
+            auto_decide: None,
+            timeout: Duration::from_secs(1),
+        };
+        handle_connection(broker_end, &args, &BrokerCore::new(), 1);
+        let mut reply = String::new();
+        client.read_to_string(&mut reply).unwrap();
+        let ack = decode_arm_ack(&reply).unwrap();
+        assert_eq!(ack.app, "app-a");
+        assert_eq!(ack.instance, "inst-1");
+        assert_eq!(ack.selection.as_deref(), Some("clipboard"));
+        assert!(ack.one_shot);
+        assert_eq!(ack.ttl_ms, DEFAULT_ARM_TTL_MS);
+    }
+
+    #[test]
+    fn auto_decide_broker_refuses_an_arm() {
+        use std::io::{Read as _, Write as _};
+
+        let (mut client, broker_end) = UnixStream::pair().unwrap();
+        let line =
+            encode_arm_request(&arm_request_for("app-a", "inst-1", Some("clipboard"))).unwrap();
+        client.write_all(line.as_bytes()).unwrap();
+        let args = BrokerArgs {
+            runtime_dir: std::env::temp_dir().join("apse-broker-arm-test"),
+            auto_decide: Some(AutoDecide::Allow),
+            timeout: Duration::from_secs(1),
+        };
+        handle_connection(broker_end, &args, &BrokerCore::new(), 1);
+        let mut reply = String::new();
+        client.read_to_string(&mut reply).unwrap();
+        let err = decode_error_reply(&reply).unwrap();
+        assert_eq!(err.reason, REASON_ARM_AUTO_DECIDE);
+    }
+
+    /// An armed read through the daemon's real per-connection path:
+    /// the allow comes with `via: "armed"` and **no prompt ever
+    /// reaches the queue** (no decision socket involved).
+    fn run_armed_read(core: &Arc<BrokerCore>, arm: &ClipboardArm, req: &ClipboardRead) -> Decision {
+        use std::io::{Read as _, Write as _};
+
+        // Arm through the same path the CLI uses.
+        let (mut arm_client, arm_end) = UnixStream::pair().unwrap();
+        arm_client
+            .write_all(encode_arm_request(arm).unwrap().as_bytes())
+            .unwrap();
+        let args = BrokerArgs {
+            runtime_dir: std::env::temp_dir().join("apse-broker-arm-test"),
+            auto_decide: None,
+            timeout: Duration::from_secs(1),
+        };
+        handle_connection(arm_end, &args, core, 1);
+        let mut ack_line = String::new();
+        arm_client.read_to_string(&mut ack_line).unwrap();
+        assert!(decode_arm_ack(&ack_line).is_ok());
+
+        // The armed read: answered at once, no prompt in the queue.
+        let (mut client, broker_end) = UnixStream::pair().unwrap();
+        client
+            .write_all(encode_request(req).unwrap().as_bytes())
+            .unwrap();
+        handle_connection(broker_end, &args, core, 2);
+        let mut reply = String::new();
+        client.read_to_string(&mut reply).unwrap();
+        let decision = decode_decision(&reply).unwrap();
+        assert!(
+            core.pending_view().is_empty(),
+            "an armed read must not queue a prompt: {:?}",
+            core.pending_view()
+        );
+        decision
+    }
+
+    #[test]
+    fn armed_read_is_allowed_without_a_prompt_and_consumes_the_token() {
+        let core = Arc::new(BrokerCore::new());
+        let decision = run_armed_read(
+            &core,
+            &arm_request_for("app-a", "inst-1", Some("clipboard")),
+            &arm_read("app-a", "inst-1", "clipboard", "text/plain"),
+        );
+        assert_eq!(
+            decision,
+            Decision::Allow {
+                window_ms: INTENT_WINDOW_MS,
+                via: Some(VIA_ARMED.to_string())
+            }
+        );
+        // The second read finds no token: it would fall through to
+        // the interactive prompt (not exercised here — the unit test
+        // only needs the token gone).
+        assert!(!core.consume_arm(&arm_read("app-a", "inst-1", "clipboard", "text/plain")));
+    }
+
+    #[test]
+    fn armed_read_is_honored_on_a_degraded_core() {
+        // A degraded core (the decision socket could not be bound)
+        // still honors a consumed arm: the arm is a deliberate user
+        // gesture, and the degraded mode has no prompt to fall back
+        // to anyway.
+        use std::io::{Read as _, Write as _};
+
+        let (mut arm_client, arm_end) = UnixStream::pair().unwrap();
+        arm_client
+            .write_all(
+                encode_arm_request(&arm_request_for("app-a", "inst-1", Some("clipboard")))
+                    .unwrap()
+                    .as_bytes(),
+            )
+            .unwrap();
+        let args = BrokerArgs {
+            runtime_dir: std::env::temp_dir().join("apse-broker-arm-test"),
+            auto_decide: None,
+            timeout: Duration::from_secs(1),
+        };
+        let core = BrokerCore::new_degraded();
+        handle_connection(arm_end, &args, &core, 1);
+        let mut ack_line = String::new();
+        arm_client.read_to_string(&mut ack_line).unwrap();
+        assert!(decode_arm_ack(&ack_line).is_ok());
+
+        let (mut client, broker_end) = UnixStream::pair().unwrap();
+        client
+            .write_all(
+                encode_request(&arm_read("app-a", "inst-1", "clipboard", "text/plain"))
+                    .unwrap()
+                    .as_bytes(),
+            )
+            .unwrap();
+        handle_connection(broker_end, &args, &core, 2);
+        let mut reply = String::new();
+        client.read_to_string(&mut reply).unwrap();
+        assert_eq!(
+            decode_decision(&reply).unwrap(),
+            Decision::Allow {
+                window_ms: INTENT_WINDOW_MS,
+                via: Some(VIA_ARMED.to_string())
+            }
+        );
+        // An un-armed read on the same degraded core still denies at
+        // once.
+        let (mut client2, broker_end2) = UnixStream::pair().unwrap();
+        client2
+            .write_all(
+                encode_request(&arm_read("app-a", "inst-9", "clipboard", "text/uri-list"))
+                    .unwrap()
+                    .as_bytes(),
+            )
+            .unwrap();
+        handle_connection(broker_end2, &args, &core, 3);
+        let mut reply2 = String::new();
+        client2.read_to_string(&mut reply2).unwrap();
+        assert_eq!(
+            decode_decision(&reply2).unwrap(),
+            Decision::Deny {
+                reason: "no-decision-socket".into()
+            }
         );
     }
 
@@ -1454,6 +2155,20 @@ mod tests {
             instance: "instance".into(),
             mime: mime.into(),
             selection: "clipboard".into(),
+        }
+    }
+
+    /// Like [`read_request`] but with an explicit instance (the arm
+    /// tests key on (app, instance), so the read must carry the
+    /// armed instance, not the helper's constant).
+    fn arm_read(app: &str, instance: &str, selection: &str, mime: &str) -> ClipboardRead {
+        ClipboardRead {
+            v: PROTOCOL_VERSION,
+            kind: REQUEST_KIND.to_string(),
+            app: app.into(),
+            instance: instance.into(),
+            mime: mime.into(),
+            selection: selection.into(),
         }
     }
 
@@ -1627,7 +2342,8 @@ mod tests {
         assert_eq!(
             decode_decision(&reply).unwrap(),
             Decision::Allow {
-                window_ms: INTENT_WINDOW_MS
+                window_ms: INTENT_WINDOW_MS,
+                via: None
             }
         );
         assert!(core.pending_view().is_empty());

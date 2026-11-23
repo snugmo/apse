@@ -166,6 +166,7 @@ use wayland_backend::protocol::{Argument, ArgumentType, Interface, Message, Mess
 use wayland_client::protocol::__interfaces::WL_DISPLAY_INTERFACE;
 
 pub use self::audit::{AuditConfig, AuditRecord, AuditSink, JournalAuditSink, format_audit};
+use self::broker::AskOutcome;
 pub use self::broker::BrokerConfig;
 pub use self::clipboard::{ClipboardGate, ClipboardPolicy};
 use self::clipboard::{FdKind, SelectionWrite, fd_class};
@@ -859,16 +860,26 @@ impl Relay {
                 // a timeout, or an unreachable broker keeps the drop
                 // (fail closed).
                 (ForwardAction::Drop, Some(broker)) => match broker.ask(selection, &mime) {
-                    Ok(true) => {
+                    Ok(AskOutcome::Allow { via }) => {
                         clipboard.unlock(Instant::now() + broker.window);
+                        // Phase 6.5.8: an allow from a consumed arm
+                        // is audited `armed`, not `approved` (the
+                        // user's gesture was the arm, not a
+                        // per-prompt answer); the intent window and
+                        // the forward are the same either way.
+                        let (gate, how) = match via {
+                            Some(v) => {
+                                ("armed", format!("a consumed arm ({v}) authorized the read"))
+                            }
+                            None => ("approved", "the user approved the read".to_string()),
+                        };
                         info!(
-                            "{selection} gate: the user approved the read; \
-                             the intent window ({} ms) opens foreign reads",
+                            "{selection} gate: {how}; the intent window ({} ms) opens foreign reads",
                             broker.window.as_millis()
                         );
-                        (ForwardAction::Forward, "approved")
+                        (ForwardAction::Forward, gate)
                     }
-                    Ok(false) => (ForwardAction::Drop, "dropped"),
+                    Ok(AskOutcome::Deny) => (ForwardAction::Drop, "dropped"),
                     Err(e) => {
                         warn!(
                             "{selection} gate: the broker is unreachable ({e}); dropping the read"
