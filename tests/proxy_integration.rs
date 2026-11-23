@@ -48,6 +48,12 @@
 //! gate consulted the broker before dropping, and a stand-in that
 //! answers after the proxy's deadline proves every failure path
 //! fails closed (read dropped, session intact, empty clipboard).
+//!
+//! The arm test (Phase 6.5.8) pre-sends a one-shot `clipboard-arm`
+//! for the instance through the real `BrokerCore` before the
+//! session; the dropped foreign read is then consumed by the arm,
+//! allowed without a prompt, and audited as `armed` (not `approved`)
+//! while the data flows end to end.
 
 use std::io::{Read as _, Seek, SeekFrom, Write as _};
 use std::os::fd::{AsFd, OwnedFd};
@@ -3208,11 +3214,20 @@ fn primary_selection_deny_allows_own_readback_and_drops_foreign() {
 /// * `Timeout`: a stand-in that answers only after the proxy's own
 ///   (short) deadline. Fail-closed: the read is dropped, the
 ///   session completes, and the app sees an empty clipboard.
-#[derive(Clone, Copy)]
+/// * `Armed` (Phase 6.5.8): the test first sends a one-shot arm
+///   request for the instance over the broker socket (served by the
+///   *real* `BrokerCore::arm`), so when the gate later drops the
+///   foreign read the stand-in consumes the arm and answers
+///   `allow` with `via=armed`. The read must flow end to end exactly
+///   like the auto-allow case, but with no prompt ever involved —
+///   the difference shows up in the audit record (`armed`, not
+///   `approved`).
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum BrokerOutcome {
     AutoAllow,
     AutoDeny,
     Timeout,
+    Armed,
 }
 
 fn run_broker_session(
@@ -3285,10 +3300,12 @@ fn run_broker_session(
         .spawn(move || {
             let listener = apse::broker::bind_listener(&broker_c).unwrap();
             // One request per session: accept it, serve it, exit.
+            // (The armed variant serves two: the host's arm first,
+            // then the gate's ask — only the ask is counted below.)
             let (mut stream, _) = listener.accept().unwrap();
-            queries_c.fetch_add(1, Ordering::SeqCst);
             match outcome {
                 BrokerOutcome::AutoAllow => {
+                    queries_c.fetch_add(1, Ordering::SeqCst);
                     // The daemon's real per-connection path, minus
                     // its accept loop: decode the request, auto-
                     // decide, answer. (The interactive announce and
@@ -3307,6 +3324,7 @@ fn run_broker_session(
                     );
                 }
                 BrokerOutcome::AutoDeny => {
+                    queries_c.fetch_add(1, Ordering::SeqCst);
                     let line = apse::broker::encode_decision(&apse::broker::Decision::Deny {
                         reason: "auto".into(),
                     })
@@ -3314,6 +3332,7 @@ fn run_broker_session(
                     let _ = stream.write_all(line.as_bytes());
                 }
                 BrokerOutcome::Timeout => {
+                    queries_c.fetch_add(1, Ordering::SeqCst);
                     // The proxy's 400 ms read deadline expires long
                     // before this answer; writing it afterwards is
                     // moot (the decision is gone over there) but
@@ -3326,11 +3345,85 @@ fn run_broker_session(
                     .unwrap();
                     let _ = stream.write_all(line.as_bytes());
                 }
+                BrokerOutcome::Armed => {
+                    // First connection: the host's one-shot
+                    // pre-authorization (what `apse arm` sends).
+                    // Serve it with the real `BrokerCore::arm` so
+                    // the token's semantics (one-shot, TTL, key) are
+                    // the daemon's, not a reimplementation.
+                    let core = apse::broker::BrokerCore::new();
+                    let mut arm_line = String::new();
+                    apse::broker::read_line(&mut stream, &mut arm_line).unwrap();
+                    let arm_req = apse::broker::decode_arm_request(&arm_line).unwrap();
+                    let ack = core.arm(&arm_req);
+                    let ack_line = apse::broker::encode_arm_ack(&ack).unwrap();
+                    let _ = stream.write_all(ack_line.as_bytes());
+                    // Second connection: the gate's ask about the
+                    // foreign read. The arm (sent before the session)
+                    // matches, so it is consumed and the allow
+                    // carries `via=armed`; without it the stand-in
+                    // would deny, exactly like the AutoDeny case.
+                    let (mut ask, _) = listener.accept().unwrap();
+                    queries_c.fetch_add(1, Ordering::SeqCst);
+                    let mut req_line = String::new();
+                    apse::broker::read_line(&mut ask, &mut req_line).unwrap();
+                    let req = apse::broker::decode_request(&req_line).unwrap();
+                    let decision = if core.consume_arm(&req) {
+                        apse::broker::Decision::Allow {
+                            window_ms: apse::broker::INTENT_WINDOW_MS,
+                            via: Some(apse::broker::VIA_ARMED.to_string()),
+                        }
+                    } else {
+                        apse::broker::Decision::Deny {
+                            reason: "not-armed".into(),
+                        }
+                    };
+                    let line = apse::broker::encode_decision(&decision).unwrap();
+                    let _ = ask.write_all(line.as_bytes());
+                }
             }
         })
         .unwrap();
 
     wait_until(|| ready.load(Ordering::SeqCst), 10);
+
+    if outcome == BrokerOutcome::Armed {
+        // The host side of the protocol: a raw one-shot arm request
+        // for this very instance (the identity the relay will use
+        // when it asks), armed for the clipboard selection with the
+        // default TTL. Sent before the session, so the gate's later
+        // ask is the one that consumes the token.
+        wait_until(|| broker_path.exists(), 10);
+        let mut arm_stream = UnixStream::connect(&broker_path).unwrap();
+        let arm_req = apse::broker::ClipboardArm {
+            v: apse::broker::PROTOCOL_VERSION,
+            kind: apse::broker::ARM_KIND.to_string(),
+            app: "testapp".into(),
+            instance: "inst".into(),
+            selection: Some("clipboard".into()),
+            mime: None,
+            ttl_ms: None,
+        };
+        let arm_line = apse::broker::encode_arm_request(&arm_req).unwrap();
+        arm_stream.write_all(arm_line.as_bytes()).unwrap();
+        let mut ack_line = String::new();
+        apse::broker::read_line(&mut arm_stream, &mut ack_line).unwrap();
+        let ack = apse::broker::decode_arm_ack(&ack_line).unwrap();
+        assert_eq!(
+            ack.kind,
+            apse::broker::ARM_ACK_KIND,
+            "the arm request must be answered with the arm ack"
+        );
+        assert!(ack.one_shot, "arms are one-shot");
+        assert_eq!(ack.app, "testapp");
+        assert_eq!(ack.instance, "inst");
+        assert_eq!(ack.selection.as_deref(), Some("clipboard"));
+        assert_eq!(
+            ack.ttl_ms,
+            apse::broker::DEFAULT_ARM_TTL_MS,
+            "an absent ttl arms with the default"
+        );
+    }
 
     let (own, foreign) = one_clipboard_session(&public_path, settle, clear_selection)
         .expect("clipboard session with the broker failed");
@@ -3352,10 +3445,11 @@ fn run_broker_session(
         "the gate must have asked the broker exactly once about the foreign read"
     );
     match outcome {
-        BrokerOutcome::AutoAllow => {
-            // The gate is deny by default; only the broker's allow
-            // (and its intent window) could move host data into the
-            // app's memfd.
+        BrokerOutcome::AutoAllow | BrokerOutcome::Armed => {
+            // The gate is deny by default; only an allow from the
+            // broker (and its intent window) could move host data
+            // into the app's memfd — here via the prompted path
+            // (auto-allow) or the consumed one-shot arm.
             assert_eq!(
                 foreign,
                 FOREIGN_DATA.as_bytes(),
@@ -3413,6 +3507,58 @@ fn broker_timeout_fails_closed() {
         apse::proxy::AuditConfig::default(),
         Duration::ZERO,
         false,
+    );
+}
+
+/// Phase 6.5.8: the full chain of the per-instance paste-arm. The
+/// host pre-arms the instance before the session; the dropped
+/// foreign read is consumed by the arm (no prompt) and flows end to
+/// end exactly like the auto-allow case, while the query counter
+/// still proves the gate asked the broker about it.
+#[test]
+fn broker_arm_allows_the_foreign_read() {
+    run_broker_session(
+        BrokerOutcome::Armed,
+        apse::proxy::AuditConfig::default(),
+        Duration::ZERO,
+        false,
+    );
+}
+
+/// Phase 6.5.8: the audit log of an armed foreign read. The same
+/// session shape as [`broker_approval_is_audited`], but the stand-in
+/// broker answers from a consumed pre-armed token, so the foreign
+/// read is audited as `armed` rather than `approved`: the audit
+/// record distinguishes the one-shot pre-authorization from a
+/// prompted consent, which is exactly what `Decision.via` exists for.
+#[test]
+fn armed_approval_is_audited() {
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let audit = apse::proxy::AuditConfig::with_sink(
+        "testapp".into(),
+        "inst".into(),
+        Arc::new(CaptureSink {
+            lines: lines.clone(),
+        }),
+    );
+    run_broker_session(
+        BrokerOutcome::Armed,
+        audit,
+        Duration::from_millis(700),
+        true,
+    );
+
+    let lines = lines.lock().unwrap();
+    assert_eq!(
+        *lines,
+        vec![
+            "app=testapp instance=inst selection=clipboard action=set origin=own",
+            "app=testapp instance=inst selection=clipboard action=read origin=own mime=text/plain gate=forward fd_kind=memfd payload_bytes=13",
+            "app=testapp instance=inst selection=clipboard action=serve origin=own mime=text/plain fd_kind=memfd payload_bytes=13",
+            "app=testapp instance=inst selection=clipboard action=read origin=foreign mime=text/plain gate=armed fd_kind=memfd payload_bytes=11",
+            "app=testapp instance=inst selection=clipboard action=clear origin=foreign",
+        ],
+        "the armed read is audited as `armed`, distinct from a prompted approval"
     );
 }
 

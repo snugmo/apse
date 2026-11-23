@@ -14,7 +14,10 @@
 //!    the waiting proxy receives the answer;
 //! 4. a prompt no one answers expires: the proxy gets a
 //!    `deny/timeout` and the prompt leaves the queue;
-//! 5. decides with nothing to resolve are refused with a reason.
+//! 5. decides with nothing to resolve are refused with a reason;
+//! 6. a `clipboard-arm` pre-authorizes one matching read (the
+//!    one-shot arm map: replace-on-re-arm, mismatch/expiry neither
+//!    consume nor cover, `--auto-decide` refuses).
 
 use std::io::Write as _;
 use std::os::unix::fs::PermissionsExt as _;
@@ -26,8 +29,9 @@ use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 use apse::broker::{
-    ClipboardRead, Decision, UserDecision, decode_decision, decode_error_reply,
-    decode_pending_list, decode_resolution, encode_decide_request, encode_request, read_line,
+    ClipboardRead, Decision, UserDecision, decode_arm_ack, decode_decision, decode_error_reply,
+    decode_pending_list, decode_resolution, encode_arm_request, encode_decide_request,
+    encode_request, read_line,
 };
 
 /// A spawned broker the tests can't outlive (killed on drop, even on
@@ -113,13 +117,24 @@ fn pending_prompts(xdg: &Path) -> Vec<apse::broker::PendingPromptView> {
 /// One held-open proxy consent request (the line a relay would send
 /// when its gate drops a foreign read).
 fn proxy_read_request(stream: &mut UnixStream, app: &str, instance: &str, mime: &str) {
+    proxy_read_request_with_selection(stream, app, instance, "clipboard", mime);
+}
+
+/// As `proxy_read_request`, but with an explicit selection.
+fn proxy_read_request_with_selection(
+    stream: &mut UnixStream,
+    app: &str,
+    instance: &str,
+    selection: &str,
+    mime: &str,
+) {
     let req = ClipboardRead {
         v: apse::broker::PROTOCOL_VERSION,
         kind: apse::broker::REQUEST_KIND.to_string(),
         app: app.into(),
         instance: instance.into(),
         mime: mime.into(),
-        selection: "clipboard".into(),
+        selection: selection.into(),
     };
     stream
         .write_all(encode_request(&req).unwrap().as_bytes())
@@ -143,6 +158,78 @@ fn wait_until(cond: impl Fn() -> bool) {
         );
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+/// One arm request over the broker's main socket (what `apse arm`
+/// does): one line out, one line in.
+fn broker_arm(
+    xdg: &Path,
+    app: &str,
+    instance: &str,
+    selection: Option<&str>,
+    mime: Option<&str>,
+    ttl_ms: Option<u64>,
+) -> String {
+    let req = apse::broker::ClipboardArm {
+        v: apse::broker::PROTOCOL_VERSION,
+        kind: apse::broker::ARM_KIND.to_string(),
+        app: app.into(),
+        instance: instance.into(),
+        selection: selection.map(str::to_string),
+        mime: mime.map(str::to_string),
+        ttl_ms,
+    };
+    let mut stream =
+        UnixStream::connect(broker_socket(xdg)).expect("connecting to the broker socket");
+    stream
+        .write_all(encode_arm_request(&req).unwrap().as_bytes())
+        .expect("writing the arm request");
+    let mut line = String::new();
+    read_line(&mut stream, &mut line).expect("reading the arm reply");
+    line
+}
+
+fn arm(xdg: &Path, app: &str, instance: &str, selection: Option<&str>) -> apse::broker::ArmAck {
+    decode_arm_ack(&broker_arm(xdg, app, instance, selection, None, None))
+        .expect("an interactive broker must ack the arm")
+}
+
+/// Spawn an `--auto-decide` broker: it answers prompts itself and
+/// never binds the session decision socket (so only the broker
+/// socket is waited for).
+fn spawn_auto_decide_broker(xdg: &TempDir, decision: &str) -> Broker {
+    let dir = xdg.path();
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let child = Command::new(env!("CARGO_BIN_EXE_apse"))
+        .args([
+            "broker",
+            "--listen",
+            broker_socket(dir).to_str().unwrap(),
+            "--auto-decide",
+            decision,
+        ])
+        .env("XDG_RUNTIME_DIR", dir)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawning the apse broker failed");
+    wait_for_file(&broker_socket(dir));
+    Broker(Some(child))
+}
+
+/// Deny every prompt currently pending (cleanup for the tests that
+/// deliberately fall back to the interactive prompt).
+fn deny_all_pending(xdg: &Path) {
+    for p in pending_prompts(xdg) {
+        let reply = decider_request(
+            xdg,
+            &encode_decide_request(&UserDecision::Deny, Some(p.id)).unwrap(),
+        );
+        let resolved = decode_resolution(&reply).expect("the resolve reply should decode");
+        assert_eq!(resolved.decision.as_str(), "deny");
+    }
+    wait_until(|| pending_prompts(xdg).is_empty());
 }
 
 /// The heart of the change: two prompts pending at once, listed in
@@ -290,4 +377,203 @@ fn decides_before_any_prompt_are_refused() {
     let err = decode_error_reply(&reply).unwrap();
     assert_eq!(err.reason, apse::broker::REASON_UNKNOWN_PROMPT);
     assert_eq!(err.prompt, Some(3));
+}
+
+/// The arm round trip: the ack carries the effective selection and
+/// TTL (the requested one, or the 10 s default) and an expiry the
+/// broker computed from now.
+#[test]
+fn arm_ack_carries_the_effective_ttl_and_expiry() {
+    let xdg = TempDir::new().unwrap();
+    let _broker = spawn_broker(&xdg, 3000);
+    let dir = xdg.path();
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+
+    let ack = arm(dir, "app-a", "inst-1", Some("clipboard"));
+    assert_eq!(ack.app, "app-a");
+    assert_eq!(ack.instance, "inst-1");
+    assert_eq!(ack.selection.as_deref(), Some("clipboard"));
+    assert!(ack.mime.is_none(), "an unrequested mime must stay open");
+    assert!(ack.one_shot);
+    assert_eq!(ack.ttl_ms, apse::broker::DEFAULT_ARM_TTL_MS);
+    assert!(
+        ack.expires_at_ms >= now_ms + 9_000 && ack.expires_at_ms < now_ms + 11_000,
+        "the expiry is now + the default TTL (got {})",
+        ack.expires_at_ms
+    );
+
+    // A requested TTL is honored and echoed.
+    let line = broker_arm(
+        dir,
+        "app-a",
+        "inst-2",
+        Some("primary"),
+        Some("text/plain"),
+        Some(5000),
+    );
+    let ack = decode_arm_ack(&line).unwrap();
+    assert_eq!(ack.ttl_ms, 5000);
+    assert_eq!(ack.mime.as_deref(), Some("text/plain"));
+}
+
+/// Re-arming the same instance replaces the token (one arm per
+/// instance): the old match no longer covers, the new one does.
+#[test]
+fn re_arming_replaces_the_token() {
+    let xdg = TempDir::new().unwrap();
+    let _broker = spawn_broker(&xdg, 3000);
+    let dir = xdg.path();
+
+    arm(dir, "app-a", "inst-1", Some("clipboard"));
+    arm(dir, "app-a", "inst-1", Some("primary")); // replaces
+
+    // The first arm's selection is no longer covered: it falls back
+    // to the interactive prompt.
+    let mut a = UnixStream::connect(broker_socket(dir)).unwrap();
+    proxy_read_request(&mut a, "app-a", "inst-1", "text/plain");
+    wait_until(|| pending_prompts(dir).len() == 1);
+    deny_all_pending(dir);
+
+    // The re-armed selection is covered: answered at once.
+    let mut b = UnixStream::connect(broker_socket(dir)).unwrap();
+    proxy_read_request_with_selection(&mut b, "app-a", "inst-1", "primary", "text/plain");
+    assert_eq!(
+        proxy_decision(&mut b),
+        Decision::Allow {
+            window_ms: apse::broker::INTENT_WINDOW_MS,
+            via: Some(apse::broker::VIA_ARMED.to_string())
+        }
+    );
+    assert!(pending_prompts(dir).is_empty());
+}
+
+/// A matching read on an armed instance is answered `allow` with
+/// `via: "armed"` at once, and **no prompt ever reaches the queue**
+/// (the decision socket is never involved).
+#[test]
+fn armed_read_is_allowed_without_ever_touching_the_decision_socket() {
+    let xdg = TempDir::new().unwrap();
+    let _broker = spawn_broker(&xdg, 3000);
+    let dir = xdg.path();
+
+    arm(dir, "app-a", "inst-1", Some("clipboard"));
+    let mut a = UnixStream::connect(broker_socket(dir)).unwrap();
+    proxy_read_request(&mut a, "app-a", "inst-1", "text/plain");
+    assert_eq!(
+        proxy_decision(&mut a),
+        Decision::Allow {
+            window_ms: apse::broker::INTENT_WINDOW_MS,
+            via: Some(apse::broker::VIA_ARMED.to_string())
+        }
+    );
+    assert!(
+        pending_prompts(dir).is_empty(),
+        "an armed read must not queue a prompt"
+    );
+}
+
+/// The arm is one-shot: the second matching read finds no token and
+/// falls back to the interactive prompt.
+#[test]
+fn a_consumed_arm_covers_no_second_read() {
+    let xdg = TempDir::new().unwrap();
+    let _broker = spawn_broker(&xdg, 3000);
+    let dir = xdg.path();
+
+    arm(dir, "app-a", "inst-1", Some("clipboard"));
+    let mut a = UnixStream::connect(broker_socket(dir)).unwrap();
+    proxy_read_request(&mut a, "app-a", "inst-1", "text/plain");
+    assert_eq!(
+        proxy_decision(&mut a),
+        Decision::Allow {
+            window_ms: apse::broker::INTENT_WINDOW_MS,
+            via: Some(apse::broker::VIA_ARMED.to_string())
+        }
+    );
+
+    // The token is gone: an identical read now prompts.
+    let mut b = UnixStream::connect(broker_socket(dir)).unwrap();
+    proxy_read_request(&mut b, "app-a", "inst-1", "text/plain");
+    wait_until(|| pending_prompts(dir).len() == 1);
+    deny_all_pending(dir);
+}
+
+/// A read that mismatches the arm (another instance, another mime)
+/// neither consumes the token nor is covered by it; the token
+/// survives for the matching read.
+#[test]
+fn non_matching_reads_neither_consume_nor_cover() {
+    let xdg = TempDir::new().unwrap();
+    let _broker = spawn_broker(&xdg, 3000);
+    let dir = xdg.path();
+
+    // Arm with an explicit mime, so a different-mime read mismatches
+    // (an absent arm mime would match any type).
+    let line = broker_arm(
+        dir,
+        "app-a",
+        "inst-1",
+        Some("clipboard"),
+        Some("text/plain"),
+        None,
+    );
+    decode_arm_ack(&line).unwrap();
+
+    // Another instance of the same app: the cross-instance leak the
+    // arm exists to close.
+    let mut a = UnixStream::connect(broker_socket(dir)).unwrap();
+    proxy_read_request(&mut a, "app-a", "inst-2", "text/plain");
+    // A different mime on the armed instance.
+    let mut b = UnixStream::connect(broker_socket(dir)).unwrap();
+    proxy_read_request(&mut b, "app-a", "inst-1", "text/uri-list");
+    wait_until(|| pending_prompts(dir).len() == 2);
+
+    // Both mismatching reads are still prompting (not covered), and
+    // the armed read still goes through (not consumed).
+    let mut c = UnixStream::connect(broker_socket(dir)).unwrap();
+    proxy_read_request(&mut c, "app-a", "inst-1", "text/plain");
+    assert_eq!(
+        proxy_decision(&mut c),
+        Decision::Allow {
+            window_ms: apse::broker::INTENT_WINDOW_MS,
+            via: Some(apse::broker::VIA_ARMED.to_string())
+        }
+    );
+    deny_all_pending(dir);
+}
+
+/// An arm whose TTL elapses before any read is dropped, never
+/// consumed: a stale arm must not silently permit a later paste.
+#[test]
+fn an_expired_arm_is_neither_consumed_nor_covered() {
+    let xdg = TempDir::new().unwrap();
+    let _broker = spawn_broker(&xdg, 3000);
+    let dir = xdg.path();
+
+    let line = broker_arm(dir, "app-a", "inst-1", Some("clipboard"), None, Some(200));
+    let ack = decode_arm_ack(&line).unwrap();
+    assert_eq!(ack.ttl_ms, 200);
+    std::thread::sleep(Duration::from_millis(500));
+
+    // The matching read now prompts: the expired arm covers nothing.
+    let mut a = UnixStream::connect(broker_socket(dir)).unwrap();
+    proxy_read_request(&mut a, "app-a", "inst-1", "text/plain");
+    wait_until(|| pending_prompts(dir).len() == 1);
+    deny_all_pending(dir);
+}
+
+/// `--auto-decide` brokers answer prompts themselves, so an arm
+/// would be inert: they refuse it with a reason.
+#[test]
+fn an_auto_decide_broker_refuses_arms() {
+    let xdg = TempDir::new().unwrap();
+    let _broker = spawn_auto_decide_broker(&xdg, "deny");
+    let dir = xdg.path();
+
+    let reply = broker_arm(dir, "app-a", "inst-1", Some("clipboard"), None, None);
+    let err = decode_error_reply(&reply).expect("the reply should be an error");
+    assert_eq!(err.reason, apse::broker::REASON_ARM_AUTO_DECIDE);
 }

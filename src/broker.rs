@@ -383,7 +383,7 @@ pub fn encode_request(req: &ClipboardRead) -> io::Result<String> {
 }
 
 /// Decode a request line; the version and kind must match.
-pub(crate) fn decode_request(line: &str) -> Result<ClipboardRead, String> {
+pub fn decode_request(line: &str) -> Result<ClipboardRead, String> {
     let req = decode::<ClipboardRead>(line)?;
     if req.v != PROTOCOL_VERSION {
         return Err(format!(
