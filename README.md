@@ -256,7 +256,7 @@ retained).
 
 The broker is a **host-side user service** (not in the sandbox — it must
 reach the session bus for `notify-send`, and it is the thing that waits
-for *you*). It speaks **N-D-JSON** with two request kinds, both over its
+for *you*). It speaks **N-D-JSON** with three request kinds, all over its
 one socket (`$XDG_RUNTIME_DIR/apse-broker`):
 - **`clipboard-read`** — request/response: the relay's gate dropped a
   foreign read and is asking for consent. The broker announces it with a
@@ -266,6 +266,17 @@ one socket (`$XDG_RUNTIME_DIR/apse-broker`):
 - **`clipboard-write`** — one-way: the relay fired it because the app
   wrote to a selection; the broker runs `notify-send` and closes with no
   reply. Fire-and-forget; a lost notification never affects the write.
+- **`clipboard-arm`** — request/response: a host-side pre-authorization
+  (sent by `apse arm`, never by the relay) of **one** selection read
+  for **one** instance. The broker records a one-shot, TTL-bounded
+  token (default 10 s; a re-arm replaces it) and answers with an ack
+  carrying the effective token. When the relay's gate later drops a
+  read whose identity matches the token (its `(app, instance)`, plus
+  the armed `selection`/`mime` when one was armed), it consumes the
+  token and answers allow **without a prompt**; the relay audits that
+  read as `gate=armed` (a prompted consent stays `gate=approved`). A
+  global (instance-less) arm is refused — it would match every relay's
+  dropped reads — and so is an arm against an `--auto-decide` broker.
 
 The *user's* answer travels over a **second, session-scoped socket**
 (`$XDG_RUNTIME_DIR/apse/decision.sock`, bound once at broker startup):
@@ -279,12 +290,29 @@ apse decide --prompt 3 --decision allow   # resolve a named one
 If the decision socket cannot be bound, the broker degrades: interactive
 prompts are denied at once (`no-decision-socket`) instead of waited on;
 `--auto-decide` mode never binds the socket at all (it answers every
-request automatically — a test hook).
+request automatically — a test hook). The third kind is the
+per-instance paste arm: `apse arm` sends one `clipboard-arm` request
+and prints the effective token. The intended use is a keybinding you
+hit *before* pasting into a sandboxed app — arm, then paste (the app's
+ordinary paste gesture fires the read the token lets through):
+
+```sh
+apse arm --focus                 # the keyboard-focused window (the keybinding form)
+apse arm --app foot --instance 1 # the explicit form (any selection, any mime, 10 s)
+```
+
+In sway: `bindsym Control+Shift+v exec apse arm --focus`. `--focus`
+resolves the focused window through the compositor's i3-IPC tree (by
+the node's pid, never its self-reported app-id) to the apse instance
+and **refuses to guess**: a window that is not a live apse instance is
+an error, not a best effort (a wrong instance would be the exact
+cross-instance leak the prompt exists to close).
 
 ## The `apse` binary
 
-Six subcommands (the relay logic lives in `src/proxy/`, the broker in
-`src/broker.rs`, the sandbox in `src/sandbox/`):
+Seven subcommands (the relay logic lives in `src/proxy/`, the broker in
+`src/broker.rs`, the `--focus` resolution in `src/focus.rs`, the
+sandbox in `src/sandbox/`):
 1. **`run`** — run a command inside the sandbox (the `S → A → B`
    pipeline above). Options: `--app-id` / `--instance-id` (default `app`
    / `1`; feed the UTS hostname (`apse-<app>-<instance>`) and the
@@ -316,7 +344,15 @@ Six subcommands (the relay logic lives in `src/proxy/`, the broker in
    `--decision allow|deny` (without it, lists the pending prompts) and
    `--prompt <id>` (omit: the oldest). Intended for a keybinding or a
    notification action.
-5. **`dbus-proxy`** — a host sidecar wrapping `xdg-dbus-proxy` that
+5. **`arm`** — one-shot client of the broker's `clipboard-arm` kind
+   (the per-instance paste arm; see the broker section above):
+   `--focus` (resolve the keyboard-focused window; XOR with the
+   explicit pair) / `--app <APP>` + `--instance <INSTANCE>`,
+   `--selection clipboard|primary` (omitted: either), `--mime <TYPE>`
+   (omitted: any), `--ttl-millis <MS>` (default 10000),
+   `--broker-socket <path>` (default `$XDG_RUNTIME_DIR/apse-broker`;
+   `APSE_BROKER_SOCKET` honoured).
+6. **`dbus-proxy`** — a host sidecar wrapping `xdg-dbus-proxy` that
    bridges the session bus to a per-instance public D-Bus socket (the
    app's `DBUS_SESSION_BUS_ADDRESS` points at it): `--app-id` /
    `--instance-id` (default `app` / `1`), `--bus-address` (default the
@@ -324,7 +360,7 @@ Six subcommands (the relay logic lives in `src/proxy/`, the broker in
    (default `bus.sock`), repeatable `--see` / `--talk` / `--own`
    (bus-name rules) and `--call` / `--broadcast` (`NAME=RULE` rules),
    `--proxy-bin` (default `xdg-dbus-proxy` on `PATH`).
-6. **`xwayland`** — the optional host-side satellite giving the
+7. **`xwayland`** — the optional host-side satellite giving the
    sandboxed app a per-instance X display (a host-side Xwayland client
    of the desktop compositor; the X socket and the MIT auth file live in
    the instance runtime dir's `x/` subdir — decision #47 — and the app's

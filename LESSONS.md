@@ -1119,3 +1119,30 @@ write-up.
     `relabelto`, and a reader holding a **bound** copy of the old inode is unaffected
     by the unlink (the mount holds the inode). — *found from the 2026-11-13/11-19
     `etc/hosts` failures; fixed in v2.36 (decision #52).*
+
+92. **`/proc/net/unix` rows have exactly six numeric columns before the path
+    (`Num RefCount Protocol Flags Type St Inode`), not nine.** When correlating a
+    process's socket fd (via `/proc/<pid>/fd/<n>` readlink → inode, #90) against
+    the socket's bound path, the hand-rolled parser invented extra columns and
+    read the *state* field as the inode. Count the fields once against a live
+    line (`awk '{print NF}' /proc/net/unix`) and parse by position, not by
+    guesswork. — *found while resolving `--focus`'s broker-socket correlation for
+    the paste-arm plan items (2026-11-19/11-23).*
+
+93. **Rust does not concatenate adjacent string literals in expression position,
+    and `\0` immediately followed by a digit trips `clippy::octal_escapes`.** An
+    N-D-JSON fixture built by gluing `"\0"` next to a numeric literal neither
+    compiles into one string nor passes a deny-warnings clippy (the escape looks
+    like an octal); use `"\x00"` for the NUL byte in any string literal. — *found
+    writing the broker `clipboard-arm` unit-test fixtures (v2.37, decision
+    #53).*
+
+94. **sway keeps an i3-IPC connection open after it replies, so the read must be
+    framed.** `read_to_end` on the GET_TREE reply blocks until the 5 s read
+    timeout (EWOULDBLOCK) — the tree JSON is ~11 KB, the declared header length
+    is authoritative, and the compositor simply never closes the socket (a
+    python probe confirmed: length declared, no EOF for 3 s). Read the 14/12-byte
+    header first (`read_exact`), then exactly the declared payload length, for
+    both the sway and classic dialects. — *found during the 2026-11-23
+    `--focus` field verification of the paste-arm hotkey; fixed in v2.37
+    (decision #53).*

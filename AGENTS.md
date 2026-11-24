@@ -13,7 +13,9 @@ selection audit log) and, with `--broker-socket`, a host-side broker
 (`broker`) that serves a consent prompt (dropped *reads*) and a
 fire-and-forget copy-out notification (app *writes*,
 `--notify-copy-out`); `decide` lists/resolves the broker's pending
-prompts; `dbus-proxy` and `xwayland` run the phase-7.2/7.3 sidecars (the
+prompts; `arm` pre-authorizes the next matching clipboard read into the
+focused (or named) instance, so a paste goes through without a prompt
+(decision #53); `dbus-proxy` and `xwayland` run the phase-7.2/7.3 sidecars (the
 `xdg-dbus-proxy` child, the rootless `Xwayland` satellite). **PLAN.md is
 the authoritative plan and decisions log — read it before non-trivial
 changes. LESSONS.md is a short, living record of hard-won lessons — skim
@@ -24,7 +26,7 @@ it before non-trivial changes (the full write-ups live in
 ## Layout
 
 - `src/main.rs` — binary entry: logging, CLI parse, subcommand dispatch
-  (`run`/`wayland`/`broker`/`decide`/`dbus-proxy`/ `xwayland`). SIGHUP
+  (`run`/`wayland`/`broker`/`decide`/`arm`/`dbus-proxy`/`xwayland`). SIGHUP
   semantics are mode-dependent: `run` terminates the app and exits 129
   (decision
   #33); the `wayland` modes rebuild (in-place re-exec in `--listen`
@@ -34,7 +36,9 @@ it before non-trivial changes (the full write-ups live in
   `--allow-globals`, `--clipboard-policy`, `--broker-socket`,
   `--notify-copy-out`), `broker` (`--listen`/`--socket-activation`,
   `--auto-decide`, `--broker-timeout-millis`), `decide` (`--decision`,
-  `--prompt`), `dbus-proxy` (`--app-id`, `--instance-id`,
+  `--prompt`), `arm` (`--focus` XOR `--app`/`--instance`, `--selection`,
+  `--mime`, `--ttl-millis`, `--broker-socket`), `dbus-proxy`
+  (`--app-id`, `--instance-id`,
   `--bus-address`, `--socket-name`,
   `--see`/`--talk`/`--own`/`--call`/`--broadcast`, `--proxy-bin`),
   `xwayland` (`--app-id`, `--instance-id`, `--display` (default 97),
@@ -51,10 +55,20 @@ it before non-trivial changes (the full write-ups live in
     (`run_signal_loop`/`re_exec`; SIGHUP → rebuild)
   - `broker.rs` — the broker daemon: N-D-JSON, one consent
     `clipboard-read` request/response *and* one one-way
-    `clipboard-write` notification per connection; in interactive mode a
-    session decision socket (`decision.sock`, bound once for the life of
-    the session) carries `decide`'s list/decide requests over a poll(2)
+    `clipboard-write` notification *and* one one-shot `clipboard-arm`
+    pre-authorization per connection (decision #53); in interactive mode
+    a session decision socket (`decision.sock`, bound once for the life
+    of the session) carries `decide`'s list/decide requests over a
+    poll(2)
     main loop
+  - `focus.rs` — the `apse arm --focus` target resolution: a dual-dialect
+    i3-IPC client (sway: 6-byte magic + u32 length + u32 type; classic:
+    u32 magic + u32 length + u16 type) that reads the GET_TREE reply by
+    its declared length (sway keeps the connection open — a
+    `read_to_end` blocks until the read timeout, LESSONS #94) and maps
+    the focused window's node/pid to an apse instance via the window
+    pid's `APSE_APP`/`APSE_INSTANCE` env (refusing to guess when it
+    isn't an apse process, decision #53)
   - `dbus_proxy.rs` — the Phase-7.2 D-Bus sidecar: owns an
     `xdg-dbus-proxy` child (signalfd + pidfd `poll(2)` loop; stops it on
     TERM/INT/HUP); the child's lifetime is a private socketpair handed
@@ -137,10 +151,14 @@ it before non-trivial changes (the full write-ups live in
 - `tests/proxy_integration.rs` — three-party integration tests (fake
   compositor, real wayland-client, the relay): pass-through, allowlist,
   clipboard (incl. the selection-audit records), primary selection,
-  broker consent, copy-out notification
+  broker consent, copy-out notification, and the paste arm (the
+  arm→ack handshake plus the `gate=armed` audit record for the read it
+  covers)
 - `tests/broker_integration.rs` — end-to-end tests of the broker daemon
   as a subprocess: multiple pending prompts on the session decision
-  socket (list/resolve by id, timeout, refused decides)
+  socket (list/resolve by id, timeout, refused decides), and the
+  paste-arm handshake (arm request → one-shot ack, the TTL/mime/selection
+  sweeps, and the `--auto-decide` refusal)
 - `tests/phase0_interface_tables.rs` — checks the generated
   interface/wlr tables against the protocol XMLs
 - `tests/sandbox_integration.rs` — the phase-8.4 suite: the built `apse
@@ -356,11 +374,17 @@ it before non-trivial changes (the full write-ups live in
   `receive` targets; a path is a fatal protocol error.
 - The broker is a **host** user service (`systemd/user/`), not a
   container: it must be able to notify the user.
-- The broker speaks N-D-JSON with **two request kinds** (both over the
+- The broker speaks N-D-JSON with **three request kinds** (all over the
   same socket, dispatched on the line's `kind` field): `clipboard-read`
   (request/response, the consent prompt — the daemon answers after the
-  user decides) and `clipboard-write` (one-way, Phase 6 — the daemon
-  fires `notify-send` and closes with no reply). The write notification
+  user decides), `clipboard-arm` (one-shot pre-authorization — the ack
+  echoes the scope and effective TTL; the next *matching* read consumes
+  the arm and goes through as `via=armed` with no prompt, audited as
+  `gate=armed`; the arm is atomic one-shot, key `(app, instance)`,
+  expired arms are swept on each operation, and `--auto-decide` mode
+  refuses it, decision #53) and `clipboard-write` (one-way, Phase 6 — the
+  daemon fires `notify-send` and closes with no reply). The write
+  notification
   is fire-and-forget and fails open: the relay's `notify_write` uses a 2
   s deadline and never blocks or alters the write. The *user's* answer
   travels over a second, session-scoped socket
@@ -385,9 +409,13 @@ it before non-trivial changes (the full write-ups live in
   See LESSONS.md #15/#16.
 - **This is a personal WIP repo: the rework is phase-by-phase (PLAN.md),
   each phase committed and working.** Done: 5.5 (the Firefox e2e),
-  7.2/7.3 (the `dbus-proxy`/`xwayland` satellites), 8.2 (the SELinux
+  7.2/7.3 (the `dbus-proxy`/`xwayland` satellites), 6.5.8 (the
+  per-instance paste-arm hotkey — `apse arm` pre-authorizes the next
+  matching clipboard read into the focused or named instance, one-shot,
+  decision #53), 8.2 (the SELinux
   module — see the "Per-instance MCS" fact above for what it actually
-  isolates), 8.4 (the integration test suite), 8.5 (the threat-model
+  isolates),
+  8.4 (the integration test suite), 8.5 (the threat-model
   review). Verification level: the full chain is verified at probe level
   (a sandboxed `wayland-info` through the `--proxy` relay into live
   sway) and, under **enforcing mode**, with a real GUI app: `foot`
@@ -401,9 +429,7 @@ it before non-trivial changes (the full write-ups live in
   LESSONS #45-#46). Parked: 6.4 (the varlink tier, until a released
   systemd ships `PIDs` in `StartTransient` — re-checked 2026-11-04: v263
   is still in development; Fedora 45's 262.1 has no user-bus varlink
-  socket), 6.5.8 (the per-instance paste-arm hotkey — a host-side
-  one-shot pre-authorization of one paste into one instance, design in
-  PLAN.md), 6.5.9 (the per-instance copy-out gate — hold-and-release of
+  socket), 6.5.9 (the per-instance copy-out gate — hold-and-release of
   the app's selection *publication*, the opposite direction of 6.5.8),
   and the AppArmor second layer (`docs/apparmor.md`; the
   `change_profile`-clears-`PR_SET_PDEATHSIG` question is in §2.2).
