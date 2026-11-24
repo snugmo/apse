@@ -66,6 +66,25 @@ pub(super) fn build_request(sway_dialect: bool) -> Vec<u8> {
     }
 }
 
+/// The payload length a reply header declares (`None` when the
+/// buffer is shorter than the header). Sway puts the u32 after the
+/// 6-byte magic (offset 6); classic after the 4-byte magic (offset 4).
+pub(super) fn header_payload_len(sway_dialect: bool, buf: &[u8]) -> Option<usize> {
+    let header_size = if sway_dialect {
+        SWAY_HEADER_SIZE
+    } else {
+        CLASSIC_HEADER_SIZE
+    };
+    if buf.len() < header_size {
+        return None;
+    }
+    Some(u32::from_le_bytes(
+        buf[if sway_dialect { 6 } else { 4 }..][..4]
+            .try_into()
+            .unwrap(),
+    ) as usize)
+}
+
 /// Parse a response: returns `Ok((magic_ok, payload))` where
 /// `magic_ok` is true only for the dialect asked for. The payload is
 /// the JSON body after the header.
@@ -83,11 +102,7 @@ pub(super) fn parse_response(sway_dialect: bool, buf: &[u8]) -> Result<(bool, Ve
     } else {
         u32::from_le_bytes(buf[..4].try_into().unwrap()) == CLASSIC_MAGIC
     };
-    let len = u32::from_le_bytes(
-        buf[if sway_dialect { 6 } else { 4 }..][..4]
-            .try_into()
-            .unwrap(),
-    ) as usize;
+    let len = header_payload_len(sway_dialect, buf).unwrap();
     let body = &buf[header_size..];
     if len > body.len() {
         bail!("the IPC reply's payload is truncated ({len} of its bytes arrived)");
@@ -160,10 +175,26 @@ fn ipc_get_tree(socket: &path::Path, sway: bool) -> Result<Value> {
     stream
         .write_all(&build_request(sway))
         .map_err(|e| anyhow!("writing the GET_TREE request to {socket:?} failed: {e}"))?;
-    let mut buf = Vec::new();
+    // The compositor keeps the connection open after the reply (sway
+    // never closes it), so `read_to_end` would block until the read
+    // timeout: read the header, then exactly the declared payload
+    // length.
+    let header_size = if sway {
+        SWAY_HEADER_SIZE
+    } else {
+        CLASSIC_HEADER_SIZE
+    };
+    let mut header = vec![0u8; header_size];
     stream
-        .read_to_end(&mut buf)
-        .map_err(|e| anyhow!("reading the GET_TREE reply from {socket:?} failed: {e}"))?;
+        .read_exact(&mut header)
+        .map_err(|e| anyhow!("reading the reply header from {socket:?} failed: {e}"))?;
+    let len = header_payload_len(sway, &header)
+        .ok_or_else(|| anyhow!("the reply from {socket:?} is shorter than its header"))?;
+    let mut buf = vec![0u8; header_size + len];
+    buf[..header_size].copy_from_slice(&header);
+    stream
+        .read_exact(&mut buf[header_size..])
+        .map_err(|e| anyhow!("reading the GET_TREE payload from {socket:?} failed: {e}"))?;
     let (magic_ok, payload) = parse_response(sway, &buf)?;
     if !magic_ok {
         bail!(
