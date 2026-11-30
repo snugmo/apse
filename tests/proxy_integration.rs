@@ -54,6 +54,16 @@
 //! session; the dropped foreign read is then consumed by the arm,
 //! allowed without a prompt, and audited as `armed` (not `approved`)
 //! while the data flows end to end.
+//!
+//! The copy-out-gate tests (Phase 6.5.9) run the opposite
+//! direction: the proxy's copy-out gate holds the app's
+//! `set_selection` (the *publication* of a selection — the data
+//! would move out of the sandbox on a later `receive`) until it is
+//! released on the per-instance arm socket (`apse arm --out` pokes
+//! the holding relay) or expired (the app destroys its source, or
+//! the TTL elapses — the unit test covers the TTL). The hold never
+//! reaches the compositor; the release forwards the stored request
+//! and the app's own read-back of the echo flows end to end.
 
 use std::io::{Read as _, Seek, SeekFrom, Write as _};
 use std::os::fd::{AsFd, OwnedFd};
@@ -68,7 +78,7 @@ use wayland_client::protocol::{
     wl_buffer, wl_callback, wl_compositor, wl_data_device, wl_data_device_manager, wl_data_offer,
     wl_data_source, wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_surface,
 };
-use wayland_client::{Connection, Dispatch, QueueHandle};
+use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle};
 use wayland_server::Dispatch as ServerDispatch;
 use wayland_server::backend::{ClientData, ClientId, DisconnectReason};
 use wayland_server::protocol::{
@@ -1593,6 +1603,744 @@ fn clipboard_deny_is_audited_with_a_drop() {
             "app=testapp instance=inst selection=clipboard action=clear origin=foreign",
         ],
         "the session's five selection events: the drop is immediate, the probes settle in the window"
+    );
+}
+
+// ------------------------------------------------------------------------
+// Phase 6.5.9: the copy-out gate (hold-and-release)
+// ------------------------------------------------------------------------
+//
+// The gate is the opposite direction of the Phase 3/5 receive-gate:
+// the app's `set_selection` — the *publication* of a selection, the
+// one request that moves data *out* of the sandbox — is **held** by
+// the relay: the compositor never sees it, the host selection stays
+// what it was, and the data never leaves the sandbox. The hold is
+// released by an `apse arm --out` on the relay's per-instance arm
+// socket (the event loop pokes the holding relay's release
+// socketpair; the relay forwards the stored request bytes and
+// answers a frame) or expired (the app destroys its source, or the
+// 30 s TTL elapses — the TTL is covered by the unit test
+// `relay_expire_held_audits_and_clears_on_ttl`, the destroy by
+// [`gate_destroy_expires_hold`]).
+//
+// All six tests run under `ClipboardPolicy::Deny` with the gate on,
+// against the same data-device fake compositor as the clipboard
+// tests:
+//
+//   - [`gate_hold_keeps_selection_on_compositor`] — the hold: one
+//     `gate=held` audit line, and the compositor's `received` log
+//     stays empty (the set never crossed);
+//   - [`gate_release_forwards_and_echoes`] — the release: the ack,
+//     the compositor's echo, and the app's own read-back of the
+//     echo flowing end to end through the unchanged serve path;
+//   - [`gate_destroy_expires_hold`] — a `destroy` of the held
+//     source expires the hold (`gate=expired`); a later arm has
+//     nothing to release;
+//   - [`gate_arm_nothing_pending`] — an arm request with no relay
+//     at all: `released: false`, no audit;
+//   - [`gate_replace_keeps_latest`] — a second copy replaces the
+//     pending one; the release forwards only the latest;
+//   - [`gate_two_instances_isolated`] — two relays, one hold: the
+//     release map is keyed by selection, so exactly one `gate=held`
+//     and one `gate=released` line are produced (the audit identity
+//     is per-proxy, so the assertion is on the counts).
+
+/// The world of one gate test: a scratch dir with the public,
+/// tagged, and per-instance arm sockets; the gate proxy
+/// (`ClipboardPolicy::Deny`, copy-out gate on, release map, arm
+/// listener) and the data-device fake compositor as threads.
+/// Dropping it tears the whole thing down.
+struct GateWorld {
+    _dir: tempfile::TempDir,
+    public_path: PathBuf,
+    arm_path: PathBuf,
+    stop: Arc<AtomicBool>,
+    live: Arc<AtomicUsize>,
+    /// The fake compositor's `(origin, mime)` log of served reads.
+    received: Arc<Mutex<Vec<(String, String)>>>,
+    proxy: Option<thread::JoinHandle<std::io::Result<apse::proxy::LoopEnd>>>,
+    comp: Option<thread::JoinHandle<std::io::Result<()>>>,
+}
+
+impl Drop for GateWorld {
+    fn drop(&mut self) {
+        // A bounded wait for the live clients to go: a panic
+        // mid-test must not turn the teardown into a second panic.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while self.live.load(Ordering::SeqCst) != 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = self.comp.take().expect("the spawn above");
+        let _ = self.proxy.take().expect("the spawn above");
+    }
+}
+
+/// Spawn the gate world: the proxy and the data-device fake
+/// compositor over a fresh scratch dir. The arm socket lives at the
+/// *parent* level of the instance dir, like in the deployment
+/// (`$XDG_RUNTIME_DIR/apse/`): `dir` stands in for the runtime dir.
+fn spawn_gate_session(audit: apse::proxy::AuditConfig) -> GateWorld {
+    let dir = tempfile::tempdir().unwrap();
+    let public_path = dir.path().join("wl-public");
+    let tagged_path = dir.path().join("wl-tagged");
+    let runtime_dir = dir.path().join("apse");
+    std::fs::create_dir_all(&runtime_dir).unwrap();
+    let arm_path = runtime_dir.join(apse::proxy::arm_socket_name("testapp", "inst"));
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let ready = Arc::new(AtomicBool::new(false));
+    let live: Arc<AtomicUsize> = Arc::default();
+    let received: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
+
+    let public = apse::proxy::bind_listener(&public_path).unwrap();
+    let arm_listener = apse::proxy::bind_listener(&arm_path).unwrap();
+    let release_map = apse::proxy::ReleaseMap::default();
+    let tagged_for_proxy = tagged_path.clone();
+    let stop_proxy = stop.clone();
+    let proxy = thread::Builder::new()
+        .name("gate-proxy".into())
+        .spawn(move || {
+            apse::proxy::event_loop(
+                &public,
+                &tagged_for_proxy,
+                &apse::proxy::Policy::all(),
+                apse::proxy::ClipboardPolicy::Deny,
+                audit,
+                None,
+                true,
+                Some(release_map),
+                Some(&arm_listener),
+                Some(stop_proxy),
+            )
+        })
+        .unwrap();
+
+    let (ready_c, live_c, recv_c) = (ready.clone(), live.clone(), received.clone());
+    let stop_comp = stop.clone();
+    let comp = thread::Builder::new()
+        .name("gate-fake-compositor".into())
+        .spawn(move || {
+            run_fake_data_device_compositor(tagged_path, ready_c, stop_comp, live_c, recv_c)
+        })
+        .unwrap();
+
+    wait_until(|| ready.load(Ordering::SeqCst), 10);
+
+    GateWorld {
+        _dir: dir,
+        public_path,
+        arm_path,
+        stop,
+        live,
+        received,
+        proxy: Some(proxy),
+        comp: Some(comp),
+    }
+}
+
+/// The app for the gate tests: it copies (`copies` back-to-back
+/// `set_selection`s in one flush, each with its own source offering
+/// text/plain) and — when `read_back` — performs the read-back on
+/// the first `selection` echo (the compositor's confirmation of a
+/// *released* set) into a memfd. In the hold tests the compositor
+/// never sees the set, so no echo ever arrives and nothing blocks:
+/// the session ends with the copy flush (and, for the destroy test,
+/// an explicit `source.destroy`).
+struct GateApp {
+    /// `(global name, interface, version)` from `wl_registry.global`.
+    globals: Vec<(u32, String, u32)>,
+    /// Whether the first `selection` echo triggers the read-back.
+    read_back: bool,
+    /// Set when the read-back request was queued.
+    read_requested: Arc<AtomicBool>,
+    /// Set when the compositor's `send` wrote the memfd.
+    data_written: Arc<AtomicBool>,
+    /// The memfd the read-back flows into.
+    read_fd: OwnedFd,
+    /// How many `selection` events with a non-NULL offer arrived.
+    selections: u32,
+    /// The app's `wl_data_device` (the selection events are on it).
+    device: Option<wl_data_device::WlDataDevice>,
+    /// The app's sources (kept alive: a held write names one).
+    sources: Vec<wl_data_source::WlDataSource>,
+}
+
+impl Dispatch<wl_registry::WlRegistry, ()> for GateApp {
+    fn event(
+        state: &mut Self,
+        _resource: &wl_registry::WlRegistry,
+        event: wl_registry::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let wl_registry::Event::Global {
+            name,
+            interface,
+            version,
+        } = event
+        {
+            state.globals.push((name, interface, version));
+        }
+    }
+}
+
+impl Dispatch<wl_data_device::WlDataDevice, ()> for GateApp {
+    fn event(
+        state: &mut Self,
+        _resource: &wl_data_device::WlDataDevice,
+        event: wl_data_device::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let wl_data_device::Event::Selection { id: Some(offer) } = event {
+            state.selections += 1;
+            // The read-back of the (released) own selection: the
+            // gate must forward it, exactly like in the plain deny
+            // tests. Only the first echo — the later (foreign) one
+            // is destroyed without a read, so the audit stays exact.
+            if state.read_back
+                && state.selections == 1
+                && !state.read_requested.load(Ordering::SeqCst)
+            {
+                offer.receive("text/plain".into(), state.read_fd.as_fd());
+                state.read_requested.store(true, Ordering::SeqCst);
+            }
+            offer.destroy();
+        }
+    }
+
+    // The `data_offer` event creates a `wl_data_offer` child; the
+    // macro above only handles events, so the user-data
+    // specialization has to be given explicitly.
+    wayland_client::event_created_child!(GateApp, wl_data_device::WlDataDevice, [
+        wl_data_device::EVT_DATA_OFFER_OPCODE => (wl_data_offer::WlDataOffer, ()),
+    ]);
+}
+
+impl Dispatch<wl_data_source::WlDataSource, ()> for GateApp {
+    fn event(
+        state: &mut Self,
+        _resource: &wl_data_source::WlDataSource,
+        event: wl_data_source::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        // The (fake) compositor asks the app — the selection owner
+        // of the released set — to write its own data into the
+        // requester's fd (the per-mime byte flow behind a set; the
+        // relay audits it as a `serve`).
+        if let wl_data_source::Event::Send { mime_type, fd } = event
+            && mime_type == "text/plain"
+        {
+            let mut f = std::fs::File::from(fd);
+            f.write_all(OWN_DATA.as_bytes())
+                .expect("write the offered data");
+            state.data_written.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+no_events!(
+    GateApp,
+    wl_data_device_manager::WlDataDeviceManager,
+    wl_data_device_manager::Event
+);
+no_events!(GateApp, wl_seat::WlSeat, wl_seat::Event);
+no_events!(GateApp, wl_data_offer::WlDataOffer, wl_data_offer::Event);
+
+/// A live gate session: the connected app plus its event queue.
+struct GateSession {
+    app: GateApp,
+    eq: EventQueue<GateApp>,
+    _conn: Connection,
+}
+
+impl GateSession {
+    /// Connect the app, bind the data-device stack, and send
+    /// `copies` `set_selection`s (each with its own fresh source)
+    /// in one flush.
+    fn new(public_path: &Path, copies: u32, read_back: bool) -> Self {
+        let read_fd = rustix::fs::memfd_create("apse-gate-read", rustix::fs::MemfdFlags::empty())
+            .expect("memfd for the read-back");
+        let stream = UnixStream::connect(public_path).expect("connect the public socket");
+        let conn = Connection::from_socket(stream).expect("wayland connection");
+        let mut app = GateApp {
+            globals: Vec::new(),
+            read_back,
+            read_requested: Arc::new(AtomicBool::new(false)),
+            data_written: Arc::new(AtomicBool::new(false)),
+            read_fd,
+            selections: 0,
+            device: None,
+            sources: Vec::new(),
+        };
+        let mut eq = conn.new_event_queue::<GateApp>();
+        let qh = eq.handle();
+        let display = conn.display();
+        let registry = display.get_registry(&qh, ());
+        eq.roundtrip(&mut app).expect("registry roundtrip");
+
+        let ddm_name = app
+            .globals
+            .iter()
+            .find(|(_, iface, _)| iface == "wl_data_device_manager")
+            .expect("no wl_data_device_manager global in the registry")
+            .0;
+        let seat_name = app
+            .globals
+            .iter()
+            .find(|(_, iface, _)| iface == "wl_seat")
+            .expect("no wl_seat global in the registry")
+            .0;
+
+        let ddm = registry.bind::<wl_data_device_manager::WlDataDeviceManager, (), GateApp>(
+            ddm_name,
+            3,
+            &qh,
+            (),
+        );
+        let seat = registry.bind::<wl_seat::WlSeat, (), GateApp>(seat_name, 10, &qh, ());
+        let device = ddm.get_data_device(&seat, &qh, ());
+        app.device = Some(device);
+        for _ in 0..copies {
+            let source = ddm.create_data_source(&qh, ());
+            source.offer("text/plain".into());
+            app.device
+                .as_ref()
+                .expect("the device was created above")
+                .set_selection(Some(&source), 0);
+            app.sources.push(source);
+        }
+        // One flush: the copies (both, for the replace test) leave
+        // in one datagram, the way a real client's batched writes
+        // do.
+        eq.flush().expect("flush the copies");
+        Self {
+            app,
+            eq,
+            _conn: conn,
+        }
+    }
+
+    /// Destroy the app's sources: the source of a held write
+    /// expires the hold (the relay audits `gate=expired`).
+    fn destroy_sources(&mut self) {
+        for source in &self.app.sources {
+            source.destroy();
+        }
+        self.eq.flush().expect("flush the destroys");
+    }
+
+    /// Pump until the read-back's data is in the memfd (the
+    /// compositor's echo arrives after the release; the serve
+    /// writes the memfd out of band on a `send` event).
+    fn wait_read_back(&mut self, secs: u64) {
+        let deadline = Instant::now() + Duration::from_secs(secs);
+        loop {
+            self.eq.blocking_dispatch(&mut self.app).expect("dispatch");
+            if self.app.data_written.load(Ordering::SeqCst) {
+                break;
+            }
+            if Instant::now() > deadline {
+                panic!(
+                    "read-back data never arrived (selections={}, requested={})",
+                    self.app.selections,
+                    self.app.read_requested.load(Ordering::SeqCst)
+                );
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Pump until `n` `selection` events have arrived (the echo of
+    /// a released set), for the tests that don't read back.
+    fn wait_selections(&mut self, n: u32, secs: u64) {
+        let deadline = Instant::now() + Duration::from_secs(secs);
+        loop {
+            self.eq.blocking_dispatch(&mut self.app).expect("dispatch");
+            if self.app.selections >= n {
+                break;
+            }
+            if Instant::now() > deadline {
+                panic!(
+                    "waited {secs}s for {n} selection events (got {})",
+                    self.app.selections
+                );
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// The memfd's contents (the fd is duped — it stays with the
+    /// session until the connection closes).
+    fn read_back_data(&self) -> Vec<u8> {
+        let dup = rustix::io::dup(&self.app.read_fd).expect("dup the read-back fd");
+        let mut f = std::fs::File::from(dup);
+        f.seek(SeekFrom::Start(0)).expect("seek the memfd");
+        let mut data = Vec::new();
+        f.read_to_end(&mut data).expect("read the memfd");
+        data
+    }
+}
+
+/// One `apse arm --out` on the world's arm socket (the same client
+/// pattern as `run_arm` in `main.rs`): wait until at least `held`
+/// `gate=held` audit lines are in (the relay has processed the
+/// app's copy; `0` skips the wait), send the release request, and
+/// return the relay's ack.
+fn arm_release_after(
+    arm_path: &Path,
+    lines: &Arc<Mutex<Vec<String>>>,
+    held: usize,
+    selection: Option<&str>,
+) -> apse::broker::ArmReleaseAck {
+    wait_until(
+        || {
+            lines
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|l| l.contains("gate=held"))
+                .count()
+                >= held
+        },
+        10,
+    );
+    let mut stream = UnixStream::connect(arm_path).expect("connect the arm socket");
+    let _ = stream.set_read_timeout(Some(apse::broker::DECIDER_READ_TIMEOUT));
+    let req = apse::broker::ArmRelease {
+        v: apse::broker::PROTOCOL_VERSION,
+        kind: apse::broker::ARM_RELEASE_KIND.to_string(),
+        app: "testapp".into(),
+        instance: "inst".into(),
+        selection: selection.map(str::to_string),
+    };
+    let line = apse::broker::encode_arm_release(&req).expect("encode the release request");
+    stream
+        .write_all(line.as_bytes())
+        .expect("send the release request");
+    let mut ack_line = String::new();
+    apse::broker::read_line(&mut stream, &mut ack_line).expect("read the release ack");
+    apse::broker::decode_arm_release_ack(&ack_line).expect("decode the release ack")
+}
+
+/// The hold: the app's `set_selection` is stored by the relay and
+/// never forwarded — one `gate=held` audit line, the compositor's
+/// `received` log stays empty, and the hold stands (no release, no
+/// expiry) as long as the app lives.
+#[test]
+fn gate_hold_keeps_selection_on_compositor() {
+    let _ = env_logger::Builder::new()
+        .filter_level(::log::LevelFilter::Info)
+        .try_init();
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let audit = apse::proxy::AuditConfig::with_sink(
+        "testapp".into(),
+        "inst".into(),
+        Arc::new(CaptureSink {
+            lines: lines.clone(),
+        }),
+    );
+    let world = spawn_gate_session(audit);
+    let _session = GateSession::new(&world.public_path, 1, false);
+
+    wait_until(
+        || {
+            lines
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|l| l.contains("gate=held"))
+        },
+        10,
+    );
+    // Give a wrong follow-up (a release, an early expiry) a
+    // chance to show up: the hold stands.
+    thread::sleep(Duration::from_millis(500));
+
+    assert_eq!(
+        *lines.lock().unwrap(),
+        vec!["app=testapp instance=inst selection=clipboard action=set origin=own gate=held"],
+        "the held set is audited once, and nothing else happens"
+    );
+    assert!(
+        world.received.lock().unwrap().is_empty(),
+        "the set never crossed to the compositor"
+    );
+}
+
+/// The release: an `apse arm --out` on the per-instance arm socket
+/// pokes the holding relay; the relay forwards the stored
+/// `set_selection` to the compositor, which echoes it, and the
+/// app's own read-back of the echo flows end to end through the
+/// unchanged serve path — audited `held`, `released`, and the
+/// read/serve round trip.
+#[test]
+fn gate_release_forwards_and_echoes() {
+    let _ = env_logger::Builder::new()
+        .filter_level(::log::LevelFilter::Info)
+        .try_init();
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let audit = apse::proxy::AuditConfig::with_sink(
+        "testapp".into(),
+        "inst".into(),
+        Arc::new(CaptureSink {
+            lines: lines.clone(),
+        }),
+    );
+    let world = spawn_gate_session(audit);
+    let mut session = GateSession::new(&world.public_path, 1, true);
+
+    // The host side of the release, on its own thread: the main
+    // thread must keep pumping the app for the echo.
+    let arm_path = world.arm_path.clone();
+    let lines_c = lines.clone();
+    let armer = thread::Builder::new()
+        .name("gate-armer".into())
+        .spawn(move || arm_release_after(&arm_path, &lines_c, 1, Some("clipboard")))
+        .unwrap();
+
+    // The released set reaches the compositor; its echo triggers
+    // the read-back, which the gate forwards (the app's own data).
+    session.wait_read_back(15);
+    let ack = armer.join().expect("armer thread");
+    assert!(ack.released, "the held write must be released");
+    assert_eq!(ack.selection.as_deref(), Some("clipboard"));
+
+    // The read-back payload: the compositor served it from the
+    // app's source.
+    assert_eq!(session.read_back_data(), OWN_DATA.as_bytes());
+    // The relay's size probes settle in two 250 ms ticks.
+    thread::sleep(Duration::from_millis(800));
+    drop(session);
+    wait_until(|| world.live.load(Ordering::SeqCst) == 0, 10);
+
+    assert_eq!(
+        *lines.lock().unwrap(),
+        vec![
+            "app=testapp instance=inst selection=clipboard action=set origin=own gate=held",
+            "app=testapp instance=inst selection=clipboard action=set origin=own gate=released",
+            "app=testapp instance=inst selection=clipboard action=read origin=own mime=text/plain gate=forward fd_kind=memfd payload_bytes=13",
+            "app=testapp instance=inst selection=clipboard action=serve origin=own mime=text/plain fd_kind=memfd payload_bytes=13",
+        ],
+        "held, released, then the own read-back round trip"
+    );
+    assert_eq!(
+        *world.received.lock().unwrap(),
+        vec![("own".to_string(), "text/plain".to_string())],
+        "the compositor served exactly the one (own) read"
+    );
+}
+
+/// The destroy trigger: the app destroys the source of the held
+/// write; the relay expires the hold (`gate=expired`, the release
+/// map entry goes) and a later arm has nothing to release.
+#[test]
+fn gate_destroy_expires_hold() {
+    let _ = env_logger::Builder::new()
+        .filter_level(::log::LevelFilter::Info)
+        .try_init();
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let audit = apse::proxy::AuditConfig::with_sink(
+        "testapp".into(),
+        "inst".into(),
+        Arc::new(CaptureSink {
+            lines: lines.clone(),
+        }),
+    );
+    let world = spawn_gate_session(audit);
+    let mut session = GateSession::new(&world.public_path, 1, false);
+
+    wait_until(
+        || {
+            lines
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|l| l.contains("gate=held"))
+        },
+        10,
+    );
+    session.destroy_sources();
+    wait_until(
+        || {
+            lines
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|l| l.contains("gate=expired"))
+        },
+        10,
+    );
+    drop(session);
+    wait_until(|| world.live.load(Ordering::SeqCst) == 0, 10);
+
+    // The hold is gone: the arm has nothing to release.
+    let ack = arm_release_after(&world.arm_path, &lines, 1, Some("clipboard"));
+    assert!(
+        !ack.released,
+        "a destroyed source leaves nothing to release"
+    );
+
+    assert_eq!(
+        *lines.lock().unwrap(),
+        vec![
+            "app=testapp instance=inst selection=clipboard action=set origin=own gate=held",
+            "app=testapp instance=inst selection=clipboard action=set origin=own gate=expired",
+        ],
+        "the hold, then its expiry on the source's destroy"
+    );
+    assert!(
+        world.received.lock().unwrap().is_empty(),
+        "the expired set never crossed to the compositor"
+    );
+}
+
+/// An arm request with no relay at all (no app connected): the
+/// event loop's release map is empty, the ack says nothing was
+/// released, and no audit line exists.
+#[test]
+fn gate_arm_nothing_pending() {
+    let _ = env_logger::Builder::new()
+        .filter_level(::log::LevelFilter::Info)
+        .try_init();
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let audit = apse::proxy::AuditConfig::with_sink(
+        "testapp".into(),
+        "inst".into(),
+        Arc::new(CaptureSink {
+            lines: lines.clone(),
+        }),
+    );
+    let world = spawn_gate_session(audit);
+
+    let ack = arm_release_after(&world.arm_path, &lines, 0, Some("clipboard"));
+    assert!(!ack.released, "nothing was held, nothing was released");
+    assert!(
+        lines.lock().unwrap().is_empty(),
+        "no selection traffic, no audit"
+    );
+    assert!(
+        world.received.lock().unwrap().is_empty(),
+        "the compositor never saw anything"
+    );
+}
+
+/// A second copy replaces the pending one: two `gate=held` lines,
+/// and the release forwards only the latest (one echo, one
+/// read-back round trip).
+#[test]
+fn gate_replace_keeps_latest() {
+    let _ = env_logger::Builder::new()
+        .filter_level(::log::LevelFilter::Info)
+        .try_init();
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let audit = apse::proxy::AuditConfig::with_sink(
+        "testapp".into(),
+        "inst".into(),
+        Arc::new(CaptureSink {
+            lines: lines.clone(),
+        }),
+    );
+    let world = spawn_gate_session(audit);
+    let mut session = GateSession::new(&world.public_path, 2, true);
+
+    // The host side of the release, on its own thread: the main
+    // thread must keep pumping the app for the echo.
+    let arm_path = world.arm_path.clone();
+    let lines_c = lines.clone();
+    let armer = thread::Builder::new()
+        .name("gate-armer".into())
+        .spawn(move || arm_release_after(&arm_path, &lines_c, 2, Some("clipboard")))
+        .unwrap();
+
+    session.wait_read_back(15);
+    let ack = armer.join().expect("armer thread");
+    assert!(ack.released, "the (replaced) latest hold must be released");
+    assert_eq!(ack.selection.as_deref(), Some("clipboard"));
+    assert_eq!(session.read_back_data(), OWN_DATA.as_bytes());
+    // The relay's size probes settle in two 250 ms ticks.
+    thread::sleep(Duration::from_millis(800));
+    drop(session);
+    wait_until(|| world.live.load(Ordering::SeqCst) == 0, 10);
+
+    assert_eq!(
+        *lines.lock().unwrap(),
+        vec![
+            "app=testapp instance=inst selection=clipboard action=set origin=own gate=held",
+            "app=testapp instance=inst selection=clipboard action=set origin=own gate=held",
+            "app=testapp instance=inst selection=clipboard action=set origin=own gate=released",
+            "app=testapp instance=inst selection=clipboard action=read origin=own mime=text/plain gate=forward fd_kind=memfd payload_bytes=13",
+            "app=testapp instance=inst selection=clipboard action=serve origin=own mime=text/plain fd_kind=memfd payload_bytes=13",
+        ],
+        "the replaced copy holds twice, the release forwards once"
+    );
+    assert_eq!(
+        *world.received.lock().unwrap(),
+        vec![("own".to_string(), "text/plain".to_string())],
+        "the compositor served exactly the one (own) read of the latest set"
+    );
+}
+
+/// Two relays (two app connections), one hold: the release map is
+/// keyed by selection, so the release goes to the one relay that
+/// holds — exactly one `gate=held` and one `gate=released` line in
+/// total (the audit identity is per-proxy, not per-relay, so the
+/// assertion is on the counts).
+#[test]
+fn gate_two_instances_isolated() {
+    let _ = env_logger::Builder::new()
+        .filter_level(::log::LevelFilter::Info)
+        .try_init();
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let audit = apse::proxy::AuditConfig::with_sink(
+        "testapp".into(),
+        "inst".into(),
+        Arc::new(CaptureSink {
+            lines: lines.clone(),
+        }),
+    );
+    let world = spawn_gate_session(audit);
+    let mut first = GateSession::new(&world.public_path, 1, false);
+    let second = GateSession::new(&world.public_path, 0, false);
+
+    wait_until(
+        || {
+            lines
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|l| l.contains("gate=held"))
+                .count()
+                == 1
+        },
+        10,
+    );
+    let ack = arm_release_after(&world.arm_path, &lines, 1, Some("clipboard"));
+    assert!(ack.released, "the holding relay's write must be released");
+
+    // The echo reaches the (first) app that copied — proof the
+    // forwarded bytes are a valid set_selection.
+    first.wait_selections(1, 10);
+    drop(first);
+    drop(second);
+    wait_until(|| world.live.load(Ordering::SeqCst) == 0, 10);
+
+    assert_eq!(
+        *lines.lock().unwrap(),
+        vec![
+            "app=testapp instance=inst selection=clipboard action=set origin=own gate=held",
+            "app=testapp instance=inst selection=clipboard action=set origin=own gate=released",
+        ],
+        "one relay holds, one relay releases; the quiet relay stays silent"
+    );
+    assert!(
+        world.received.lock().unwrap().is_empty(),
+        "no read was requested, so the compositor served nothing"
     );
 }
 

@@ -2351,4 +2351,326 @@ mod tests {
         assert_eq!(c.to_bytes_with_nul(), b"LISTEN_FDS=3\0");
         assert!(osstring_bytes_to_cstring(b"has\0nul").is_err());
     }
+
+    // ----------------------------------------------------------------
+    // The copy-out gate (Phase 6.5.9)
+    // ----------------------------------------------------------------
+
+    /// A capturing audit sink for the gate unit tests: records the
+    /// rendered lines in emission order.
+    struct RecordSink {
+        lines: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl AuditSink for RecordSink {
+        fn audit(&self, app: &str, instance: &str, record: &AuditRecord) {
+            self.lines
+                .lock()
+                .unwrap()
+                .push(format_audit(app, instance, record));
+        }
+    }
+
+    fn recording_audit() -> (AuditConfig, Arc<Mutex<Vec<String>>>) {
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let audit = AuditConfig::with_sink(
+            "testapp".into(),
+            "inst".into(),
+            Arc::new(RecordSink {
+                lines: lines.clone(),
+            }),
+        );
+        (audit, lines)
+    }
+
+    /// A gate over a fresh release socketpair, both ends live.
+    fn fresh_gate() -> (CopyOutGate, Arc<OwnedFd>) {
+        let (signal, release_write) = gate_socketpair().unwrap();
+        let release_write = Arc::new(release_write);
+        let gate = CopyOutGate::new(signal, release_write.clone());
+        (gate, release_write)
+    }
+
+    /// A held clipboard write whose raw bytes are a known pattern and
+    /// whose source id and expiry are set by the caller.
+    fn held(raw: Vec<u8>, source_id: u32, expires_at: Instant) -> HeldWrite {
+        HeldWrite {
+            raw,
+            source_id,
+            expires_at,
+        }
+    }
+
+    /// Drain every byte currently queued on a unix stream socket
+    /// without blocking. A stream socket never delivers EOF unless
+    /// its peer shuts it down or drops it, so a blocking
+    /// `read_to_end` on a live protocol socket hangs forever (the
+    /// release forwards over the socket and never shuts it down) —
+    /// the drain ends on EAGAIN, exactly how the relay's own read
+    /// loop works (LESSONS #95).
+    fn drain_socket(stream: &UnixStream) -> Vec<u8> {
+        let mut got = Vec::new();
+        let mut buf = [0u8; 256];
+        loop {
+            let n = match rustix::net::recv(stream.as_fd(), &mut buf, RecvFlags::DONTWAIT) {
+                Ok((_, n)) => n,
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock) => break,
+                Err(e) => panic!("drain: {e:?}"),
+            };
+            if n == 0 {
+                break;
+            }
+            got.extend_from_slice(&buf[..n]);
+        }
+        got
+    }
+
+    #[test]
+    fn gate_socketpair_creates_a_working_pair() {
+        let (a, b) = gate_socketpair().unwrap();
+        rustix::net::send(a.as_fd(), b"x", SendFlags::DONTWAIT).unwrap();
+        let mut buf = [0u8; 1];
+        let (n, _) = rustix::net::recv(b.as_fd(), &mut buf, RecvFlags::DONTWAIT).unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(buf, [b'x']);
+    }
+
+    #[test]
+    fn gate_slot_mut_maps_the_two_selections_and_refuses_drag() {
+        let (mut g, _) = fresh_gate();
+        // Each selection lands in its own slot.
+        assert!(g.slot_mut("clipboard").is_some());
+        assert!(g.slot_mut("primary").is_some());
+        g.held_clipboard = Some(held(b"c".into(), 1, far_future()));
+        g.held_primary = Some(held(b"p".into(), 2, far_future()));
+        assert!(g.held_clipboard.is_some());
+        assert!(g.held_primary.is_some());
+        // A drag is never held.
+        assert!(g.slot_mut("drag").is_none());
+        // An unknown selection is a no-op too (defensive).
+        assert!(g.slot_mut("nope").is_none());
+    }
+
+    #[test]
+    fn gate_has_pending_tracks_the_slots() {
+        let (mut g, _) = fresh_gate();
+        assert!(!g.has_pending());
+        g.held_clipboard = Some(held(b"c".into(), 1, far_future()));
+        assert!(g.has_pending());
+        g.held_clipboard = None;
+        assert!(!g.has_pending());
+        g.held_primary = Some(held(b"p".into(), 2, far_future()));
+        assert!(g.has_pending());
+    }
+
+    #[test]
+    fn gate_expire_source_cleared_slot() {
+        let (mut g, _) = fresh_gate();
+        g.held_clipboard = Some(held(b"raw".into(), 7, far_future()));
+        assert_eq!(g.expire_source(7), Some("clipboard"));
+        assert!(g.held_clipboard.is_none());
+        // The primary slot is untouched.
+        g.held_primary = Some(held(b"p".into(), 8, far_future()));
+        assert_eq!(g.expire_source(8), Some("primary"));
+        assert!(g.held_primary.is_none());
+    }
+
+    #[test]
+    fn gate_expire_source_wrong_id_is_a_noop() {
+        let (mut g, _) = fresh_gate();
+        g.held_clipboard = Some(held(b"raw".into(), 7, far_future()));
+        g.held_primary = Some(held(b"p".into(), 8, far_future()));
+        assert_eq!(g.expire_source(99), None);
+        // Neither slot was cleared.
+        assert!(g.held_clipboard.is_some());
+        assert!(g.held_primary.is_some());
+    }
+
+    #[test]
+    fn gate_release_forwards_bytes_and_clears() {
+        let (mut g, _) = fresh_gate();
+        let raw = b"set_selection bytes".to_vec();
+        g.held_clipboard = Some(held(raw.clone(), 1, far_future()));
+        let (audit, lines) = recording_audit();
+
+        // The "up" end the release writes to; a real socketpair.
+        let (a, b) = std::os::unix::net::UnixStream::pair().unwrap();
+        let up = ProxySocket::new(a);
+        assert_eq!(
+            g.release("clipboard", &up, &audit).unwrap(),
+            Some("clipboard")
+        );
+        assert!(g.held_clipboard.is_none());
+        // The held bytes reached the peer, byte for byte.
+        assert_eq!(drain_socket(&b), raw);
+        // The audit says released, not held.
+        assert_eq!(
+            *lines.lock().unwrap(),
+            vec![
+                "app=testapp instance=inst selection=clipboard action=set origin=own gate=released"
+            ]
+        );
+    }
+
+    #[test]
+    fn gate_release_nothing_pending_returns_none() {
+        let (mut g, _) = fresh_gate();
+        let (a, _b) = std::os::unix::net::UnixStream::pair().unwrap();
+        let up = ProxySocket::new(a);
+        let (audit, lines) = recording_audit();
+        assert_eq!(g.release("clipboard", &up, &audit).unwrap(), None);
+        // And an unknown selection is a no-op poke too.
+        assert_eq!(g.release("nope", &up, &audit).unwrap(), None);
+        assert!(lines.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn gate_release_any_prefers_clipboard() {
+        let (mut g, _) = fresh_gate();
+        let (a, b) = std::os::unix::net::UnixStream::pair().unwrap();
+        let up = ProxySocket::new(a);
+        let (audit, _lines) = recording_audit();
+        g.held_clipboard = Some(held(b"c".into(), 1, far_future()));
+        g.held_primary = Some(held(b"p".into(), 2, far_future()));
+        // "any" releases the clipboard first.
+        assert_eq!(g.release("any", &up, &audit).unwrap(), Some("clipboard"));
+        // ...and the next "any" releases the primary.
+        assert_eq!(g.release("any", &up, &audit).unwrap(), Some("primary"));
+        // The two single-byte writes were sent back-to-back; one
+        // `recv` may return either or both, the drain takes them all.
+        let got = drain_socket(&b);
+        assert_eq!(got.len(), b"c".len() + b"p".len());
+    }
+
+    /// Poke the gate's release channel (as the event loop would) and
+    /// run the relay's drain loop: the held write is forwarded to the
+    /// upstream and a two-byte reply frame (`b'1'` + the selection
+    /// letter) is written back to the poked end.
+    #[test]
+    fn relay_release_held_drains_the_poke_and_replies() {
+        let (mut gate, release_write) = fresh_gate();
+        let raw = b"held set".to_vec();
+        gate.held_clipboard = Some(held(raw.clone(), 1, far_future()));
+        let mut clipboard = ClipboardGate::new(ClipboardPolicy::Deny);
+        let (mut audit, lines) = recording_audit();
+
+        let (a, b) = std::os::unix::net::UnixStream::pair().unwrap();
+        let up = ProxySocket::new(a);
+
+        // The event loop's poke: one byte on the release end.
+        rustix::net::send(release_write.as_ref(), b"c", SendFlags::DONTWAIT).unwrap();
+
+        Relay::release_held(
+            &mut gate,
+            &up,
+            &mut clipboard,
+            &mut audit,
+            None,
+            &release_write,
+        )
+        .unwrap();
+
+        // The held write reached the upstream.
+        assert_eq!(drain_socket(&b), raw);
+        // The slot is cleared and the audit says released.
+        assert!(gate.held_clipboard.is_none());
+        assert_eq!(
+            *lines.lock().unwrap(),
+            vec![
+                "app=testapp instance=inst selection=clipboard action=set origin=own gate=released"
+            ]
+        );
+        // The reply frame went back over the poked end.
+        let mut reply = [0u8; 2];
+        let (n, _) =
+            rustix::net::recv(release_write.as_ref(), &mut reply, RecvFlags::DONTWAIT).unwrap();
+        assert_eq!((n, &reply), (2, b"1c"));
+    }
+
+    /// The reply to a poke with nothing pending is a single `b'0'`.
+    #[test]
+    fn relay_release_held_nothing_pending_replies_zero() {
+        let (mut gate, release_write) = fresh_gate();
+        let mut clipboard = ClipboardGate::new(ClipboardPolicy::Deny);
+        let (mut audit, _lines) = recording_audit();
+        let (a, _b) = std::os::unix::net::UnixStream::pair().unwrap();
+        let up = ProxySocket::new(a);
+
+        rustix::net::send(release_write.as_ref(), b"c", SendFlags::DONTWAIT).unwrap();
+        Relay::release_held(
+            &mut gate,
+            &up,
+            &mut clipboard,
+            &mut audit,
+            None,
+            &release_write,
+        )
+        .unwrap();
+        let mut reply = [0u8; 1];
+        let (n, _) =
+            rustix::net::recv(release_write.as_ref(), &mut reply, RecvFlags::DONTWAIT).unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(reply[0], b'0');
+    }
+
+    /// A held write whose TTL has run out is expired by the relay's
+    /// tick: audited `gate=expired`, the slot cleared, and the release
+    /// map entry (when it still points at this relay) removed.
+    #[test]
+    fn relay_expire_held_audits_and_clears_on_ttl() {
+        let (mut gate, release_write) = fresh_gate();
+        // Already past its expiry.
+        gate.held_clipboard = Some(held(b"raw".into(), 1, Instant::now()));
+        gate.held_primary = Some(held(b"p".into(), 2, far_future()));
+        let mut clipboard = ClipboardGate::new(ClipboardPolicy::Deny);
+        let (mut audit, lines) = recording_audit();
+        // A release map whose entry points at this relay.
+        let map: ReleaseMap = Arc::new(Mutex::new(HashMap::new()));
+        map.lock()
+            .unwrap()
+            .insert("clipboard", release_write.clone());
+
+        Relay::expire_held(
+            &mut gate,
+            &mut clipboard,
+            &mut audit,
+            None,
+            Some(&map),
+            &release_write,
+        );
+
+        assert!(gate.held_clipboard.is_none());
+        // The not-yet-due primary slot is left alone.
+        assert!(gate.held_primary.is_some());
+        assert_eq!(
+            *lines.lock().unwrap(),
+            vec![
+                "app=testapp instance=inst selection=clipboard action=set origin=own gate=expired"
+            ]
+        );
+        // The release-map entry for the expired selection is gone.
+        assert!(!map.lock().unwrap().contains_key("clipboard"));
+    }
+
+    /// The identity guard: expiring one relay must not remove a
+    /// release-map entry that has already been re-pointed at a newer
+    /// relay's release end.
+    #[test]
+    fn relay_clear_release_map_entry_is_identity_guarded() {
+        let (_gate, my_end) = fresh_gate();
+        let other_end = Arc::new(gate_socketpair().unwrap().0);
+        let map: ReleaseMap = Arc::new(Mutex::new(HashMap::new()));
+        // The entry points at *another* relay's end.
+        map.lock().unwrap().insert("clipboard", other_end.clone());
+        Relay::clear_release_map_entry(Some(&map), &my_end, "clipboard");
+        // It survives: this relay's identity does not match.
+        assert!(map.lock().unwrap().contains_key("clipboard"));
+        // ...and a matching identity removes it.
+        Relay::clear_release_map_entry(Some(&map), &other_end, "clipboard");
+        assert!(!map.lock().unwrap().contains_key("clipboard"));
+    }
+
+    fn far_future() -> Instant {
+        Instant::now() + Duration::from_secs(3600)
+    }
 }
