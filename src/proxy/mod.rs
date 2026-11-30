@@ -1579,7 +1579,7 @@ impl Relay {
     /// with the `object_id` argument also naming the display:
     /// `error(object_id, code, message)`.
     fn display_error(tables: &ObjectTables, code: u32, message: &str) -> Result<Vec<u8>, RelayEnd> {
-        let (opcode, desc) = WL_DISPLAY_INTERFACE
+        let (opcode, _) = WL_DISPLAY_INTERFACE
             .events
             .iter()
             .enumerate()
@@ -1602,7 +1602,7 @@ impl Relay {
         };
         let mut buf = vec![0u8; 512];
         let mut fds = Vec::new();
-        let n = wire::write_message(&msg, desc.signature, &mut buf, &mut fds)
+        let n = wire::write_message(&msg, &mut buf, &mut fds)
             .map_err(|e| RelayEnd::Protocol(e.to_string()))?;
         Ok(buf[..n].to_vec())
     }

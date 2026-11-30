@@ -167,7 +167,6 @@ pub fn parse_message<'a>(
 /// either case, the fd value never leaves `out_fds` without one).
 pub fn write_message(
     msg: &Message<u32, OwnedFd>,
-    _signature: &[ArgumentType],
     payload: &mut [u8],
     out_fds: &mut Vec<OwnedFd>,
 ) -> Result<usize, Error> {
@@ -294,7 +293,7 @@ mod tests {
             ]
             .into(),
         };
-        let n = write_message(&msg, &sig()[..7], &mut bytes, &mut fds).unwrap();
+        let n = write_message(&msg, &mut bytes, &mut fds).unwrap();
         assert!(fds.is_empty());
         let mut fdsq = VecDeque::new();
         let (rebuilt, rest) = parse_message(&bytes[..n], &sig()[..7], &mut fdsq).expect("parse");
@@ -332,7 +331,7 @@ mod tests {
             ]
             .into(),
         };
-        let n = write_message(&msg, &sig_of_send(), &mut bytes, &mut out).unwrap();
+        let n = write_message(&msg, &mut bytes, &mut out).unwrap();
         assert_eq!(out.len(), 1);
         // parse it back, consuming the fd
         let mut fdsq = VecDeque::new();
@@ -368,9 +367,9 @@ mod tests {
         };
         let mut tmp = [0u8; 64];
         let mut nofds = Vec::new();
-        let na = write_message(&a, &[ArgumentType::Uint], &mut tmp, &mut nofds).unwrap();
+        let na = write_message(&a, &mut tmp, &mut nofds).unwrap();
         stream.extend_from_slice(&tmp[..na]);
-        let nb = write_message(&b, &[], &mut tmp, &mut nofds).unwrap();
+        let nb = write_message(&b, &mut tmp, &mut nofds).unwrap();
         stream.extend_from_slice(&tmp[..nb]);
 
         // first "recvmsg" delivers everything except the last byte
