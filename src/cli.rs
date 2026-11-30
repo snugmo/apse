@@ -43,9 +43,12 @@ pub(crate) enum Command {
     /// of them (the oldest, or the one --prompt names) on the
     /// broker's session decision socket
     Decide(DecideArgs),
-    /// Pre-authorize one clipboard read (a paste) for one apse
-    /// instance: the next matching read by that instance goes through
-    /// without the broker's consent prompt (one-shot, TTL-bounded)
+    /// (6.5.8) Pre-authorize one clipboard read (a paste) for one apse
+    /// instance (--in, the default): the next matching read by that
+    /// instance goes through without the broker's consent prompt
+    /// (one-shot, TTL-bounded). Or (6.5.9) release the instance's
+    /// held copy-out (--out): the relay forwards the set_selection it
+    /// has been holding so the copy reaches the host clipboard
     Arm(ArmArgs),
     /// Bridge the session bus to the per-instance D-Bus socket (a host
     /// sidecar wrapping xdg-dbus-proxy; the app's
@@ -102,6 +105,12 @@ impl Cli {
                         );
                     }
                 }
+                if w.copy_out_gate && !w.proxy {
+                    bail!(
+                        "--copy-out-gate is only valid together with --proxy; \
+                         only the relay can hold the app's set_selection"
+                    );
+                }
                 let clipboard = apse::proxy::ClipboardPolicy::parse(&w.clipboard_policy)
                     .map_err(|e| anyhow::anyhow!("{e}"))?;
                 if !w.proxy && clipboard != apse::proxy::ClipboardPolicy::Allow {
@@ -123,6 +132,13 @@ impl Cli {
                 }
             }
             Command::Arm(a) => {
+                if a.arm_in && a.arm_out {
+                    bail!(
+                        "--in and --out are mutually exclusive: --in arms the read \
+                         direction through the broker, --out releases the held \
+                         copy-out directly on the target's relay"
+                    );
+                }
                 if a.focus == (a.app_id.is_some() && a.instance_id.is_some()) {
                     bail!(
                         "exactly one of --focus or --app <app> --instance <inst> \
@@ -309,6 +325,20 @@ pub(crate) struct WaylandArgs {
     /// (a write is always forwarded)
     #[arg(long, env = "APSE_NOTIFY_COPY_OUT")]
     pub(crate) notify_copy_out: bool,
+    /// (Proxy mode only) the copy-out *gate* (Phase 6.5.9): instead of
+    /// forwarding a sandboxed app's `set_selection` to the compositor
+    /// (today's pass-through), the relay **holds** the publication —
+    /// it buffers the request without forwarding it, so the data
+    /// never leaves the sandbox until the user releases it. One
+    /// pending write is held per selection (a new copy replaces it);
+    /// it is released by `apse arm --out`, and expired (never
+    /// auto-released) when the app destroys its source or a TTL
+    /// (30 s) elapses. Independent of `--clipboard-policy` (that one
+    /// is the read side) and of `--notify-copy-out` (the tripwire
+    /// still fires on a held write); `start_drag` is out of scope and
+    /// stays pass-through
+    #[arg(long, env = "APSE_COPY_OUT_GATE")]
+    pub(crate) copy_out_gate: bool,
 }
 
 #[derive(Args, Debug)]
@@ -349,11 +379,16 @@ pub(crate) struct DecideArgs {
     pub(crate) prompt: Option<u32>,
 }
 
-/// Arguments of `apse arm`: pre-authorize one clipboard read for one
-/// apse instance (PLAN 6.5.8). The arm is sent to the broker over its
-/// main socket; the next matching `clipboard-read` from the named
-/// instance is answered `allow` without a prompt (one-shot, TTL-
-/// bounded — a second read falls back to the interactive prompt).
+/// Arguments of `apse arm`: (6.5.8, `--in`, the default when neither
+/// direction flag is given) pre-authorize one clipboard read for one
+/// apse instance — the arm is sent to the broker over its main socket;
+/// the next matching `clipboard-read` from the named instance is
+/// answered `allow` without a prompt (one-shot, TTL-bounded — a
+/// second read falls back to the interactive prompt). (6.5.9,
+/// `--out`) release the instance's held copy-out: the CLI connects to
+/// the target relay's per-instance arm socket, which forwards the
+/// `set_selection` the relay has been holding so the copy reaches the
+/// host clipboard.
 #[derive(Args, Debug)]
 pub(crate) struct ArmArgs {
     /// Target the keyboard-focused window (resolved through the
@@ -380,9 +415,19 @@ pub(crate) struct ArmArgs {
     /// a stale arm is dropped, never consumed)
     #[arg(long, value_name = "MS")]
     pub(crate) ttl_millis: Option<u64>,
-    /// Path of the broker's socket (default `$XDG_RUNTIME_DIR/apse-broker`)
+    /// Path of the broker's socket (default `$XDG_RUNTIME_DIR/apse-broker`);
+    /// used by the `--in` direction only — `--out` talks directly to the
+    /// target relay's per-instance arm socket
     #[arg(long, env = "APSE_BROKER_SOCKET")]
     pub(crate) broker_socket: Option<path::PathBuf>,
+    /// Arm the read direction (6.5.8, via the broker): the default when
+    /// neither direction flag is given
+    #[arg(long = "in")]
+    pub(crate) arm_in: bool,
+    /// Release the held copy-out (6.5.9, direct to the target relay's
+    /// per-instance arm socket)
+    #[arg(long = "out")]
+    pub(crate) arm_out: bool,
 }
 
 /// Arguments of `apse dbus-proxy`: a host sidecar wrapping
@@ -1144,6 +1189,53 @@ mod tests {
     }
 
     #[test]
+    fn wayland_copy_out_gate_requires_proxy() {
+        without_apse_env(|| {
+            let cli = Cli::try_parse_from([
+                "apse",
+                "wayland",
+                "--listen",
+                "/run/apse/wayland-1",
+                "--copy-out-gate",
+                "--app-id",
+                "a",
+                "--instance-id",
+                "i",
+                "--sandbox-engine",
+                "apse",
+            ])
+            .expect("clap cannot express 'only with --proxy'; validate() catches it");
+            let err = cli
+                .validate()
+                .expect_err("--copy-out-gate without --proxy must be rejected");
+            assert!(err.to_string().contains("--proxy"), "{err}");
+
+            // Unlike --notify-copy-out, the gate needs no broker socket:
+            // it holds the write inside the relay, the release is a
+            // direct `apse arm --out` on the relay's own arm socket.
+            let cli = Cli::try_parse_from([
+                "apse",
+                "wayland",
+                "--proxy",
+                "--listen",
+                "/run/apse/wayland-1",
+                "--tagged-socket",
+                "/tmp/t",
+                "--copy-out-gate",
+                "--app-id",
+                "a",
+                "--instance-id",
+                "i",
+                "--sandbox-engine",
+                "apse",
+            ])
+            .expect("copy-out-gate with --proxy and no broker must parse");
+            cli.validate()
+                .expect("copy-out-gate without --broker-socket validates");
+        });
+    }
+
+    #[test]
     fn wayland_clipboard_policy_defaults_to_allow_and_accepts_deny() {
         without_apse_env(|| {
             let base = [
@@ -1347,6 +1439,35 @@ mod tests {
             assert_eq!(args.app_id.as_deref(), Some("foot"));
             assert_eq!(args.instance_id.as_deref(), Some("1"));
             assert!(!args.focus);
+            assert!(!args.arm_in);
+            assert!(!args.arm_out);
+        });
+    }
+
+    #[test]
+    fn arm_direction_in_out_are_mutually_exclusive() {
+        without_apse_env(|| {
+            let cli = Cli::try_parse_from(["apse", "arm", "--focus", "--in", "--out"])
+                .expect("clap cannot express the conflict; validate() catches it");
+            let err = cli
+                .validate()
+                .expect_err("--in and --out together must be rejected");
+            assert!(err.to_string().contains("--in and --out"), "{err}");
+
+            for dir in ["--in", "--out"] {
+                let args = parse_arm(&["apse", "arm", "--focus", dir])
+                    .expect("a single direction must parse");
+                assert_eq!(args.arm_in, dir == "--in");
+                assert_eq!(args.arm_out, dir == "--out");
+                let cli = Cli::try_parse_from(["apse", "arm", "--focus", dir])
+                    .expect("a single direction must validate");
+                cli.validate().expect("a single direction must validate");
+            }
+
+            // Neither flag: the 6.5.8 read direction is the default,
+            // so an existing `apse arm --focus` keeps its behaviour.
+            let args = parse_arm(&["apse", "arm", "--focus"]).expect("parses");
+            assert!(!args.arm_in && !args.arm_out);
         });
     }
 

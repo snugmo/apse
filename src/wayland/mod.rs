@@ -78,6 +78,7 @@ pub(crate) fn prepare_tagged_socket(
             clipboard_policy: "allow".into(),
             broker_socket: None,
             notify_copy_out: false,
+            copy_out_gate: false,
         };
         // `listener::` here is the module (the local binding shares
         // its name but lives in the value namespace).

@@ -173,6 +173,7 @@ mod tests {
             clipboard_policy: "allow".into(),
             broker_socket: None,
             notify_copy_out: false,
+            copy_out_gate: false,
         }
     }
 
@@ -189,6 +190,7 @@ mod tests {
             clipboard_policy: "allow".into(),
             broker_socket: None,
             notify_copy_out: false,
+            copy_out_gate: false,
         }
     }
 
