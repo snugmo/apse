@@ -1264,8 +1264,7 @@ impl Relay {
                 "wl_data_source" | "zwp_primary_selection_source_v1"
             )
             && let Some(g) = gate.as_mut()
-            && let Some(Argument::Object(id)) = msg.args.first()
-            && let Some(selection) = g.expire_source(*id)
+            && let Some(selection) = g.expire_source(msg.sender_id)
         {
             debug!(
                 "{selection} gate: the app destroyed the source of the held write; \
