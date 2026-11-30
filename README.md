@@ -63,7 +63,7 @@ layered:
 | ipc namespace | POSIX shared memory only by default (no semaphores) |
 | net namespace | the shared host netns by default (**egress is allowed** — see [threat model](#threat-model)) or a bare loopback-only netns with network blocked (`--network=none`) |
 | Compositor policy (security context) | privileged Wayland globals/operations for sandboxed clients (see [verify your setup](#compositor-requirements--verify-your-setup)) |
-| Wayland relay (`--proxy`, optional) | a **global allowlist** (hide non-allowlisted globals, reject their binds), the **selection receive-gate** (drop clipboard/primary-selection reads of data the app did not itself copy, optionally after a host-side consent prompt), a **copy-out** desktop notification, and the **selection audit log** (see [the relay](#the-transparent-relay-wayland---proxy)) |
+| Wayland relay (`--proxy`, optional) | a **global allowlist** (hide non-allowlisted globals, reject their binds), the **selection receive-gate** (drop clipboard/primary-selection reads of data the app did not itself copy, optionally after a host-side consent prompt), a **copy-out** desktop notification, the **copy-out gate** (`--copy-out-gate`, hold-and-release of the app's *publication* of a selection — 6.5.9), and the **selection audit log** (see [the relay](#the-transparent-relay-wayland---proxy)) |
 
 ## Architecture
 
@@ -230,6 +230,25 @@ for both ends. On the way *in* from the app it can apply:
   primary, drag; every write still lands in the audit log).
   Fire-and-forget/fail-open, independent of the policy above: a missing
   broker only loses the notice; the write is never blocked or altered.
+  (With `--copy-out-gate` on, the tripwire fires on the *hold*.)
+- **`--copy-out-gate`** (6.5.9 — the opposite direction of the
+  receive-gate) — the app's *publication* of the clipboard or primary
+  selection is **held** by the relay instead of forwarded: the
+  `set_selection` is stored per selection (a new copy **replaces** the
+  pending one, the app **destroying** its source **expires** it, and a
+  30 s TTL bounds it — the hold is never auto-released) and audited
+  `gate=held`, so the host selection stays what it was and the data
+  never leaves the sandbox. The copy-out tripwire still fires. The hold
+  is released by `apse arm --out`, which connects to the relay's
+  **per-instance arm socket** (`$XDG_RUNTIME_DIR/apse/arm-<app>-<inst>.sock`,
+  deliberately *outside* the instance dir — that dir is the app's
+  in-sandbox `XDG_RUNTIME_DIR`, so a socket in it would be reachable
+  from inside the sandbox and the app could self-arm; at the parent
+  level the path does not resolve inside the sandbox at all): the relay
+  forwards the stored request (audited `gate=released`) and the socket
+  answers with a one-line N-D-JSON ack (`released`, `selection`); an
+  expiry audits `gate=expired` and re-notifies. `start_drag` is out of
+  scope and stays pass-through.
 - **The selection audit log** (always on, no flag) writes one structured
   `key=value` line per selection event the relay is on the path of:
   `set` (the app places data — the copy-out declaration), `read` (a
@@ -244,7 +263,10 @@ for both ends. On the way *in* from the app it can apply:
   `action`, `origin`, `mime`, `gate`, `fd_kind`, `payload_bytes`, under
   the `audit` log target; **sizes, never content** (the relay only
   `fstat`s the fd it already holds; a pipe/socket reports no size, a
-  dropped read records 0).
+  dropped read records 0). Under `--copy-out-gate` a gated `set` is
+  audited `gate=held` when the relay stores it, and again `gate=released`
+  (forwarded by an `arm --out`) or `gate=expired` (the TTL or the
+  source's destroy), so the hold's whole life is in the log.
 
 In deployment the relay's stderr reaches the **host** journal
 (`StandardError=journal` / `LogDriver=passthrough` in whatever unit you
@@ -291,14 +313,16 @@ If the decision socket cannot be bound, the broker degrades: interactive
 prompts are denied at once (`no-decision-socket`) instead of waited on;
 `--auto-decide` mode never binds the socket at all (it answers every
 request automatically — a test hook). The third kind is the
-per-instance paste arm: `apse arm` sends one `clipboard-arm` request
-and prints the effective token. The intended use is a keybinding you
+per-instance paste arm: `apse arm --in` sends one `clipboard-arm`
+request and prints the effective token. (`--out` is not a broker kind —
+it connects to the *relay's* per-instance arm socket instead; see the
+relay section above.) The intended use is a keybinding you
 hit *before* pasting into a sandboxed app — arm, then paste (the app's
 ordinary paste gesture fires the read the token lets through):
 
 ```sh
-apse arm --focus                 # the keyboard-focused window (the keybinding form)
-apse arm --app foot --instance 1 # the explicit form (any selection, any mime, 10 s)
+apse arm --focus                      # the keyboard-focused window (the keybinding form)
+apse arm --app-id foot --instance-id 1 # the explicit form (any selection, any mime, 10 s)
 ```
 
 In sway: `bindsym Control+Shift+v exec apse arm --focus`. `--focus`
@@ -332,7 +356,7 @@ sandbox in `src/sandbox/`):
    `--socket-activation`) or `--socket-activation`; `--proxy` +
    `--tagged-socket <path>` (relay mode — the tagged socket must be
    unreachable from the app); `--allow-globals`, `--clipboard-policy
-   allow|deny`, `--broker-socket
+   allow|deny`, `--copy-out-gate`, `--broker-socket
    <path>`, `--notify-copy-out` (the relay's policies, all proxy-only).
 3. **`broker`** — the clipboard prompt broker (host user service):
    `--listen <path>` (required unless `--socket-activation`; the
@@ -344,14 +368,22 @@ sandbox in `src/sandbox/`):
    `--decision allow|deny` (without it, lists the pending prompts) and
    `--prompt <id>` (omit: the oldest). Intended for a keybinding or a
    notification action.
-5. **`arm`** — one-shot client of the broker's `clipboard-arm` kind
-   (the per-instance paste arm; see the broker section above):
-   `--focus` (resolve the keyboard-focused window; XOR with the
-   explicit pair) / `--app <APP>` + `--instance <INSTANCE>`,
-   `--selection clipboard|primary` (omitted: either), `--mime <TYPE>`
-   (omitted: any), `--ttl-millis <MS>` (default 10000),
-   `--broker-socket <path>` (default `$XDG_RUNTIME_DIR/apse-broker`;
-   `APSE_BROKER_SOCKET` honoured).
+5. **`arm`** — one-shot client, in two directions: **`--in`**
+   (6.5.8, the default when neither flag is given) is the broker's
+   `clipboard-arm` kind (the per-instance paste arm; see the broker
+   section above) — pre-authorize one clipboard *read* for one apse
+   instance; **`--out`** (6.5.9) releases the instance's *held*
+   copy-out (the relay's `--copy-out-gate` hold): the CLI connects
+   directly to the target relay's per-instance arm socket
+   (`$XDG_RUNTIME_DIR/apse/arm-<app>-<inst>.sock`, no broker in the
+   middle — the pending write exists only on that relay) and prints
+   the relay's ack. Both directions take `--focus` (resolve the
+   keyboard-focused window; XOR with the explicit pair) /
+   `--app-id <APP>` + `--instance-id <INSTANCE>`; `--selection
+   clipboard|primary` (omitted: either), `--mime <TYPE>` (omitted:
+   any) and `--ttl-millis <MS>` (default 10000) apply to `--in` only,
+   and `--broker-socket <path>` (default `$XDG_RUNTIME_DIR/apse-broker`;
+   `APSE_BROKER_SOCKET` honoured) is used by `--in` only.
 6. **`dbus-proxy`** — a host sidecar wrapping `xdg-dbus-proxy` that
    bridges the session bus to a per-instance public D-Bus socket (the
    app's `DBUS_SESSION_BUS_ADDRESS` points at it): `--app-id` /
@@ -470,6 +502,20 @@ apse wayland \
   --broker-socket "$XDG_RUNTIME_DIR/apse-broker" \
   --notify-copy-out
 ```
+
+**Copy-out gate (6.5.9).** Add `--copy-out-gate` to the relay command
+to flip the write side from pass-through to hold-and-release: the app's
+`set_selection` is held (audited `gate=held`, the host selection stays
+what it was) until you release it from the host —
+
+```sh
+apse arm --out --app-id rustrover --instance-id 1   # or: --out --focus
+```
+
+— which forwards the stored `set_selection` (audited `gate=released`)
+and answers with the ack. The relay binds the per-instance arm socket
+under `$XDG_RUNTIME_DIR/apse/` for as long as it runs (the path is
+*outside* the instance dir, so the sandboxed app cannot reach it).
 
 Then point the app at the public socket from its profile and start it
 **without** `--wayland` (the relay owns the tagged socket — `run` must

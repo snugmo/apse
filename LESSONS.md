@@ -1146,3 +1146,14 @@ write-up.
     both the sway and classic dialects. — *found during the 2026-11-23
     `--focus` field verification of the paste-arm hotkey; fixed in v2.37
     (decision #53).*
+
+95. **A blocking `read_to_end` on the *peer end* of a live socketpair hangs
+    forever — a stream socket delivers EOF only when its peer shuts it down
+    or drops it.** The gate's release *forwards* the held bytes and never
+    shuts the socket, so a test reading its half with `read_to_end` blocked
+    on EOF that would never come — the whole suite stalled with zero output
+    (the previous session's hang). Drain with a non-blocking `recv` loop
+    (`DONTWAIT`, break on EAGAIN) — exactly how the relay's own read loop
+    works — instead; a `shutdown(SHUT_WR)` works but corrupts a socket that
+    other tests still use as a protocol channel. — *found writing the 6.5.9
+    copy-out-gate unit tests; v2.38.*

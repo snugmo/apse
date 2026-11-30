@@ -15,7 +15,9 @@ fire-and-forget copy-out notification (app *writes*,
 `--notify-copy-out`); `decide` lists/resolves the broker's pending
 prompts; `arm` pre-authorizes the next matching clipboard read into the
 focused (or named) instance, so a paste goes through without a prompt
-(decision #53); `dbus-proxy` and `xwayland` run the phase-7.2/7.3 sidecars (the
+(`--in`, decision #53), or releases that instance's held copy-out on
+the relay's per-instance arm socket (`--out`, the 6.5.9 copy-out
+gate); `dbus-proxy` and `xwayland` run the phase-7.2/7.3 sidecars (the
 `xdg-dbus-proxy` child, the rootless `Xwayland` satellite). **PLAN.md is
 the authoritative plan and decisions log — read it before non-trivial
 changes. LESSONS.md is a short, living record of hard-won lessons — skim
@@ -33,10 +35,13 @@ it before non-trivial changes (the full write-ups live in
   mode, clean exit for a systemd restart when socket-activated)
 - `src/cli.rs` — clap subcommand tree: `run` (sandboxed execution),
   `wayland` (tag-and-park or `--proxy`, incl. `--tagged-socket`,
-  `--allow-globals`, `--clipboard-policy`, `--broker-socket`,
+  `--allow-globals`, `--clipboard-policy`, `--copy-out-gate`,
+  `--broker-socket`,
   `--notify-copy-out`), `broker` (`--listen`/`--socket-activation`,
   `--auto-decide`, `--broker-timeout-millis`), `decide` (`--decision`,
-  `--prompt`), `arm` (`--focus` XOR `--app`/`--instance`, `--selection`,
+  `--prompt`), `arm` (`--in` (6.5.8, via the broker; the default) XOR
+  `--out` (6.5.9, the target relay's per-instance arm socket),
+  `--focus` XOR `--app-id`/`--instance-id`, `--selection`,
   `--mime`, `--ttl-millis`, `--broker-socket`), `dbus-proxy`
   (`--app-id`, `--instance-id`,
   `--bus-address`, `--socket-name`,
@@ -49,18 +54,27 @@ it before non-trivial changes (the full write-ups live in
     (convention-adaptive ID layout), interface tables (generated),
     global allowlist policy, the selection receive-gate (detects app
     writes/clears via `ClipboardGate::set_selection` and rate-limits the
-    copy-out notification), the broker client, `audit.rs` (one size-only
+    copy-out notification), the copy-out gate (6.5.9, `CopyOutGate` —
+    the app's `set_selection` is held per selection, audited
+    `gate=held`, replaced/expired (source destroy, 30 s TTL), and
+    released on a poke over the per-relay release socketpair — the
+    event loop serves the per-instance arm socket
+    (`$XDG_RUNTIME_DIR/apse/arm-<app>-<inst>.sock`, parent level of
+    the instance dir, so the app cannot self-arm) and pokes the
+    holding relay through the selection-keyed `ReleaseMap`), the
+    broker client, `audit.rs` (one size-only
     `key=value` record per `set`/`read`/`clear`/`serve` under the
     `audit` log target), and the signalfd loop
     (`run_signal_loop`/`re_exec`; SIGHUP → rebuild)
   - `broker.rs` — the broker daemon: N-D-JSON, one consent
     `clipboard-read` request/response *and* one one-way
     `clipboard-write` notification *and* one one-shot `clipboard-arm`
-    pre-authorization per connection (decision #53); in interactive mode
-    a session decision socket (`decision.sock`, bound once for the life
-    of the session) carries `decide`'s list/decide requests over a
-    poll(2)
-    main loop
+    pre-authorization per connection (decision #53); also home to the
+    `clipboard-arm-release` request/ack (6.5.9) — encoded here but
+    served by the relay's event loop over its per-instance arm socket,
+    not by this daemon; in interactive mode a session decision socket
+    (`decision.sock`, bound once for the life of the session) carries
+    `decide`'s list/decide requests over a poll(2) main loop
   - `focus.rs` — the `apse arm --focus` target resolution: a dual-dialect
     i3-IPC client (sway: 6-byte magic + u32 length + u32 type; classic:
     u32 magic + u32 length + u16 type) that reads the GET_TREE reply by
@@ -151,9 +165,13 @@ it before non-trivial changes (the full write-ups live in
 - `tests/proxy_integration.rs` — three-party integration tests (fake
   compositor, real wayland-client, the relay): pass-through, allowlist,
   clipboard (incl. the selection-audit records), primary selection,
-  broker consent, copy-out notification, and the paste arm (the
+  broker consent, copy-out notification, the paste arm (the
   arm→ack handshake plus the `gate=armed` audit record for the read it
-  covers)
+  covers), and the copy-out gate (6.5.9: the hold — the compositor
+  never sees the set; the release over the per-instance arm socket and
+  the echo the app reads back end to end; the source-destroy expiry;
+  an arm with nothing pending; a replaced copy keeping only the
+  latest; two relays isolated through the release map)
 - `tests/broker_integration.rs` — end-to-end tests of the broker daemon
   as a subprocess: multiple pending prompts on the session decision
   socket (list/resolve by id, timeout, refused decides), and the
@@ -412,7 +430,12 @@ it before non-trivial changes (the full write-ups live in
   7.2/7.3 (the `dbus-proxy`/`xwayland` satellites), 6.5.8 (the
   per-instance paste-arm hotkey — `apse arm` pre-authorizes the next
   matching clipboard read into the focused or named instance, one-shot,
-  decision #53), 8.2 (the SELinux
+  decision #53), 6.5.9 (the per-instance copy-out gate — the
+  `--copy-out-gate` hold-and-release in the relay and the `arm --out`
+  per-instance arm socket; implemented `c7fd3b9`/`de263d9`/`5038dcf`/
+  `4981768`, tested `84287fd` — remaining: live-desktop field
+  verification and the confined-mode arm-socket labeling, cf. decision
+  #48), 8.2 (the SELinux
   module — see the "Per-instance MCS" fact above for what it actually
   isolates),
   8.4 (the integration test suite), 8.5 (the threat-model
@@ -429,9 +452,7 @@ it before non-trivial changes (the full write-ups live in
   LESSONS #45-#46). Parked: 6.4 (the varlink tier, until a released
   systemd ships `PIDs` in `StartTransient` — re-checked 2026-11-04: v263
   is still in development; Fedora 45's 262.1 has no user-bus varlink
-  socket), 6.5.9 (the per-instance copy-out gate — hold-and-release of
-  the app's selection *publication*, the opposite direction of 6.5.8),
-  and the AppArmor second layer (`docs/apparmor.md`; the
+  socket), and the AppArmor second layer (`docs/apparmor.md`; the
   `change_profile`-clears-`PR_SET_PDEATHSIG` question is in §2.2).
 
 ## Commit conventions
