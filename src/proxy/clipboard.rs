@@ -120,8 +120,8 @@ use std::time::{Duration, Instant};
 use log::info;
 use wayland_backend::protocol::{Argument, Interface, Message, MessageDesc};
 
-use super::ForwardAction;
 use super::objects::Dir;
+use super::{ForwardAction, first_fd_arg};
 
 /// The clipboard policy for sandboxed clients.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -609,13 +609,7 @@ impl ClipboardGate {
         // 1. The fd sanity check (always, both policies). The fd is
         // the last argument of the request in every version of the
         // interface; find it rather than assume a position.
-        let Some(fd) = msg.args.iter().find_map(|a| {
-            if let Argument::Fd(f) = a {
-                Some(f)
-            } else {
-                None
-            }
-        }) else {
+        let Some(fd) = first_fd_arg(msg) else {
             return Err("wl_data_offer.receive without an fd argument".into());
         };
         let fd_kind = fd_kind(fd)?;

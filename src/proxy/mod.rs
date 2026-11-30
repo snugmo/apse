@@ -329,6 +329,17 @@ const PROBE_STABLE: u32 = 2;
 /// is not released within this long expires (audit + re-notify, never
 /// auto-released — the app must re-copy and re-arm).
 const GATE_TTL: Duration = Duration::from_secs(30);
+/// The copy-out release frame (Phase 6.5.9). The event loop writes
+/// one poke byte into the holding relay's release socketpair:
+/// `POKE_CLIPBOARD` or `POKE_PRIMARY` (any other byte the relay
+/// decodes as "any" — the first pending hold, clipboard preferred).
+/// The relay answers with `REPLY_RELEASED` plus the letter of the
+/// selection it released, or `REPLY_NONE` alone when nothing was
+/// pending (a replace, an expiry, or the app's destroy cleared it).
+const POKE_CLIPBOARD: u8 = b'c';
+const POKE_PRIMARY: u8 = b'p';
+const REPLY_RELEASED: u8 = b'1';
+const REPLY_NONE: u8 = b'0';
 
 /// A held `set_selection` (Phase 6.5.9, the copy-out gate): the
 /// original wire bytes plus the bookkeeping the relay needs to expire
@@ -855,10 +866,10 @@ impl Relay {
                     break;
                 }
             };
-            for b in &buf[..n] {
+            for &b in &buf[..n] {
                 let selection = match b {
-                    b'c' => "clipboard",
-                    b'p' => "primary",
+                    POKE_CLIPBOARD => "clipboard",
+                    POKE_PRIMARY => "primary",
                     _ => "any",
                 };
                 let released = gate.release(selection, up, audit)?;
@@ -875,11 +886,11 @@ impl Relay {
                         // event loop can build the ack even for an `'a'`
                         // poke (it only sent "any", not the name).
                         match which {
-                            "primary" => vec![b'1', b'p'],
-                            _ => vec![b'1', b'c'],
+                            "primary" => vec![REPLY_RELEASED, POKE_PRIMARY],
+                            _ => vec![REPLY_RELEASED, POKE_CLIPBOARD],
                         }
                     }
-                    None => vec![b'0'],
+                    None => vec![REPLY_NONE],
                 };
                 if let Err(e) = rustix::net::send(&gate.signal, &reply, SendFlags::DONTWAIT) {
                     warn!("release socketpair: the reply to the {selection} poke was lost: {e}");
@@ -1337,24 +1348,8 @@ impl Relay {
             // The request is `receive(mime, fd)`: the mime names the
             // data, the fd is the app's in-memory channel the
             // selection owner will fill.
-            let mime = msg
-                .args
-                .iter()
-                .find_map(|a| {
-                    if let Argument::Str(Some(s)) = a {
-                        Some(s.to_string_lossy().into_owned())
-                    } else {
-                        None
-                    }
-                })
-                .unwrap_or_default();
-            let recv_fd = msg.args.iter().find_map(|a| {
-                if let Argument::Fd(f) = a {
-                    Some(f)
-                } else {
-                    None
-                }
-            });
+            let mime = first_str_arg(&msg).unwrap_or_default();
+            let recv_fd = first_fd_arg(&msg);
 
             let decision = clipboard
                 .on_receive(&msg, primary)
@@ -1480,24 +1475,8 @@ impl Relay {
                     "clipboard"
                 }
             };
-            let mime = msg
-                .args
-                .iter()
-                .find_map(|a| {
-                    if let Argument::Str(Some(s)) = a {
-                        Some(s.to_string_lossy().into_owned())
-                    } else {
-                        None
-                    }
-                })
-                .unwrap_or_default();
-            let send_fd = msg.args.iter().find_map(|a| {
-                if let Argument::Fd(f) = a {
-                    Some(f)
-                } else {
-                    None
-                }
-            });
+            let mime = first_str_arg(&msg).unwrap_or_default();
+            let send_fd = first_fd_arg(&msg);
             let fd_kind: Option<FdKind> = send_fd.and_then(fd_class);
             let record = AuditRecord {
                 selection,
@@ -1665,6 +1644,34 @@ impl Relay {
     }
 }
 
+/// The first string argument of a parsed request, if any (lossy):
+/// the mime of `data_offer.receive`/`send`, which the audit record
+/// and the broker prompt name. Found by type rather than position
+/// (the version table already validated the argument list).
+pub(crate) fn first_str_arg(msg: &Message<u32, OwnedFd>) -> Option<String> {
+    msg.args.iter().find_map(|a| {
+        if let Argument::Str(Some(s)) = a {
+            Some(s.to_string_lossy().into_owned())
+        } else {
+            None
+        }
+    })
+}
+
+/// The first fd argument of a parsed request, if any: the in-memory
+/// channel `data_offer.receive`/`send` hands over (classified later
+/// by `fd_class` — memfd, pipe/socket, or a path that is a protocol
+/// error).
+pub(crate) fn first_fd_arg(msg: &Message<u32, OwnedFd>) -> Option<&OwnedFd> {
+    msg.args.iter().find_map(|a| {
+        if let Argument::Fd(f) = a {
+            Some(f)
+        } else {
+            None
+        }
+    })
+}
+
 /// Resolve the request/event descriptor an opcode names on `sender`,
 /// given the direction of travel. Requests and events live in separate
 /// opcode spaces per direction: the on-wire opcode is the raw index
@@ -1777,7 +1784,11 @@ fn handle_arm_request(mut stream: UnixStream, release_map: Option<&ReleaseMap>) 
             .and_then(|m| m.lock().unwrap().get(key).cloned());
         match entry {
             Some(write) => {
-                let poke = if key == "primary" { b'p' } else { b'c' };
+                let poke = if key == "primary" {
+                    POKE_PRIMARY
+                } else {
+                    POKE_CLIPBOARD
+                };
                 let n = rustix::net::send(&write, &[poke], SendFlags::DONTWAIT)
                     .map_err(io::Error::other)?;
                 if n != 1 {
@@ -1817,12 +1828,12 @@ fn handle_arm_request(mut stream: UnixStream, release_map: Option<&ReleaseMap>) 
                         Err(e) => return Err(e.into()),
                     }
                 }
-                if got >= 1 && frame[0] == b'1' {
+                if got >= 1 && frame[0] == REPLY_RELEASED {
                     (
                         true,
                         Some(if got >= 2 {
                             match frame[1] {
-                                b'p' => "primary".to_owned(),
+                                POKE_PRIMARY => "primary".to_owned(),
                                 _ => "clipboard".to_owned(),
                             }
                         } else {
