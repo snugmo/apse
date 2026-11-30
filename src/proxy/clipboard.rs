@@ -381,6 +381,32 @@ impl ClipboardGate {
         self.unlocked_until = Some(until);
     }
 
+    /// Cancel the pending `set_selection` attribution (Phase 6.5.9):
+    /// the copy-out gate *held* the app's write, so the compositor
+    /// never echoes it. If the pending were left set, the next
+    /// `data_offer` — a *foreign* one — would be mis-attributed own
+    /// (a read-gate bypass). `observe` set the pending just before
+    /// the hold, so this undoes it.
+    pub(super) fn cancel_pending(&mut self, selection: &str) {
+        match selection {
+            "primary" => self.pending_psel = false,
+            _ => self.pending = None,
+        }
+    }
+
+    /// Re-arm the pending `set_selection` attribution (Phase 6.5.9):
+    /// the copy-out gate *released* the held write, so the compositor
+    /// will echo it — and the matching `data_offer` must be attributed
+    /// own (the app's own read-back must keep working under `deny`).
+    /// The release is forwarded directly (not through `observe`), so
+    /// the pending is restored here, before the echo arrives.
+    pub(super) fn rearm_pending(&mut self, selection: &str) {
+        match selection {
+            "primary" => self.pending_psel = true,
+            _ => self.pending = Some(PendingKind::Selection),
+        }
+    }
+
     /// Observe a relayed message (everything, including the
     /// `wl_data_offer.receive` request the gate itself decides on,
     /// which is a no-op for the state): update the origin state. The

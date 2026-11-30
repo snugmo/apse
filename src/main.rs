@@ -308,6 +308,17 @@ fn run_proxy(args: &WaylandArgs) -> Result<()> {
     } else {
         info!("Clipboard gate: pass-through (allow)");
     }
+    // The copy-out gate (Phase 6.5.9): holds the app's set_selection
+    // writes until released (an `apse arm --out` pokes the holding
+    // relay) or the hold's TTL elapses.
+    let copy_out_gate = args.copy_out_gate;
+    if copy_out_gate {
+        info!(
+            "Copy-out gate active: the app's clipboard/primary writes are held \
+             and released on an `apse arm --out`"
+        );
+    }
+    let release_map = copy_out_gate.then(apse::proxy::ReleaseMap::default);
     // The audit identity. Always on; `RUST_LOG=warn` suppresses the stream.
     let audit = apse::proxy::AuditConfig::new(app_id.clone(), instance_id.clone());
     // The optional prompt broker: when a denied read lands, the
@@ -345,6 +356,8 @@ fn run_proxy(args: &WaylandArgs) -> Result<()> {
         clipboard,
         audit,
         broker,
+        copy_out_gate,
+        release_map,
         None,
     )? {
         LoopEnd::Stopped => {}

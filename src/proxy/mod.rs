@@ -137,7 +137,7 @@ pub mod wire;
 /// consumed (by [`interfaces`]).
 mod wlr_tables;
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::{self, IoSlice, IoSliceMut};
 use std::mem::MaybeUninit;
@@ -146,6 +146,7 @@ use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use log::{debug, info, warn};
@@ -158,7 +159,6 @@ use rustix::net::{
     RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags, SendAncillaryBuffer,
     SendAncillaryMessage, SendFlags, recvmsg, send, sendmsg,
 };
-use std::collections::HashSet;
 use std::ffi::{CString, OsString};
 use std::time::{Duration, Instant};
 
@@ -325,6 +325,224 @@ const PROBE_DEADLINE: Duration = Duration::from_secs(5);
 /// Consecutive measurements at the same non-zero size before the
 /// size is considered settled.
 const PROBE_STABLE: u32 = 2;
+/// The copy-out gate's TTL (Phase 6.5.9): a held `set_selection` that
+/// is not released within this long expires (audit + re-notify, never
+/// auto-released — the app must re-copy and re-arm).
+const GATE_TTL: Duration = Duration::from_secs(30);
+
+/// A held `set_selection` (Phase 6.5.9, the copy-out gate): the
+/// original wire bytes plus the bookkeeping the relay needs to expire
+/// the hold. `set_selection` carries no fd arguments (its signature
+/// is `[object (allow-null), uint]`), so the raw bytes alone are
+/// enough to replay the request later, unchanged, on release.
+struct HeldWrite {
+    /// The original wire bytes of the `set_selection` request.
+    raw: Vec<u8>,
+    /// The app's source object the selection is set to: a `destroy`
+    /// of it (or its primary-selection counterpart) expires the hold.
+    source_id: u32,
+    /// The moment the hold expires without a release (held + the
+    /// gate's TTL).
+    expires_at: Instant,
+}
+
+/// The copy-out gate (Phase 6.5.9): instead of forwarding a sandboxed
+/// app's `set_selection` (the *publication* of a selection — the data
+/// moves later, on a requester's `receive`, through the unchanged
+/// serve path), the relay **holds** the request: the compositor never
+/// sees it, the host selection stays what it was, and the data never
+/// leaves the sandbox. One pending write is kept per selection (a new
+/// copy replaces the pending one); the hold is released by an
+/// `apse arm --out` on the relay's per-instance arm socket (the event
+/// loop pokes [`Self::release_write`] and reads [`Self::signal`] back),
+/// and expires — never auto-released — when the app destroys its
+/// source or the TTL elapses (audit `gate=expired` + a
+/// re-notification). A `start_drag` is out of scope: it stays
+/// pass-through.
+struct CopyOutGate {
+    held_clipboard: Option<HeldWrite>,
+    held_primary: Option<HeldWrite>,
+    ttl: Duration,
+    /// One end of the release socketpair (polled in [`Relay::run`]
+    /// for the poke; the reply is written back on the same end).
+    signal: OwnedFd,
+    /// The other end of the release socketpair (held by the event
+    /// loop's release map and poked when an `apse arm --out`
+    /// arrives). It lives on the gate — not the relay — so
+    /// [`Self::release`] and the relay's `forward` can both reach it
+    /// (the gate's two ends are the whole release channel).
+    release_write: Arc<OwnedFd>,
+}
+
+impl CopyOutGate {
+    fn new(signal: OwnedFd, release_write: Arc<OwnedFd>) -> Self {
+        Self {
+            held_clipboard: None,
+            held_primary: None,
+            ttl: GATE_TTL,
+            signal,
+            release_write,
+        }
+    }
+
+    /// Whether any selection is currently held (the relay's poll
+    /// ticks while this is true, to run the TTL clock).
+    fn has_pending(&self) -> bool {
+        self.held_clipboard.is_some() || self.held_primary.is_some()
+    }
+
+    /// The slot for `selection` (`"clipboard"` or `"primary"`); a
+    /// `drag` is never held.
+    fn slot_mut(&mut self, selection: &str) -> Option<&mut Option<HeldWrite>> {
+        match selection {
+            "clipboard" => Some(&mut self.held_clipboard),
+            "primary" => Some(&mut self.held_primary),
+            _ => None,
+        }
+    }
+
+    /// Expire the hold whose source object the app just destroyed.
+    /// Returns the selection whose slot was cleared (the caller
+    /// audits `gate=expired` and re-notifies). A destroyed-and-
+    /// re-created source with a reused id can expire a new hold: the
+    /// error only drops a pending copy (the app re-copies and
+    /// re-arms), never releases one.
+    fn expire_source(&mut self, source_id: u32) -> Option<&'static str> {
+        if self
+            .held_clipboard
+            .as_ref()
+            .is_some_and(|h| h.source_id == source_id)
+        {
+            self.held_clipboard.take();
+            return Some("clipboard");
+        }
+        if self
+            .held_primary
+            .as_ref()
+            .is_some_and(|h| h.source_id == source_id)
+        {
+            self.held_primary.take();
+            return Some("primary");
+        }
+        None
+    }
+
+    /// Fire the rate-limited copy-out notification for `selection`
+    /// (shared by the hold and the expiries): fail-open, like Phase 6.
+    fn note(clipboard: &mut ClipboardGate, broker: Option<&BrokerConfig>, selection: &str) {
+        if let Some(broker) = broker.filter(|b| b.notify_copy_out) {
+            if clipboard.note_copy_out(selection) {
+                if let Err(e) = broker.notify_write(selection) {
+                    warn!(
+                        "{selection} copy-out note: broker unreachable ({e}); the notification is lost"
+                    );
+                }
+            } else {
+                debug!(
+                    "{selection} copy-out note suppressed (a notification for \
+                     this selection is still fresh)"
+                );
+            }
+        }
+    }
+
+    /// Release the hold for `selection` (a poke arrived over the
+    /// release socketpair): forward the held `set_selection` bytes to
+    /// the compositor (they carry no fds) and audit `gate=released`.
+    /// `selection` is `"clipboard"`, `"primary"`, or `"any"` (the
+    /// first pending, clipboard preferred). Returns the reply byte the
+    /// event loop writes back to the caller (`b'1'` when a hold was
+    /// released, `b'0'` when nothing was pending — a replace, an
+    /// expiry, or the app's destroy already cleared it) and, when a
+    /// hold was released, the selection that was (the caller updates
+    /// the release map and re-arms the clipboard gate's attribution).
+    fn release(
+        &mut self,
+        selection: &str,
+        up: &ProxySocket,
+        audit: &AuditConfig,
+    ) -> Result<(u8, Option<&'static str>), RelayEnd> {
+        let which: &'static str = match selection {
+            "clipboard" => "clipboard",
+            "primary" => "primary",
+            "any" => {
+                if self.held_clipboard.is_some() {
+                    "clipboard"
+                } else if self.held_primary.is_some() {
+                    "primary"
+                } else {
+                    return Ok((b'0', None));
+                }
+            }
+            // An unknown selection name: treat it as a no-op poke
+            // (the caller got a bad name, not a pending hold).
+            _ => return Ok((b'0', None)),
+        };
+        let Some(h) = self.slot_mut(which).unwrap().take() else {
+            // Nothing pending in the named slot: the poke raced a
+            // replace, an expiry, or the app's destroy.
+            debug!("copy-out release: no pending {which} hold to release");
+            return Ok((b'0', None));
+        };
+        let n = up.send(&h.raw, &[]).map_err(RelayEnd::Io)?;
+        if n != h.raw.len() {
+            return Err(RelayEnd::Protocol(format!(
+                "partial send of the held {which} set_selection on release ({n} of {} bytes)",
+                h.raw.len()
+            )));
+        }
+        audit.audit(&AuditRecord {
+            selection: which,
+            action: "set",
+            origin: Some("own"),
+            mime: None,
+            gate: Some("released"),
+            fd_kind: None,
+            payload_bytes: None,
+        });
+        info!("{which} copy-out released: the held set_selection is forwarded to the compositor");
+        Ok((b'1', Some(which)))
+    }
+}
+
+/// The map the copy-out gate shares between the event loop and the
+/// relays (Phase 6.5.9): a selection name (`"clipboard"` or
+/// `"primary"`) to the *other* end of the release socketpair of the
+/// relay that currently holds that selection. The event loop looks up
+/// the entry when an `apse arm --out` arrives (it pokes that end), and
+/// the relay keeps it current: a new hold (or replace) for a selection
+/// re-points the entry at this relay's end, and a cleared slot
+/// (release, expiry, or the app's destroy) removes it. One relay
+/// holds at most one write per selection, and the arm is per-instance
+/// (not per-connection), so a later relay holding the same selection
+/// replaces the entry — an `arm --out` releases the most recent hold.
+pub type ReleaseMap = Arc<Mutex<HashMap<&'static str, Arc<OwnedFd>>>>;
+
+/// A `SOCK_STREAM` unix socketpair (both ends `CLOEXEC`), for the
+/// copy-out gate's release channel (Phase 6.5.9): one end is polled in
+/// the relay's `run` loop (it receives the poke and sends the reply),
+/// the other is stored in the release map and poked by the event loop.
+/// `rustix` does not export `socketpair`, so this uses `libc` (the same
+/// pattern as the phase-7.2 sidecar's lifetime socketpair).
+fn gate_socketpair() -> io::Result<(OwnedFd, OwnedFd)> {
+    let mut fds = [0i32; 2];
+    // SAFETY: socketpair(2) with a valid family/type; on success it
+    // writes both fds, which we take ownership of (CLOEXEC).
+    let r = unsafe {
+        libc::socketpair(
+            libc::AF_UNIX,
+            libc::SOCK_STREAM | libc::SOCK_CLOEXEC,
+            0,
+            fds.as_mut_ptr(),
+        )
+    };
+    if r < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let a = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+    let b = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+    Ok((a, b))
+}
 
 /// A pending payload-size measurement (Phase 9): a retained duplicate
 /// of an fd that will carry selection payload across this
@@ -412,9 +630,19 @@ struct Relay {
     /// dropped foreign read is consumed; an approved answer unlocks
     /// the gate for its intent window.
     broker: Option<BrokerConfig>,
+    /// The copy-out gate (Phase 6.5.9, `--copy-out-gate`): holds the
+    /// app's `set_selection` writes per selection until released or
+    /// expired. `None` in pass-through mode.
+    gate: Option<CopyOutGate>,
+    /// The event loop's release map (Phase 6.5.9): this relay keeps
+    /// the entry for a selection it holds pointed at its release
+    /// socketpair end (held on the gate), so the event loop can poke
+    /// it on an `apse arm --out`.
+    release_map: Option<ReleaseMap>,
 }
 
 impl Relay {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         down: UnixStream,
         up: UnixStream,
@@ -422,6 +650,8 @@ impl Relay {
         clipboard: ClipboardPolicy,
         audit: AuditConfig,
         broker: Option<BrokerConfig>,
+        gate: Option<CopyOutGate>,
+        release_map: Option<ReleaseMap>,
     ) -> Self {
         Self {
             down: ProxySocket::new(down),
@@ -440,29 +670,40 @@ impl Relay {
             audit,
             probes: Vec::new(),
             broker,
+            gate,
+            release_map,
         }
     }
 
     /// Run until the relay ends; the caller drops both sockets.
     fn run(&mut self) -> RelayEnd {
         let end = loop {
-            let mut polls = [
-                PollFd::new(&self.down.fd, PollFlags::IN),
-                PollFd::new(&self.up.fd, PollFlags::IN),
-            ];
-            // A tick only while a size probe is pending (Phase 9):
+            let mut polls: Vec<PollFd> = Vec::with_capacity(3);
+            polls.push(PollFd::new(&self.down.fd, PollFlags::IN));
+            polls.push(PollFd::new(&self.up.fd, PollFlags::IN));
+            let mut gate_sig = None;
+            let mut tick_due = false;
+            if let Some(g) = &self.gate {
+                polls.push(PollFd::new(&g.signal, PollFlags::IN));
+                gate_sig = Some(polls.len() - 1);
+                // While a write is held the TTL clock must run even
+                // on an otherwise quiet connection; an idle relay
+                // with nothing held pays no tick cost.
+                tick_due = g.has_pending();
+            }
+            // A tick also while a size probe is pending (Phase 9):
             // the writer fills the fd out of band, *after* the event,
             // so a fully blocked relay would never wake to measure
-            // it — and an idle relay pays no tick cost.
-            let timeout = if self.probes.is_empty() {
+            // it.
+            let timeout = if self.probes.is_empty() && !tick_due {
                 None
             } else {
                 Some(&PROBE_TICK)
             };
             match poll(&mut polls, timeout) {
-                // `Ok(0)` is a tick (no socket ready): it falls
-                // straight to the probe re-measure below, which is
-                // all that happened.
+                // `Ok(0)` is a tick (no fd ready): it falls straight
+                // to the re-measure / expiry / release handling
+                // below, which is all that happened.
                 Ok(_) => {}
                 // EINTR cannot happen here: this thread has the
                 // signalfd-bound mask blocked (see [`spawn_relay`]).
@@ -477,10 +718,17 @@ impl Relay {
             let server_ready = polls[1]
                 .revents()
                 .intersects(PollFlags::IN | PollFlags::HUP | PollFlags::ERR);
-            // `polls` (which borrows both fds) is dead here, so the
-            // mutable `pump` borrows below no longer conflict.
-            // (Not collapsible: `pump` has side effects and must not
-            // run when the corresponding side is not ready.)
+            let gate_ready = gate_sig
+                .filter(|i| {
+                    polls[*i]
+                        .revents()
+                        .intersects(PollFlags::IN | PollFlags::HUP | PollFlags::ERR)
+                })
+                .is_some();
+            // `polls` (which borrows the polled fds) is dead here, so
+            // the mutable `pump`/gate borrows below no longer
+            // conflict. (Not collapsible: `pump` has side effects and
+            // must not run when the corresponding side is not ready.)
             #[allow(clippy::collapsible_if)]
             if client_ready {
                 if let Err(end) = self.pump(Dir::ClientToServer) {
@@ -497,11 +745,155 @@ impl Relay {
             // usually arrives with traffic, and the tick catches the
             // quiet ones.
             self.poll_probes();
+            // The copy-out gate's clocks: TTL expiry on every wake
+            // (audit + re-notify), and — when a release was signaled
+            // over the release socketpair — the held write is
+            // forwarded now and a reply byte written back to the
+            // event loop.
+            if let Some(gate) = &mut self.gate {
+                let release_write = gate.release_write.clone();
+                Self::expire_held(
+                    gate,
+                    &mut self.clipboard,
+                    &mut self.audit,
+                    self.broker.as_ref(),
+                    self.release_map.as_ref(),
+                    &release_write,
+                );
+                if gate_ready
+                    && let Err(end) = Self::release_held(
+                        gate,
+                        &self.up,
+                        &mut self.clipboard,
+                        &mut self.audit,
+                        self.release_map.as_ref(),
+                        &release_write,
+                    )
+                {
+                    break end;
+                }
+            }
         };
         // Teardown: emit whatever probe is still pending, with the
         // size measured so far (the record exists either way).
         self.flush_probes();
         end
+    }
+
+    /// Expire the held writes whose TTL just ran out (the tick
+    /// fired): audit `gate=expired` and re-notify (the user must see
+    /// that the pending copy was dropped, not released). Never
+    /// auto-releases.
+    fn expire_held(
+        gate: &mut CopyOutGate,
+        clipboard: &mut ClipboardGate,
+        audit: &mut AuditConfig,
+        broker: Option<&BrokerConfig>,
+        release_map: Option<&ReleaseMap>,
+        release_write: &Arc<OwnedFd>,
+    ) {
+        if !gate.has_pending() {
+            return;
+        }
+        let now = Instant::now();
+        for which in ["clipboard", "primary"] {
+            let slot = gate.slot_mut(which).unwrap();
+            let due = slot.as_ref().is_some_and(|h| now >= h.expires_at);
+            if due && slot.take().is_some() {
+                debug!(
+                    "{which} gate: the held write expired (its {} s TTL elapsed); the app \
+                     must re-copy and re-arm",
+                    gate.ttl.as_secs()
+                );
+                audit.audit(&AuditRecord {
+                    selection: which,
+                    action: "set",
+                    origin: Some("own"),
+                    mime: None,
+                    gate: Some("expired"),
+                    fd_kind: None,
+                    payload_bytes: None,
+                });
+                // The held write was never forwarded, so the
+                // clipboard gate's attribution was already cancelled
+                // at the hold (see `forward`); an expiry keeps it
+                // cancelled. Drop this relay's release-map entry.
+                Self::clear_release_map_entry(release_map, release_write, which);
+                CopyOutGate::note(clipboard, broker, which);
+            }
+        }
+    }
+
+    /// Drain the release socketpair (the event loop wrote one poke
+    /// byte per pending arm request, possibly coalesced) and, for
+    /// each, release the matching held write, write the reply byte
+    /// back (`b'1'` when a hold was released, `b'0'` when nothing was
+    /// pending), and update the shared state the release affects:
+    /// the release map (the entry now points at no hold) and the
+    /// clipboard gate's attribution (the forwarded write's echo must
+    /// be re-attributed own). The poke byte names the selection
+    /// (`'c'`/`'p'`) or is `'a'` for "the first pending, whichever
+    /// that is".
+    fn release_held(
+        gate: &mut CopyOutGate,
+        up: &ProxySocket,
+        clipboard: &mut ClipboardGate,
+        audit: &mut AuditConfig,
+        release_map: Option<&ReleaseMap>,
+        release_write: &Arc<OwnedFd>,
+    ) -> Result<(), RelayEnd> {
+        let mut buf = [0u8; 64];
+        loop {
+            let n = match rustix::net::recv(&gate.signal, &mut buf, RecvFlags::DONTWAIT) {
+                Ok((_, n)) => n,
+                // EWOULDBLOCK: nothing more queued — the drain is
+                // complete (the poll told us at least one byte was
+                // ready before we got here).
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock) => break,
+                Err(_) => break,
+            };
+            for b in &buf[..n] {
+                let selection = match b {
+                    b'c' => "clipboard",
+                    b'p' => "primary",
+                    _ => "any",
+                };
+                let (reply, released) = gate.release(selection, up, audit)?;
+                if let Some(which) = released {
+                    // The hold is gone: re-arm the clipboard gate's
+                    // attribution so the compositor's echo of the
+                    // just-forwarded write is attributed own (the app's
+                    // own read-back must keep working under deny), and
+                    // drop this relay's release-map entry.
+                    clipboard.rearm_pending(which);
+                    Self::clear_release_map_entry(release_map, release_write, which);
+                }
+                let _ = rustix::net::send(&gate.signal, &[reply], SendFlags::DONTWAIT);
+            }
+        }
+        Ok(())
+    }
+
+    /// Drop this relay's release-map entry for `selection` if it
+    /// still points at *this* relay's release socketpair end
+    /// (Phase 6.5.9): the hold was cleared (released, or expired on a
+    /// TTL tick; the app's destroy clears it inline in `forward`).
+    /// Guarded on identity — a replace already re-pointed the entry
+    /// at a newer relay, and this relay must not remove that newer
+    /// entry.
+    fn clear_release_map_entry(
+        release_map: Option<&ReleaseMap>,
+        release_write: &Arc<OwnedFd>,
+        selection: &str,
+    ) {
+        if let Some(map) = release_map {
+            let mut m = map.lock().unwrap();
+            if m.get(selection)
+                .is_some_and(|w| Arc::ptr_eq(w, release_write))
+            {
+                m.remove(selection);
+            }
+        }
     }
 
     /// Re-measure the pending size probes (Phase 9). A memfd that
@@ -590,6 +982,8 @@ impl Relay {
                 self.broker.as_ref(),
                 &self.audit,
                 &mut self.probes,
+                self.gate.as_mut(),
+                self.release_map.as_ref(),
                 dir,
                 raw,
                 fds,
@@ -607,7 +1001,11 @@ impl Relay {
     /// `down` is the app's socket and `up` the tagged upstream; the
     /// ordinary destination is whichever end the message is headed for,
     /// but the `wl_registry` interceptor may instead drop the message or
-    /// inject a synthetic `wl_display.error` back to the app.
+    /// inject a synthetic `wl_display.error` back to the app. With the
+    /// copy-out gate active (Phase 6.5.9), a `set_selection` of the
+    /// clipboard or the primary selection is *held* — audited
+    /// `gate=held` and stored, never forwarded — until released or
+    /// expired; a `destroy` of a held source expires the hold.
     // These are the per-message relay's natural parameters; bundling
     // them into a struct would add indirection for no clarity (a
     // RelayCtx holding tables/g/clipboard is possible but churny).
@@ -619,6 +1017,8 @@ impl Relay {
         broker: Option<&BrokerConfig>,
         audit: &AuditConfig,
         probes: &mut Vec<SizeProbe>,
+        mut gate: Option<&mut CopyOutGate>,
+        release_map: Option<&ReleaseMap>,
         dir: Dir,
         raw: &[u8],
         src_fds: &mut VecDeque<OwnedFd>,
@@ -733,28 +1133,86 @@ impl Relay {
         if let Some((selection, write)) = ClipboardGate::set_selection(dir, sender, desc, &msg) {
             match write {
                 SelectionWrite::Set => {
-                    audit.audit(&AuditRecord {
-                        selection,
-                        action: "set",
-                        origin: Some("own"),
-                        mime: None,
-                        gate: None,
-                        fd_kind: None,
-                        payload_bytes: None,
-                    });
-                    if let Some(broker) = broker.filter(|b| b.notify_copy_out) {
-                        if clipboard.note_copy_out(selection) {
-                            if let Err(e) = broker.notify_write(selection) {
-                                warn!(
-                                    "{selection} copy-out note: broker unreachable ({e}); the write is forwarded regardless"
+                    // The app's source the selection is set to (the
+                    // first argument; the bookkeeping guarantees the
+                    // object is one this client created).
+                    let source_id = match msg.args.first() {
+                        Some(Argument::Object(id)) => *id,
+                        _ => 0,
+                    };
+                    // Phase 6.5.9: with the copy-out gate active, a
+                    // `set` of the clipboard or the primary selection
+                    // is *held* — stored here, audited `gate=held`,
+                    // and never forwarded (the compositor never sees
+                    // it, so the host selection stays what it was and
+                    // the data never leaves the sandbox until a
+                    // release). A new copy replaces the pending one.
+                    // The tripwire still fires on the hold. A `drag`
+                    // `set` (a `start_drag`) is out of scope and
+                    // stays pass-through.
+                    let held = if let (true, Some(g)) =
+                        (!matches!(selection, "drag"), gate.as_mut())
+                    {
+                        let now = Instant::now();
+                        *g.slot_mut(selection).unwrap() = Some(HeldWrite {
+                            raw: raw.to_vec(),
+                            source_id,
+                            expires_at: now + g.ttl,
+                        });
+                        audit.audit(&AuditRecord {
+                            selection,
+                            action: "set",
+                            origin: Some("own"),
+                            mime: None,
+                            gate: Some("held"),
+                            fd_kind: None,
+                            payload_bytes: None,
+                        });
+                        CopyOutGate::note(clipboard, broker, selection);
+                        true
+                    } else {
+                        audit.audit(&AuditRecord {
+                            selection,
+                            action: "set",
+                            origin: Some("own"),
+                            mime: None,
+                            gate: None,
+                            fd_kind: None,
+                            payload_bytes: None,
+                        });
+                        if let Some(broker) = broker.filter(|b| b.notify_copy_out) {
+                            if clipboard.note_copy_out(selection) {
+                                if let Err(e) = broker.notify_write(selection) {
+                                    warn!(
+                                        "{selection} copy-out note: broker unreachable ({e}); the write is forwarded regardless"
+                                    );
+                                }
+                            } else {
+                                debug!(
+                                    "{selection} copy-out note suppressed (a notification for \
+                                     this selection is still fresh)"
                                 );
                             }
-                        } else {
-                            debug!(
-                                "{selection} copy-out note suppressed (a notification for \
-                                 this selection is still fresh)"
-                            );
                         }
+                        false
+                    };
+                    if held {
+                        // The held write is not forwarded (the
+                        // compositor never sees it), so undo the
+                        // pending attribution `observe` set just
+                        // before: leaving it set would make the next
+                        // `data_offer` — a *foreign* one — mis-
+                        // attribute own (a read-gate bypass). And
+                        // point the release map's entry for this
+                        // selection at this relay's release end (a
+                        // new copy replaces the previous entry).
+                        clipboard.cancel_pending(selection);
+                        if let (Some(map), Some(g)) = (release_map, gate.as_ref()) {
+                            map.lock()
+                                .unwrap()
+                                .insert(selection, g.release_write.clone());
+                        }
+                        return Ok(());
                     }
                 }
                 SelectionWrite::Clear => {
@@ -779,6 +1237,50 @@ impl Relay {
                         fd_kind: None,
                         payload_bytes: None,
                     });
+                }
+            }
+        }
+        // Phase 6.5.9: the app destroying the source of a held write
+        // (a `wl_data_source.destroy` or a
+        // `zwp_primary_selection_source_v1.destroy`) expires it —
+        // the data the hold names is gone, so there is nothing left
+        // to release. A `set` that was *held* is the only write the
+        // relay never forwarded, so the source object is still alive
+        // (the compositor never learned of it) and can be destroyed.
+        if dir == Dir::ClientToServer
+            && desc.name == "destroy"
+            && matches!(
+                sender.name,
+                "wl_data_source" | "zwp_primary_selection_source_v1"
+            )
+            && let Some(g) = gate.as_mut()
+            && let Some(Argument::Object(id)) = msg.args.first()
+            && let Some(selection) = g.expire_source(*id)
+        {
+            debug!(
+                "{selection} gate: the app destroyed the source of the held write; \
+                 the hold is expired"
+            );
+            audit.audit(&AuditRecord {
+                selection,
+                action: "set",
+                origin: Some("own"),
+                mime: None,
+                gate: Some("expired"),
+                fd_kind: None,
+                payload_bytes: None,
+            });
+            // The held write never reached the compositor, so the
+            // clipboard gate's pending attribution was already
+            // cancelled at the hold (see above); an expiry keeps it
+            // cancelled. Drop the release-map entry (guarded on
+            // identity, so a newer relay's replace survives).
+            if let Some(map) = release_map {
+                let mut m = map.lock().unwrap();
+                if m.get(selection)
+                    .is_some_and(|w| Arc::ptr_eq(w, &g.release_write))
+                {
+                    m.remove(selection);
                 }
             }
         }
@@ -1209,6 +1711,7 @@ pub fn bind_listener(path: &Path) -> io::Result<UnixListener> {
 /// The tagged connection is the one the compositor stamps with the
 /// security context; the app's own connection (on the public socket)
 /// carries none.
+#[allow(clippy::too_many_arguments)]
 fn spawn_relay(
     app: UnixStream,
     tagged_path: &Path,
@@ -1216,7 +1719,20 @@ fn spawn_relay(
     clipboard: ClipboardPolicy,
     audit: AuditConfig,
     broker: Option<BrokerConfig>,
+    copy_out_gate: bool,
+    release_map: Option<ReleaseMap>,
 ) -> io::Result<()> {
+    // The copy-out gate's release channel: one socketpair per relay.
+    // The relay keeps `signal` (it receives the poke and sends the
+    // reply); the event loop's release map holds `release_write` (it
+    // is poked when an `apse arm --out` arrives for a selection this
+    // relay holds).
+    let gate = if copy_out_gate {
+        let (signal, release_write) = gate_socketpair()?;
+        Some(CopyOutGate::new(signal, Arc::new(release_write)))
+    } else {
+        None
+    };
     let up = UnixStream::connect(tagged_path).map_err(|e| {
         io::Error::other(format!(
             "connecting to the tagged socket {tagged_path:?} failed: {e}"
@@ -1228,8 +1744,17 @@ fn spawn_relay(
             // Block the signalfd-bound mask so SIGTERM/SIGINT/SIGHUP
             // reach the main thread's signalfd, not this thread.
             let _ = proxy_signal_mask().thread_block();
-            let mut relay = Relay::new(app, up, policy, clipboard, audit, broker);
+            let mut relay =
+                Relay::new(app, up, policy, clipboard, audit, broker, gate, release_map);
             let end = relay.run();
+            // Teardown: if this relay is still holding a write, clear
+            // its release-map entries so the event loop does not poke
+            // a dead relay's (now-closed) release end on a later arm.
+            if let (Some(map), Some(gate)) = (&relay.release_map, &relay.gate) {
+                for selection in ["clipboard", "primary"] {
+                    Relay::clear_release_map_entry(Some(map), &gate.release_write, selection);
+                }
+            }
             match &end {
                 RelayEnd::Eof => debug!("relay closed: peer disconnected"),
                 RelayEnd::Io(e) => warn!("relay dropped: I/O error: {e}"),
@@ -1251,6 +1776,13 @@ fn spawn_relay(
 /// severed by the re-exec or the exit that follows). If `stop` is `Some`, no signals are handled:
 /// the loop polls with a 200 ms timeout and returns
 /// [`LoopEnd::Stopped`] as soon as the flag is set (the test hook).
+///
+/// With `copy_out_gate` on, every relay gets a copy-out gate and a
+/// per-relay release socketpair; the shared `release_map` (the caller
+/// creates it, one per proxy process) maps a held selection to the
+/// poke end of the relay that currently holds it, so an `arm --out`
+/// can release the matching hold.
+#[allow(clippy::too_many_arguments)]
 pub fn event_loop(
     public: &UnixListener,
     tagged_path: &Path,
@@ -1258,6 +1790,8 @@ pub fn event_loop(
     clipboard: ClipboardPolicy,
     audit: AuditConfig,
     broker: Option<BrokerConfig>,
+    copy_out_gate: bool,
+    release_map: Option<ReleaseMap>,
     stop: Option<Arc<AtomicBool>>,
 ) -> io::Result<LoopEnd> {
     let policy = Arc::new(policy.clone());
@@ -1305,6 +1839,8 @@ pub fn event_loop(
                             clipboard,
                             audit.clone(),
                             broker.clone(),
+                            copy_out_gate,
+                            release_map.clone(),
                         ) {
                             warn!("dropping app connection: {e}");
                         }
