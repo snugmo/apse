@@ -100,6 +100,13 @@ it before non-trivial changes (the full write-ups live in
   (`preserve_range`, which skips a pending explicit exec context so the
   narrowing is never clobbered). No-op when the current label is not
   `apse_t`
+- `src/sockets.rs` — the shared Unix-socket bind skeleton: the
+  liveness probe (a path a *live* process serves is refused —
+  decision #40's probe, decision #50 for X — a stale socket is
+  removed) and the owner-only (0600) listener bind, used by the
+  tagged socket, the proxy's arm socket, the broker's two sockets,
+  and the X socket (the D-Bus bus socket gets the probe; the
+  `xdg-dbus-proxy` child binds it)
 - `xwayland.rs` — the Phase-7.3 Xwayland satellite: owns an `Xwayland`
   child (same signalfd + pidfd `poll(2)` shape; TERM→2s→KILL teardown);
   the sidecar creates, binds **and listens** the X socket (the spawner

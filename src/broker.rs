@@ -93,7 +93,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Write};
 use std::os::fd::FromRawFd;
-use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process;
@@ -1029,26 +1029,10 @@ impl BrokerCore {
 }
 
 /// Bind the broker's listening socket (the `--listen` path when not
-/// socket-activated). Like the proxy's bind, a stale socket file is
-/// removed first and the new one is chmod'ed 0600; unlike it, the
+/// socket-activated; the shared skeleton in [`crate::sockets`]). The
 /// listener stays *blocking* (the broker blocks on `accept`).
 pub fn bind_listener(path: &Path) -> io::Result<UnixListener> {
-    match std::fs::metadata(path) {
-        Ok(meta) if meta.file_type().is_socket() => {
-            let _ = std::fs::remove_file(path);
-        }
-        Ok(_) => {
-            return Err(io::Error::new(
-                io::ErrorKind::AddrInUse,
-                format!("{path:?} already exists and is not a socket"),
-            ));
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e),
-    }
-    let listener = UnixListener::bind(path)?;
-    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-    Ok(listener)
+    crate::sockets::bind_listener(path)
 }
 
 pub fn take_activated_socket() -> Option<UnixListener> {
@@ -1547,26 +1531,12 @@ fn decide_interactive(
     }
 }
 
-/// Bind the session decision socket, removing a stale file first.
-/// Bound once per session (in [`run`]); a stale file left by a
-/// crashed broker session is replaced.
+/// Bind the session decision socket (the shared skeleton in
+/// [`crate::sockets`]). Bound once per session (in [`run`]); a stale
+/// file left by a crashed broker session is replaced, a live one
+/// refused.
 fn bind_decision_socket(path: &Path) -> io::Result<UnixListener> {
-    match std::fs::metadata(path) {
-        Ok(meta) if meta.file_type().is_socket() => {
-            let _ = std::fs::remove_file(path);
-        }
-        Ok(_) => {
-            return Err(io::Error::new(
-                io::ErrorKind::AddrInUse,
-                format!("{path:?} exists and is not a socket"),
-            ));
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e),
-    }
-    let listener = UnixListener::bind(path)?;
-    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-    Ok(listener)
+    crate::sockets::bind_listener(path)
 }
 
 /// The human-facing name of the selection a request is about

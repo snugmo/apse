@@ -4,12 +4,11 @@
 
 use crate::cli::WaylandArgs;
 use anyhow::{Context, Result, bail};
-use log::{error, info, warn};
+use log::{info, warn};
 use std::fs;
-use std::io;
 use std::os::fd::FromRawFd;
-use std::os::unix::fs::{FileTypeExt, PermissionsExt};
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixListener;
 use std::path;
 
 pub fn obtain_listener(args: &WaylandArgs) -> Result<(String, String, UnixListener)> {
@@ -74,20 +73,14 @@ pub fn obtain_listener(args: &WaylandArgs) -> Result<(String, String, UnixListen
 }
 
 /// Bind a listening socket at `path`, refusing to steal a socket that a
-/// live process still serves and only replacing genuinely stale ones.
-/// The parent directory is created if missing (owner-only, decision
-/// #40) so a long-lived sidecar can (re)start after the last `run`'s
-/// teardown removed the per-instance runtime dir.
+/// live process still serves and only replacing genuinely stale ones
+/// (the shared probe, [`apse::sockets::prepare_bind_path`]). The parent
+/// directory is created if missing (owner-only, decision #40) so a
+/// long-lived sidecar can (re)start after the last `run`'s teardown
+/// removed the per-instance runtime dir.
 ///
 /// `pub(crate)` so the `run` pipeline (Phase 5.1) can bind its tagged
 /// socket from the supervisor side.
-/// A socket file is *stale* only if no process holds its listener open
-/// (connect(2) then fails with ECONNREFUSED). A successful connect means
-/// the path is actively served — including a previous hung apse that
-/// is still alive, or a `--listen` typo pointing at a socket owned by
-/// some other service (e.g. the compositor's own wayland-1): unlinking
-/// that would break it, so we bail instead. The probe itself creates one
-/// pending connection on a live listener, which we close immediately.
 pub(crate) fn bind_socket(path: &path::Path) -> Result<UnixListener> {
     // `bind(2)` needs the parent dir to exist. A socket that
     // outlives a single run (a `--proxy` relay, tag-and-park) may be
@@ -115,28 +108,7 @@ pub(crate) fn bind_socket(path: &path::Path) -> Result<UnixListener> {
                 });
         }
     }
-    match fs::metadata(path) {
-        Ok(meta) if meta.file_type().is_socket() => match UnixStream::connect(path) {
-            Ok(_) => bail!(
-                "{path:?} is served by a live process (connect succeeded); \
-                 stop that process first (a previous apse still hanging? or a \
-                 --listen typo pointing at a socket owned by another service, e.g. \
-                 the compositor's own)"
-            ),
-            Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
-                info!("Removing stale socket {path:?}");
-                let _ = fs::remove_file(path)
-                    .inspect_err(|e| error!("Failed to remove stale socket {path:?}: {e}"));
-            }
-            Err(e) => bail!("probing {path:?} failed: {e}"),
-        },
-        Ok(_) => bail!(
-            "{path:?} already exists and is not a socket; \
-             move or delete it before starting apse"
-        ),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => bail!("stat {path:?} failed: {e}"),
-    }
+    apse::sockets::prepare_bind_path(path)?;
     let listener = UnixListener::bind(path).with_context(|| {
         format!(
             "binding {path:?} failed (a stale socket could not be removed, \
@@ -234,7 +206,7 @@ mod tests {
                     "fd {target} is in use in the test process"
                 )));
             }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(std::io::Error::other(format!("probing fd {target}: {e}"))),
         }
         let raw = listener.as_raw_fd();

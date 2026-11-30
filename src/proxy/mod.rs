@@ -138,11 +138,9 @@ pub mod wire;
 mod wlr_tables;
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::fs;
 use std::io::{self, IoSlice, IoSliceMut};
 use std::mem::MaybeUninit;
 use std::os::fd::{AsFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd};
-use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::sync::Arc;
@@ -1848,26 +1846,12 @@ fn handle_arm_request(mut stream: UnixStream, release_map: Option<&ReleaseMap>) 
     Ok(())
 }
 
-/// Bind a listening Wayland socket at `path`, removing a stale socket
-/// file first. The socket file is chmod'ed to 0600 (the default bind
-/// mode is `0777 & !umask`).
+/// Bind a listening Wayland socket at `path` (the shared skeleton in
+/// [`crate::sockets`]: liveness probe, stale-socket removal,
+/// owner-only file). The listener is nonblocking: the relay's event
+/// loop polls it.
 pub fn bind_listener(path: &Path) -> io::Result<UnixListener> {
-    match fs::metadata(path) {
-        Ok(meta) if meta.file_type().is_socket() => {
-            debug!("Removing stale socket {path:?}");
-            let _ = fs::remove_file(path);
-        }
-        Ok(_) => {
-            return Err(io::Error::new(
-                io::ErrorKind::AddrInUse,
-                format!("{path:?} already exists and is not a socket"),
-            ));
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e),
-    }
-    let listener = UnixListener::bind(path)?;
-    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    let listener = crate::sockets::bind_listener(path)?;
     let _ = listener.set_nonblocking(true);
     Ok(listener)
 }

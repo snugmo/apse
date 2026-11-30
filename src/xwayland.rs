@@ -91,7 +91,7 @@
 
 use std::io::{self, Write as _};
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt as _;
 use std::process;
 
@@ -337,37 +337,14 @@ fn displayfd_socketpair() -> Result<(OwnedFd, OwnedFd)> {
 /// A stale socket file from a crashed run is removed first (a
 /// `bind(2)` onto an existing unix socket path is `EADDRINUSE`).
 fn create_listen_socket(path: &str) -> Result<OwnedFd> {
-    // Probe an existing file first (the same test
-    // `wayland::listener::bind_socket` uses — decision #40's probe,
-    // decision #50 for X): a path a
-    // *live* process serves — a satellite already running for this
-    // instance (a failed duplicate must not unlink it: the live
-    // X server's listener fd outlives the file, but every X client
-    // connecting by path breaks) — or a non-socket file, is
-    // rejected without touching the file. A *stale* socket of a
-    // dead server (a refused connect) is removed, as before.
-    if let Ok(meta) = std::fs::metadata(path) {
-        if meta.file_type().is_socket() {
-            match std::os::unix::net::UnixStream::connect(path) {
-                Ok(_) => {
-                    anyhow::bail!(
-                        "{path} is served by a live process (connect \
-                         succeeded); stop that process first (a \
-                         previous satellite still running?)"
-                    )
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
-                    let _ = std::fs::remove_file(path);
-                }
-                Err(e) => anyhow::bail!("probing {path} failed: {e}"),
-            }
-        } else {
-            anyhow::bail!(
-                "{path} already exists and is not a socket; \
-                 move or delete it before starting apse"
-            )
-        }
-    }
+    // The shared probe (decision #40, #50 for X): a path a *live*
+    // process serves — a satellite already running for this instance
+    // (a failed duplicate must not unlink it: the live X server's
+    // listener fd outlives the file, but every X client connecting
+    // by path breaks) — or a non-socket file, is rejected without
+    // touching the file; a *stale* socket of a dead server is
+    // removed.
+    crate::sockets::prepare_bind_path(path)?;
     let fd = socket_cloexec()?;
     if let Err(e) = bind_unix(&fd.as_fd(), path) {
         drop(fd);
