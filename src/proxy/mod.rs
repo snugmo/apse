@@ -148,8 +148,8 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use log::{debug, info, warn};
-use nix::sys::signal::{SigSet, Signal, Signal::*};
-use nix::sys::signalfd::{SfdFlags, SignalFd};
+use nix::sys::signal::{Signal, Signal::*};
+use nix::sys::signalfd::SignalFd;
 use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::io::Errno;
@@ -530,30 +530,13 @@ impl CopyOutGate {
 /// replaces the entry — an `arm --out` releases the most recent hold.
 pub type ReleaseMap = Arc<Mutex<HashMap<&'static str, Arc<OwnedFd>>>>;
 
-/// A `SOCK_STREAM` unix socketpair (both ends `CLOEXEC`), for the
-/// copy-out gate's release channel (Phase 6.5.9): one end is polled in
-/// the relay's `run` loop (it receives the poke and sends the reply),
-/// the other is stored in the release map and poked by the event loop.
-/// `rustix` does not export `socketpair`, so this uses `libc` (the same
-/// pattern as the phase-7.2 sidecar's lifetime socketpair).
+/// The copy-out gate's release channel (Phase 6.5.9): a
+/// `SOCK_STREAM` unix socketpair, one end polled in the relay's `run`
+/// loop (it receives the poke and sends the reply), the other stored
+/// in the release map and poked by the event loop (the raw call is
+/// shared with the satellites and the supervisor in `crate::fds`).
 fn gate_socketpair() -> io::Result<(OwnedFd, OwnedFd)> {
-    let mut fds = [0i32; 2];
-    // SAFETY: socketpair(2) with a valid family/type; on success it
-    // writes both fds, which we take ownership of (CLOEXEC).
-    let r = unsafe {
-        libc::socketpair(
-            libc::AF_UNIX,
-            libc::SOCK_STREAM | libc::SOCK_CLOEXEC,
-            0,
-            fds.as_mut_ptr(),
-        )
-    };
-    if r < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let a = unsafe { OwnedFd::from_raw_fd(fds[0]) };
-    let b = unsafe { OwnedFd::from_raw_fd(fds[1]) };
-    Ok((a, b))
+    crate::fds::create_socketpair()
 }
 
 /// A pending payload-size measurement (Phase 9): a retained duplicate
@@ -1886,7 +1869,7 @@ fn spawn_relay(
         .spawn(move || {
             // Block the signalfd-bound mask so SIGTERM/SIGINT/SIGHUP
             // reach the main thread's signalfd, not this thread.
-            let _ = proxy_signal_mask().thread_block();
+            let _ = crate::fds::signal_mask().thread_block();
             let mut relay =
                 Relay::new(app, up, policy, clipboard, audit, broker, gate, release_map);
             let end = relay.run();
@@ -1940,7 +1923,7 @@ pub fn event_loop(
 ) -> io::Result<LoopEnd> {
     let policy = Arc::new(policy.clone());
     let sigfd = match stop {
-        None => Some(setup_signalfd()?),
+        None => Some(crate::fds::setup_signalfd()?),
         Some(_) => None,
     };
     // The stop flag is polled on a 200 ms timeout tick; in
@@ -2019,33 +2002,6 @@ pub fn event_loop(
 // ------------------------------------------------------------------------
 // Signals
 // ------------------------------------------------------------------------
-
-/// The signal mask this process blocks: everything except the
-/// kernel-generated fatal signals (the catatonit trick — we want
-/// synchronous, signalfd-mediated handling of every other signal).
-///
-/// Built from `SigSet::all()` (sigfillset, all 64 bits) minus the
-/// seven fatal faults — **not** by iterating `Signal` values: the
-/// enum stops at 31, which would silently leave the real-time range
-/// (34-64) at its default-terminate disposition, letting a same-uid
-/// process (in in-sandbox mode, the sandboxed app itself) kill
-/// apse with `kill -34` and bypass the clean-shutdown path.
-fn proxy_signal_mask() -> SigSet {
-    let kernel_faults = [SIGFPE, SIGILL, SIGSEGV, SIGBUS, SIGABRT, SIGTRAP, SIGSYS];
-    let mut mask = SigSet::all();
-    for sig in kernel_faults {
-        mask.remove(sig);
-    }
-    mask
-}
-
-/// Block the proxy signal mask on the calling thread and create the
-/// signalfd that receives it.
-fn setup_signalfd() -> io::Result<SignalFd> {
-    let mask = proxy_signal_mask();
-    mask.thread_block().map_err(io::Error::other)?;
-    SignalFd::with_flags(&mask, SfdFlags::SFD_CLOEXEC).map_err(io::Error::other)
-}
 
 /// What a signal asks the loops to do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2232,8 +2188,8 @@ pub fn re_exec() -> io::Result<()> {
 /// This signal handler is inspired by the implementation in catatonit:
 /// <https://github.com/openSUSE/catatonit/blob/56579adbb42c0c7ad94fc12d844b38fc5b3ce/catatonit.c#L538-L588>
 pub fn run_signal_loop() -> anyhow::Result<LoopEnd> {
-    let sigfd =
-        setup_signalfd().map_err(|e| anyhow::anyhow!("setting up the signalfd failed: {e}"))?;
+    let sigfd = crate::fds::setup_signalfd()
+        .map_err(|e| anyhow::anyhow!("setting up the signalfd failed: {e}"))?;
     loop {
         match handle_signal(&sigfd)? {
             SignalAction::Continue => {}
@@ -2246,6 +2202,7 @@ pub fn run_signal_loop() -> anyhow::Result<LoopEnd> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nix::sys::signal::SigSet;
 
     #[test]
     fn interpret_term_and_int_exit() {
@@ -2269,7 +2226,7 @@ mod tests {
 
     #[test]
     fn signal_mask_keeps_fatal_kernel_faults_unblocked() {
-        let mask = proxy_signal_mask();
+        let mask = crate::fds::signal_mask();
         for sig in [SIGFPE, SIGILL, SIGSEGV, SIGBUS, SIGABRT, SIGTRAP, SIGSYS] {
             assert!(!mask.contains(sig), "{sig:?} must stay unblocked");
         }
@@ -2277,7 +2234,7 @@ mod tests {
 
     #[test]
     fn signal_mask_blocks_every_signal_the_loop_handles() {
-        let mask = proxy_signal_mask();
+        let mask = crate::fds::signal_mask();
         for sig in [
             SIGTERM, SIGINT, SIGHUP, SIGCHLD, SIGTSTP, SIGTTOU, SIGTTIN, SIGUSR1, SIGPIPE,
         ] {
@@ -2302,7 +2259,7 @@ mod tests {
     #[test]
     #[cfg(target_os = "linux")]
     fn signal_mask_blocks_the_realtime_range() {
-        let raw = raw_mask(proxy_signal_mask());
+        let raw = raw_mask(crate::fds::signal_mask());
         for signo in 34..=64 {
             assert_ne!(
                 unsafe { libc::sigismember(&raw, signo) },
@@ -2317,7 +2274,7 @@ mod tests {
     fn signal_mask_raw_bits_cover_the_standard_range_exactly() {
         // The full sigfillset minus exactly the seven fatal faults:
         // every other standard signal (1-31) must be blocked.
-        let raw = raw_mask(proxy_signal_mask());
+        let raw = raw_mask(crate::fds::signal_mask());
         let fatal = [SIGFPE, SIGILL, SIGSEGV, SIGBUS, SIGABRT, SIGTRAP, SIGSYS]
             .iter()
             .map(|s| *s as i32)

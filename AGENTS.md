@@ -107,6 +107,21 @@ it before non-trivial changes (the full write-ups live in
   tagged socket, the proxy's arm socket, the broker's two sockets,
   and the X socket (the D-Bus bus socket gets the probe; the
   `xdg-dbus-proxy` child binds it)
+- `src/fds.rs` — the shared raw-fd plumbing the proxy relay, the run
+  pipeline, and the phase-7.2/7.3 satellites all use: `signal_mask`
+  (SigSet::all minus the seven kernel fatal faults — built from
+  sigfillset, **not** by iterating the `Signal` enum, which stops at
+  31 and would leave the real-time range at its default-terminate
+  disposition), `setup_signalfd` (block that mask on the calling
+  thread, then a `CLOEXEC` signalfd), `pidfd_open` (raw syscall; the
+  explicit zero `flags` argument is required — the kernel rejects
+  unknown flags — and a `cloexec` parameter: `true` for the
+  satellites, whose pidfd stays in the sidecar's fd table, `false`
+  for the sandbox pipeline, where A opens it only for the
+  `pidfd_getfd` and closes it), and `create_socketpair` (an
+  `AF_UNIX` `SOCK_STREAM` pair, both ends `CLOEXEC` — the
+  satellites clear the child's end, since the handoff contract
+  needs a non-CLOEXEC fd)
 - `xwayland.rs` — the Phase-7.3 Xwayland satellite: owns an `Xwayland`
   child (same signalfd + pidfd `poll(2)` shape; TERM→2s→KILL teardown);
   the sidecar creates, binds **and listens** the X socket (the spawner

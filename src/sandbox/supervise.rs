@@ -67,26 +67,6 @@ pub(crate) fn create_pipe() -> Result<(OwnedFd, OwnedFd)> {
     Ok((r, w))
 }
 
-pub(crate) fn create_socketpair() -> Result<(OwnedFd, OwnedFd)> {
-    let mut fds = [0i32; 2];
-    // SAFETY: `fds` is a valid 2-slot out array for socketpair(2).
-    if unsafe {
-        libc::socketpair(
-            libc::AF_UNIX,
-            libc::SOCK_STREAM | libc::SOCK_CLOEXEC,
-            0,
-            fds.as_mut_ptr(),
-        )
-    } != 0
-    {
-        return Err(io_err("socketpair"));
-    }
-    // SAFETY: socketpair(2) returned two valid fds we now own.
-    let a = unsafe { OwnedFd::from_raw_fd(fds[0]) };
-    let b = unsafe { OwnedFd::from_raw_fd(fds[1]) };
-    Ok((a, b))
-}
-
 /// Leak an `OwnedFd`, returning its raw number. The raw fd stays open in
 /// every forked copy until a branch closes it explicitly; `forget`ing
 /// the wrapper means no later drop (on either side of a fork) can close
@@ -354,36 +334,12 @@ pub(crate) fn recv_fd(sock: RawFd) -> Result<Option<OwnedFd>> {
 /// Returns the extracted listener as an `OwnedFd` (A closes it after
 /// the send; S's is the one that gets serviced).
 pub(crate) fn extract_and_send(b_pid: i32, fdnum: i32, sock_to_s: RawFd) -> Result<OwnedFd> {
-    let pidfd = pidfd_open(b_pid)?;
+    // Not CLOEXEC: A owns the pidfd only to `pidfd_getfd` through it
+    // and closes it (see `apse::fds::pidfd_open` for the flag rule).
+    let pidfd = apse::fds::pidfd_open(b_pid, false)?;
     let listener = pidfd_getfd(pidfd.as_raw_fd(), fdnum)?;
     send_fd(sock_to_s, listener.as_raw_fd())?;
     Ok(listener)
-}
-
-/// `pidfd_open(2)` via the raw syscall (the `libc` crate exposes the
-/// number but no wrapper for this glibc target).
-///
-/// The explicit zero `flags` argument is **required**, not stylistic:
-/// the kernel rejects any flags it does not know (`find_get_pid`
-/// resolves the pid *globally*, so the caller's own pid namespace is
-/// irrelevant — the host pid is correct from inside A's pidns), and
-/// an uninitialised `rsi` from a one-argument `syscall(2)` call is
-/// exactly how we get a spurious `EINVAL`.
-fn pidfd_open(pid: i32) -> Result<OwnedFd> {
-    // SAFETY: syscall(2) with a valid pid and zero flags; returns a
-    // new fd or -1.
-    let r = unsafe {
-        libc::syscall(
-            libc::SYS_pidfd_open as libc::c_long,
-            pid as libc::c_long,
-            0 as libc::c_long,
-        )
-    };
-    if r < 0 {
-        return Err(io_err(&format!("pidfd_open({pid})")));
-    }
-    // SAFETY: the syscall returned a valid fd we now own.
-    Ok(unsafe { OwnedFd::from_raw_fd(r as i32) })
 }
 
 /// `pidfd_getfd(2)` via the raw syscall: duplicate `target_fd` from

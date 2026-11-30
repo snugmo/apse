@@ -21,6 +21,7 @@
 
 pub mod broker;
 pub mod dbus_proxy;
+pub mod fds;
 pub mod mcs;
 pub mod pdeathsig;
 pub mod proxy;

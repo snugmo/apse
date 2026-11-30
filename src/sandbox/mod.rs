@@ -314,7 +314,7 @@ pub(crate) fn run_sandboxed(command: &[OsString], config: &SandboxConfig) -> Res
     // process closes the ends it does not use and leaks the ones it keeps
     // (`supervise::leak`), so an `OwnedFd` drop never closes a shared end.
     let (pipe_read, pipe_write) = supervise::create_pipe().context("creating the B→A pipe")?;
-    let (sock_a, sock_s) = supervise::create_socketpair().context("creating the S↔A socketpair")?;
+    let (sock_a, sock_s) = apse::fds::create_socketpair().context("creating the S↔A socketpair")?;
     let (ack_read, ack_write) =
         supervise::create_pipe().context("creating the A→B verdict pipe")?;
     let pr = supervise::leak(pipe_read);

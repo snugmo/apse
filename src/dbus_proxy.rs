@@ -45,17 +45,14 @@
 //! [`xdg-dbus-proxy`]: https://github.com/flatpak/xdg-dbus-proxy
 
 use std::io::{self, Write as _};
-use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt as _;
 use std::process;
 
 use anyhow::{Context, Result};
 use log::{debug, info};
-use nix::sys::signal::{
-    SIGABRT, SIGBUS, SIGFPE, SIGILL, SIGSEGV, SIGSYS, SIGTRAP, SigSet, SigmaskHow, Signal,
-};
-use nix::sys::signalfd::{SfdFlags, SignalFd};
+use nix::sys::signal::{SigSet, SigmaskHow, Signal};
 use rustix::event::{PollFd, PollFlags, poll};
 
 /// One forwarding rule passed to `xdg-dbus-proxy` verbatim.
@@ -150,76 +147,17 @@ fn validate_id(value: &str, field: &str) -> Result<()> {
     Ok(())
 }
 
-/// The sidecar signal mask: every signal except the seven
-/// kernel-generated fatal faults, which must keep their default
-/// disposition (mirrors `proxy::proxy_signal_mask` — built from
-/// `SigSet::all()`, never the `Signal` enum, which stops at 31 and
-/// would leave the real-time range at default-terminate).
-fn signal_mask() -> SigSet {
-    let fatal = [SIGFPE, SIGILL, SIGSEGV, SIGBUS, SIGABRT, SIGTRAP, SIGSYS];
-    let mut mask = SigSet::all();
-    for sig in fatal {
-        mask.remove(sig);
-    }
-    mask
-}
-
-fn setup_signalfd() -> Result<SignalFd> {
-    let mask = signal_mask();
-    mask.thread_block().map_err(io::Error::other)?;
-    SignalFd::with_flags(&mask, SfdFlags::SFD_CLOEXEC)
-        .map_err(|e| anyhow::anyhow!("creating the signalfd: {e}"))
-}
-
-/// `pidfd_open(2)` via the raw syscall (the `libc` crate does not
-/// expose it on all targets); zero flags, explicit.
-fn pidfd_open(pid: i32) -> Result<OwnedFd> {
-    // SAFETY: syscall(2) with a valid pid and zero flags; returns a
-    // new fd or -1.
-    let r = unsafe {
-        libc::syscall(
-            libc::SYS_pidfd_open as libc::c_long,
-            pid as libc::c_long,
-            0 as libc::c_long,
-        )
-    };
-    if r < 0 {
-        return Err(io::Error::last_os_error()).with_context(|| format!("pidfd_open({pid})"));
-    }
-    // SAFETY: the syscall returned a fresh fd we now own; it cannot
-    // alias any other descriptor.
-    let fd = unsafe { OwnedFd::from_raw_fd(r as i32) };
-    // CLOEXEC so a pidfd never leaks into a later spawn.
-    // SAFETY: our own fd; F_SETFD is non-failing.
-    let _ = unsafe { libc::fcntl(fd.as_fd().as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
-    Ok(fd)
-}
-
 /// The socketpair behind `--fd=3`: `(side, child)`. The sidecar keeps
 /// `side` (CLOEXEC) and parks on it; the child's `pre_exec` dups
 /// `child` onto fd 3 and *clears* CLOEXEC so `execve` keeps it. When
 /// the sidecar dies (any way) `side` is closed and the proxy's fd 3
 /// sees G_IO_HUP — its exit condition.
 fn side_socketpair() -> Result<(OwnedFd, OwnedFd)> {
-    let mut fds = [0i32; 2];
-    // SAFETY: socketpair(2) with valid family/type; writes both fds
-    // on success.
-    let r = unsafe {
-        libc::socketpair(
-            libc::AF_UNIX,
-            libc::SOCK_STREAM | libc::SOCK_CLOEXEC,
-            0,
-            fds.as_mut_ptr(),
-        )
-    };
-    if r < 0 {
-        return Err(io::Error::last_os_error()).context("socketpair(2) for the proxy lifetime");
-    }
-    let side = unsafe { OwnedFd::from_raw_fd(fds[0]) }; // CLOEXEC, ours alone
+    let (side, child) =
+        crate::fds::create_socketpair().context("socketpair(2) for the proxy lifetime")?;
     // The child's end must survive execve: remove the flag.
     // SAFETY: our own fresh fd; F_SETFD is non-failing.
-    let _ = unsafe { libc::fcntl(fds[1], libc::F_SETFD, 0) };
-    let child = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+    let _ = unsafe { libc::fcntl(child.as_fd().as_raw_fd(), libc::F_SETFD, 0) };
     Ok((side, child))
 }
 
@@ -285,7 +223,7 @@ pub fn run(cfg: Config) -> Result<()> {
     // No-op in unconfined mode.
     crate::mcs::self_reexec_with_category(&cfg.app_id, &cfg.instance_id)?;
 
-    let sigfd = setup_signalfd()?;
+    let sigfd = crate::fds::setup_signalfd().context("creating the signalfd")?;
 
     let dir = host_instance_dir(&cfg.app_id, &cfg.instance_id);
     let socket = public_socket_path(&cfg);
@@ -399,7 +337,7 @@ pub fn run(cfg: Config) -> Result<()> {
     let _ = std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600));
     let _ = unsafe { libc::umask(old_umask) };
 
-    let pidfd = pidfd_open(child.id() as i32)
+    let pidfd = crate::fds::pidfd_open(child.id() as i32, true)
         .with_context(|| format!("opening a pidfd for the proxy (pid {})", child.id()))?;
 
     let mode = if cfg.rules.is_empty() {
@@ -477,6 +415,7 @@ fn terminate_child(child: &mut process::Child) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nix::sys::signal::{SIGABRT, SIGBUS, SIGFPE, SIGILL, SIGSEGV, SIGSYS, SIGTRAP};
 
     #[test]
     fn instance_name_is_app_dash_instance() {
@@ -589,7 +528,7 @@ mod tests {
 
     #[test]
     fn signal_mask_matches_the_proxy_contract() {
-        let mask = signal_mask();
+        let mask = crate::fds::signal_mask();
         // The seven kernel fatal faults must stay unblocked.
         for sig in [SIGFPE, SIGILL, SIGSEGV, SIGBUS, SIGABRT, SIGTRAP, SIGSYS] {
             assert!(!mask.contains(sig), "{sig:?} must stay unblocked");
