@@ -203,6 +203,61 @@ fn policy_from_cli(names: Vec<String>) -> apse::proxy::Policy {
     }
 }
 
+/// The user's runtime directory (`$XDG_RUNTIME_DIR`), with `msg` as
+/// the failure context (each caller says which of its objects live
+/// there).
+fn runtime_dir(msg: &str) -> Result<path::PathBuf> {
+    xdg::BaseDirectories::new()
+        .get_runtime_directory()
+        .with_context(|| msg.to_owned())
+        .map(|p: &path::PathBuf| p.to_path_buf())
+}
+
+/// The SIGHUP rebuild tail shared by the two `wayland` modes: a
+/// socket-activated run exits cleanly for a systemd restart (the
+/// activated fd may not survive an `execve` — the manager re-passes a
+/// fresh socket and the mode re-runs its setup); a `--listen` run
+/// re-execs in place (`/proc/self/exe`, same pid, a fresh compositor
+/// connection and tag). `detail` is the parenthetical in the
+/// socket-activated log line (what the restart re-does here).
+fn sighup_reexec(activated: bool, detail: &str) -> Result<()> {
+    if activated {
+        info!("SIGHUP: socket-activated; exiting for a systemd restart ({detail})");
+        Ok(())
+    } else {
+        apse::proxy::re_exec().with_context(|| "SIGHUP re-exec failed")
+    }
+}
+
+/// One request/reply round-trip against a broker-family N-D-JSON
+/// socket (the broker's decision socket, its main socket, or a relay's
+/// per-instance arm socket): connect, bound the read (an unbounded
+/// read would hang the user's terminal), write the request line, read
+/// one reply line. `name` names the socket in the error messages;
+/// `connect_hint` is the "is X running?" hint after a failed connect.
+fn ndjson_roundtrip(
+    socket: &path::Path,
+    name: &str,
+    connect_hint: &str,
+    request: &str,
+) -> Result<String> {
+    let mut stream = std::os::unix::net::UnixStream::connect(socket)
+        .with_context(|| format!("connecting to the {name} {socket:?} failed ({connect_hint})"))?;
+    stream
+        .set_read_timeout(Some(apse::broker::DECIDER_READ_TIMEOUT))
+        .with_context(|| format!("setting the read timeout on the {name} {socket:?} failed"))?;
+    stream
+        .write_all(request.as_bytes())
+        .with_context(|| format!("writing the request to the {name} {socket:?} failed"))?;
+    let mut line = String::new();
+    apse::broker::read_line(&mut stream, &mut line)
+        .with_context(|| format!("reading the reply on the {name} {socket:?} failed"))?;
+    if line.is_empty() {
+        anyhow::bail!("the {name} {socket:?} closed without a reply");
+    }
+    Ok(line)
+}
+
 /// Tag-and-park: tag the listen socket with the security context,
 /// hold the reference pipe, park until killed. Apps connect to the
 /// tagged socket directly.
@@ -245,14 +300,10 @@ fn run_tag_and_park(args: &WaylandArgs) -> Result<()> {
             // consumed by the tagging exchange.)
             drop(close_fd);
             drop(listener);
-            if args.socket_activation {
-                info!(
-                    "SIGHUP: socket-activated; exiting for a systemd restart \
-                     (a fresh socket is re-passed and re-tagged)"
-                );
-            } else {
-                apse::proxy::re_exec().with_context(|| "SIGHUP re-exec failed")?;
-            }
+            sighup_reexec(
+                args.socket_activation,
+                "a fresh socket is re-passed and re-tagged",
+            )?;
         }
     }
     info!("Shutting down.");
@@ -326,13 +377,10 @@ fn run_proxy(args: &WaylandArgs) -> Result<()> {
     // instance dir is the app's in-sandbox XDG_RUNTIME_DIR). Only
     // bound when the gate is on; `apse arm --out` connects here.
     let arm_listener = if copy_out_gate {
-        let xdg = xdg::BaseDirectories::new()
-            .get_runtime_directory()
-            .with_context(|| {
-                "XDG_RUNTIME_DIR must be set: the arm socket lives in \
-                 $XDG_RUNTIME_DIR/apse (parent of the instance dir)"
-            })?
-            .clone();
+        let xdg = runtime_dir(
+            "XDG_RUNTIME_DIR must be set: the arm socket lives in \
+             $XDG_RUNTIME_DIR/apse (parent of the instance dir)",
+        )?;
         let arm_dir = xdg.join("apse");
         std::fs::create_dir_all(&arm_dir)
             .with_context(|| format!("creating the arm socket's dir {arm_dir:?} failed"))?;
@@ -396,14 +444,10 @@ fn run_proxy(args: &WaylandArgs) -> Result<()> {
             drop(close_fd);
             drop(public);
             drop(arm_listener);
-            if args.socket_activation {
-                info!(
-                    "SIGHUP: socket-activated; exiting for a systemd restart \
-                     (a fresh socket is re-passed and the tag re-created)"
-                );
-            } else {
-                apse::proxy::re_exec().with_context(|| "SIGHUP re-exec failed")?;
-            }
+            sighup_reexec(
+                args.socket_activation,
+                "a fresh socket is re-passed and the tag re-created",
+            )?;
         }
     }
     info!("Shutting down.");
@@ -425,13 +469,10 @@ fn run_broker(args: &BrokerArgs) -> Result<()> {
     // post-re-exec invocation hits the loop guard (already `s0`).
     // No-op in unconfined mode.
     apse::mcs::self_reexec_to_s0()?;
-    let xdg = xdg::BaseDirectories::new()
-        .get_runtime_directory()
-        .with_context(|| {
-            "XDG_RUNTIME_DIR must be set: the broker keeps its decision \
-             socket in $XDG_RUNTIME_DIR/apse"
-        })?
-        .clone();
+    let xdg = runtime_dir(
+        "XDG_RUNTIME_DIR must be set: the broker keeps its decision \
+         socket in $XDG_RUNTIME_DIR/apse",
+    )?;
     let listener = if args.socket_activation {
         apse::broker::take_activated_socket().with_context(|| {
             "no socket was received via systemd socket activation (LISTEN_FDS is not set \
@@ -470,13 +511,10 @@ fn run_broker(args: &BrokerArgs) -> Result<()> {
 /// With it: resolve the oldest pending prompt, or the one `--prompt`
 /// names.
 fn run_decide(args: &DecideArgs) -> Result<()> {
-    let xdg = xdg::BaseDirectories::new()
-        .get_runtime_directory()
-        .with_context(|| {
-            "XDG_RUNTIME_DIR must be set: the broker's decision socket \
-             lives in $XDG_RUNTIME_DIR/apse"
-        })?
-        .clone();
+    let xdg = runtime_dir(
+        "XDG_RUNTIME_DIR must be set: the broker's decision socket \
+         lives in $XDG_RUNTIME_DIR/apse",
+    )?;
     let socket = xdg.join("apse").join(apse::broker::DECISION_SOCKET);
 
     let listing = args.decision.is_none();
@@ -497,27 +535,12 @@ fn run_decide(args: &DecideArgs) -> Result<()> {
         }
     );
 
-    let mut stream = std::os::unix::net::UnixStream::connect(&socket).with_context(|| {
-        format!(
-            "connecting to the broker decision socket {socket:?} failed (is the broker \
-             running — an --auto-decide broker never binds one?)"
-        )
-    })?;
-    stream
-        .set_read_timeout(Some(apse::broker::DECIDER_READ_TIMEOUT))
-        .with_context(|| {
-            format!("setting the read timeout on the decision socket {socket:?} failed")
-        })?;
-    stream
-        .write_all(request.as_bytes())
-        .context("writing to the broker decision socket failed")?;
-
-    let mut line = String::new();
-    apse::broker::read_line(&mut stream, &mut line)
-        .context("reading the broker's reply on the decision socket failed")?;
-    if line.is_empty() {
-        anyhow::bail!("the broker decision socket closed without a reply");
-    }
+    let line = ndjson_roundtrip(
+        &socket,
+        "the broker decision socket",
+        "is the broker running — an --auto-decide broker never binds one?",
+        &request,
+    )?;
 
     // The reply is one of three known kinds; each decoder validates
     // the version and its own kind, so trying them in order
@@ -586,13 +609,10 @@ fn run_decide(args: &DecideArgs) -> Result<()> {
 /// window to an instance via the compositor's i3-IPC tree (by the
 /// node's pid, never its app_id).
 fn run_arm(args: &ArmArgs) -> Result<()> {
-    let xdg = xdg::BaseDirectories::new()
-        .get_runtime_directory()
-        .with_context(|| {
-            "XDG_RUNTIME_DIR must be set: the broker socket and the arm \
-             socket live under it (and --focus needs it for the compositor's i3-IPC socket)"
-        })?
-        .clone();
+    let xdg = runtime_dir(
+        "XDG_RUNTIME_DIR must be set: the broker socket and the arm \
+         socket live under it (and --focus needs it for the compositor's i3-IPC socket)",
+    )?;
 
     let (app, instance) = if args.focus {
         let uid = nix::unistd::getuid().as_raw();
@@ -620,27 +640,12 @@ fn run_arm(args: &ArmArgs) -> Result<()> {
             instance: instance.clone(),
             selection: args.selection.clone(),
         })?;
-        let mut stream = std::os::unix::net::UnixStream::connect(&arm_path).with_context(|| {
-            format!(
-                "connecting to the arm socket {arm_path:?} failed (is a `--proxy` relay \
-                 running with --copy-out-gate for {} / {}?)",
-                app, instance
-            )
-        })?;
-        stream
-            .set_read_timeout(Some(apse::broker::DECIDER_READ_TIMEOUT))
-            .with_context(|| {
-                format!("setting the read timeout on the arm socket {arm_path:?} failed")
-            })?;
-        stream
-            .write_all(request.as_bytes())
-            .context("writing to the arm socket failed")?;
-        let mut line = String::new();
-        apse::broker::read_line(&mut stream, &mut line)
-            .context("reading the arm socket's reply failed")?;
-        if line.is_empty() {
-            anyhow::bail!("the arm socket closed without a reply");
-        }
+        let line = ndjson_roundtrip(
+            &arm_path,
+            "the arm socket",
+            &format!("is a `--proxy` relay running with --copy-out-gate for {app} / {instance}?"),
+            &request,
+        )?;
         let ack = apse::broker::decode_arm_release_ack(&line)
             .map_err(|e| anyhow::anyhow!("{e}"))
             .with_context(|| format!("malformed reply from the arm socket: {line:?}"))?;
@@ -676,27 +681,12 @@ fn run_arm(args: &ArmArgs) -> Result<()> {
         ttl_ms: args.ttl_millis,
     })?;
 
-    let mut stream = std::os::unix::net::UnixStream::connect(&socket).with_context(|| {
-        format!(
-            "connecting to the broker socket {socket:?} failed (is the broker \
-             running — check the apse-broker unit?)"
-        )
-    })?;
-    stream
-        .set_read_timeout(Some(apse::broker::DECIDER_READ_TIMEOUT))
-        .with_context(|| {
-            format!("setting the read timeout on the broker socket {socket:?} failed")
-        })?;
-    stream
-        .write_all(request.as_bytes())
-        .context("writing to the broker socket failed")?;
-
-    let mut line = String::new();
-    apse::broker::read_line(&mut stream, &mut line)
-        .context("reading the broker's reply on the broker socket failed")?;
-    if line.is_empty() {
-        anyhow::bail!("the broker socket closed without a reply");
-    }
+    let line = ndjson_roundtrip(
+        &socket,
+        "the broker socket",
+        "is the broker running — check the apse-broker unit?",
+        &request,
+    )?;
 
     match (
         apse::broker::decode_arm_ack(&line),
@@ -756,35 +746,19 @@ fn run_dbus_proxy(args: &DbusProxyArgs) -> Result<()> {
             .unwrap_or_else(|| "xdg-dbus-proxy".into()),
         ..Default::default()
     };
-    for n in &args.see {
-        config.rules.push(apse::dbus_proxy::Rule {
-            kind: "see",
-            body: n.clone(),
-        });
-    }
-    for n in &args.talk {
-        config.rules.push(apse::dbus_proxy::Rule {
-            kind: "talk",
-            body: n.clone(),
-        });
-    }
-    for n in &args.own {
-        config.rules.push(apse::dbus_proxy::Rule {
-            kind: "own",
-            body: n.clone(),
-        });
-    }
-    for n in &args.call {
-        config.rules.push(apse::dbus_proxy::Rule {
-            kind: "call",
-            body: n.clone(),
-        });
-    }
-    for n in &args.broadcast {
-        config.rules.push(apse::dbus_proxy::Rule {
-            kind: "broadcast",
-            body: n.clone(),
-        });
+    for (kind, names) in [
+        ("see", &args.see),
+        ("talk", &args.talk),
+        ("own", &args.own),
+        ("call", &args.call),
+        ("broadcast", &args.broadcast),
+    ] {
+        for n in names {
+            config.rules.push(apse::dbus_proxy::Rule {
+                kind,
+                body: n.clone(),
+            });
+        }
     }
     apse::dbus_proxy::run(config)
 }
