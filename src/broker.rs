@@ -430,6 +430,30 @@ fn decode<T: for<'de> Deserialize<'de>>(line: &str) -> Result<T, String> {
     serde_json::from_str(line.trim()).map_err(|e| format!("malformed line {line:?}: {e}"))
 }
 
+/// The version half of the envelope check every decoder runs: the
+/// line's `v` must equal [`PROTOCOL_VERSION`]. `who` names the peer
+/// that speaks the protocol in the error message — the broker for the
+/// broker-side decoders, the relay for the two the CLI receives from
+/// the relay (the arm-release request and its ack).
+fn check_version(v: u8, who: &str) -> Result<(), String> {
+    if v != PROTOCOL_VERSION {
+        return Err(format!(
+            "unsupported protocol version {v} (the {who} speaks {PROTOCOL_VERSION})"
+        ));
+    }
+    Ok(())
+}
+
+/// The kind half of the envelope check: the line's `kind` must be one
+/// of `expected`. `noun` names what the kind identifies in the error
+/// message (request / notification / response).
+fn check_kind(kind: &str, noun: &str, expected: &[&str]) -> Result<(), String> {
+    if !expected.contains(&kind) {
+        return Err(format!("unknown {noun} kind {kind:?}"));
+    }
+    Ok(())
+}
+
 pub fn encode_request(req: &ClipboardRead) -> io::Result<String> {
     encode(req)
 }
@@ -437,15 +461,8 @@ pub fn encode_request(req: &ClipboardRead) -> io::Result<String> {
 /// Decode a request line; the version and kind must match.
 pub fn decode_request(line: &str) -> Result<ClipboardRead, String> {
     let req = decode::<ClipboardRead>(line)?;
-    if req.v != PROTOCOL_VERSION {
-        return Err(format!(
-            "unsupported protocol version {} (the broker speaks {PROTOCOL_VERSION})",
-            req.v
-        ));
-    }
-    if req.kind != REQUEST_KIND {
-        return Err(format!("unknown request kind {:?}", req.kind));
-    }
+    check_version(req.v, "broker")?;
+    check_kind(&req.kind, "request", &[REQUEST_KIND])?;
     Ok(req)
 }
 
@@ -459,15 +476,8 @@ pub fn encode_notification(note: &ClipboardWrite) -> io::Result<String> {
 /// match.
 pub fn decode_notification(line: &str) -> Result<ClipboardWrite, String> {
     let note = decode::<ClipboardWrite>(line)?;
-    if note.v != PROTOCOL_VERSION {
-        return Err(format!(
-            "unsupported protocol version {} (the broker speaks {PROTOCOL_VERSION})",
-            note.v
-        ));
-    }
-    if note.kind != NOTIFY_KIND {
-        return Err(format!("unknown notification kind {:?}", note.kind));
-    }
+    check_version(note.v, "broker")?;
+    check_kind(&note.kind, "notification", &[NOTIFY_KIND])?;
     Ok(note)
 }
 
@@ -478,15 +488,8 @@ pub fn encode_arm_request(req: &ClipboardArm) -> io::Result<String> {
 /// Decode an arm request line; the version and kind must match.
 pub fn decode_arm_request(line: &str) -> Result<ClipboardArm, String> {
     let req = decode::<ClipboardArm>(line)?;
-    if req.v != PROTOCOL_VERSION {
-        return Err(format!(
-            "unsupported protocol version {} (the broker speaks {PROTOCOL_VERSION})",
-            req.v
-        ));
-    }
-    if req.kind != ARM_KIND {
-        return Err(format!("unknown request kind {:?}", req.kind));
-    }
+    check_version(req.v, "broker")?;
+    check_kind(&req.kind, "request", &[ARM_KIND])?;
     Ok(req)
 }
 
@@ -497,15 +500,8 @@ pub fn encode_arm_ack(ack: &ArmAck) -> io::Result<String> {
 /// Decode an arm ack line; the version and kind must match.
 pub fn decode_arm_ack(line: &str) -> Result<ArmAck, String> {
     let ack = decode::<ArmAck>(line)?;
-    if ack.v != PROTOCOL_VERSION {
-        return Err(format!(
-            "unsupported protocol version {} (the broker speaks {PROTOCOL_VERSION})",
-            ack.v
-        ));
-    }
-    if ack.kind != ARM_ACK_KIND {
-        return Err(format!("unknown response kind {:?}", ack.kind));
-    }
+    check_version(ack.v, "broker")?;
+    check_kind(&ack.kind, "response", &[ARM_ACK_KIND])?;
     Ok(ack)
 }
 
@@ -518,15 +514,8 @@ pub fn encode_arm_release(req: &ArmRelease) -> io::Result<String> {
 /// Decode a release request line; the version and kind must match.
 pub fn decode_arm_release(line: &str) -> Result<ArmRelease, String> {
     let req = decode::<ArmRelease>(line)?;
-    if req.v != PROTOCOL_VERSION {
-        return Err(format!(
-            "unsupported protocol version {} (the relay speaks {PROTOCOL_VERSION})",
-            req.v
-        ));
-    }
-    if req.kind != ARM_RELEASE_KIND {
-        return Err(format!("unknown request kind {:?}", req.kind));
-    }
+    check_version(req.v, "relay")?;
+    check_kind(&req.kind, "request", &[ARM_RELEASE_KIND])?;
     Ok(req)
 }
 
@@ -539,15 +528,8 @@ pub fn encode_arm_release_ack(ack: &ArmReleaseAck) -> io::Result<String> {
 /// Decode a release ack line; the version and kind must match.
 pub fn decode_arm_release_ack(line: &str) -> Result<ArmReleaseAck, String> {
     let ack = decode::<ArmReleaseAck>(line)?;
-    if ack.v != PROTOCOL_VERSION {
-        return Err(format!(
-            "unsupported protocol version {} (the relay speaks {PROTOCOL_VERSION})",
-            ack.v
-        ));
-    }
-    if ack.kind != ARM_RELEASE_ACK_KIND {
-        return Err(format!("unknown response kind {:?}", ack.kind));
-    }
+    check_version(ack.v, "relay")?;
+    check_kind(&ack.kind, "response", &[ARM_RELEASE_ACK_KIND])?;
     Ok(ack)
 }
 
@@ -595,16 +577,8 @@ pub fn encode_decide_request(d: &UserDecision, prompt: Option<u32>) -> io::Resul
 /// `decide`) the decision must all be valid.
 pub(crate) fn decode_decider_request(line: &str) -> Result<DecideRequest, String> {
     let req = decode::<DecideRequest>(line)?;
-    if req.v != PROTOCOL_VERSION {
-        return Err(format!(
-            "unsupported protocol version {} (the broker speaks {PROTOCOL_VERSION})",
-            req.v
-        ));
-    }
-    match req.kind.as_str() {
-        LIST_KIND | DECIDE_KIND => {}
-        other => return Err(format!("unknown request kind {other:?}")),
-    }
+    check_version(req.v, "broker")?;
+    check_kind(&req.kind, "request", &[LIST_KIND, DECIDE_KIND])?;
     if req.kind == DECIDE_KIND {
         let d = req
             .decision
@@ -630,15 +604,8 @@ pub(crate) fn encode_pending_list(list: &PendingList) -> io::Result<String> {
 /// Decode a `pending` response line; the version and kind must match.
 pub fn decode_pending_list(line: &str) -> Result<PendingList, String> {
     let list = decode::<PendingList>(line)?;
-    if list.v != PROTOCOL_VERSION {
-        return Err(format!(
-            "unsupported protocol version {} (the broker speaks {PROTOCOL_VERSION})",
-            list.v
-        ));
-    }
-    if list.kind != PENDING_KIND {
-        return Err(format!("unknown response kind {:?}", list.kind));
-    }
+    check_version(list.v, "broker")?;
+    check_kind(&list.kind, "response", &[PENDING_KIND])?;
     Ok(list)
 }
 
@@ -649,15 +616,8 @@ pub(crate) fn encode_resolution(r: &Resolution) -> io::Result<String> {
 /// Decode a `resolved` response line; the version and kind must match.
 pub fn decode_resolution(line: &str) -> Result<Resolution, String> {
     let r = decode::<Resolution>(line)?;
-    if r.v != PROTOCOL_VERSION {
-        return Err(format!(
-            "unsupported protocol version {} (the broker speaks {PROTOCOL_VERSION})",
-            r.v
-        ));
-    }
-    if r.kind != RESOLVED_KIND {
-        return Err(format!("unknown response kind {:?}", r.kind));
-    }
+    check_version(r.v, "broker")?;
+    check_kind(&r.kind, "response", &[RESOLVED_KIND])?;
     Ok(r)
 }
 
@@ -668,15 +628,8 @@ pub(crate) fn encode_error_reply(e: &ErrorReply) -> io::Result<String> {
 /// Decode an `error` response line; the version and kind must match.
 pub fn decode_error_reply(line: &str) -> Result<ErrorReply, String> {
     let e = decode::<ErrorReply>(line)?;
-    if e.v != PROTOCOL_VERSION {
-        return Err(format!(
-            "unsupported protocol version {} (the broker speaks {PROTOCOL_VERSION})",
-            e.v
-        ));
-    }
-    if e.kind != ERROR_KIND {
-        return Err(format!("unknown response kind {:?}", e.kind));
-    }
+    check_version(e.v, "broker")?;
+    check_kind(&e.kind, "response", &[ERROR_KIND])?;
     Ok(e)
 }
 
