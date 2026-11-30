@@ -439,7 +439,9 @@ impl CopyOutGate {
     }
 
     /// Fire the rate-limited copy-out notification for `selection`
-    /// (shared by the hold and the expiries): fail-open, like Phase 6.
+    /// (every `set` path: the ungated forward, the hold, and the
+    /// expiries): fail-open, like Phase 6 — a missing or unreachable
+    /// broker only loses the notice, never the write.
     fn note(clipboard: &mut ClipboardGate, broker: Option<&BrokerConfig>, selection: &str) {
         if let Some(broker) = broker.filter(|b| b.notify_copy_out) {
             if clipboard.note_copy_out(selection) {
@@ -903,7 +905,7 @@ impl Relay {
     /// Drop this relay's release-map entry for `selection` if it
     /// still points at *this* relay's release socketpair end
     /// (Phase 6.5.9): the hold was cleared (released, or expired on a
-    /// TTL tick; the app's destroy clears it inline in `forward`).
+    /// TTL tick or the app's destroy — both paths call this).
     /// Guarded on identity — a replace already re-pointed the entry
     /// at a newer relay, and this relay must not remove that newer
     /// entry.
@@ -1176,52 +1178,38 @@ impl Relay {
                     // The tripwire still fires on the hold. A `drag`
                     // `set` (a `start_drag`) is out of scope and
                     // stays pass-through.
-                    let held = if let (true, Some(g)) =
-                        (!matches!(selection, "drag"), gate.as_mut())
-                    {
-                        let now = Instant::now();
-                        *g.slot_mut(selection).unwrap() = Some(HeldWrite {
-                            raw: raw.to_vec(),
-                            source_id,
-                            expires_at: now + g.ttl,
-                        });
-                        audit.audit(&AuditRecord {
-                            selection,
-                            action: "set",
-                            origin: Some("own"),
-                            mime: None,
-                            gate: Some("held"),
-                            fd_kind: None,
-                            payload_bytes: None,
-                        });
-                        CopyOutGate::note(clipboard, broker, selection);
-                        true
-                    } else {
-                        audit.audit(&AuditRecord {
-                            selection,
-                            action: "set",
-                            origin: Some("own"),
-                            mime: None,
-                            gate: None,
-                            fd_kind: None,
-                            payload_bytes: None,
-                        });
-                        if let Some(broker) = broker.filter(|b| b.notify_copy_out) {
-                            if clipboard.note_copy_out(selection) {
-                                if let Err(e) = broker.notify_write(selection) {
-                                    warn!(
-                                        "{selection} copy-out note: broker unreachable ({e}); the write is forwarded regardless"
-                                    );
-                                }
-                            } else {
-                                debug!(
-                                    "{selection} copy-out note suppressed (a notification for \
-                                     this selection is still fresh)"
-                                );
-                            }
-                        }
-                        false
-                    };
+                    let held =
+                        if let (true, Some(g)) = (!matches!(selection, "drag"), gate.as_mut()) {
+                            let now = Instant::now();
+                            *g.slot_mut(selection).unwrap() = Some(HeldWrite {
+                                raw: raw.to_vec(),
+                                source_id,
+                                expires_at: now + g.ttl,
+                            });
+                            audit.audit(&AuditRecord {
+                                selection,
+                                action: "set",
+                                origin: Some("own"),
+                                mime: None,
+                                gate: Some("held"),
+                                fd_kind: None,
+                                payload_bytes: None,
+                            });
+                            CopyOutGate::note(clipboard, broker, selection);
+                            true
+                        } else {
+                            audit.audit(&AuditRecord {
+                                selection,
+                                action: "set",
+                                origin: Some("own"),
+                                mime: None,
+                                gate: None,
+                                fd_kind: None,
+                                payload_bytes: None,
+                            });
+                            CopyOutGate::note(clipboard, broker, selection);
+                            false
+                        };
                     if held {
                         // The held write is not forwarded (the
                         // compositor never sees it), so undo the
@@ -1300,14 +1288,7 @@ impl Relay {
             // cancelled at the hold (see above); an expiry keeps it
             // cancelled. Drop the release-map entry (guarded on
             // identity, so a newer relay's replace survives).
-            if let Some(map) = release_map {
-                let mut m = map.lock().unwrap();
-                if m.get(selection)
-                    .is_some_and(|w| Arc::ptr_eq(w, &g.release_write))
-                {
-                    m.remove(selection);
-                }
-            }
+            Self::clear_release_map_entry(release_map, &g.release_write, selection);
         }
 
         // ---- Phase 2 + 3 (+ 5): the interceptors. ----
