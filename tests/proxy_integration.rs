@@ -668,6 +668,7 @@ fn relay_passes_messages_and_fds() {
                 None,
                 false,
                 None,
+                None,
                 Some(stop_proxy),
             );
         })
@@ -734,6 +735,7 @@ fn allowlist_hides_globals_and_rejects_their_binds() {
                 apse::proxy::AuditConfig::default(),
                 None,
                 false,
+                None,
                 None,
                 Some(stop_proxy),
             );
@@ -1424,6 +1426,7 @@ fn run_clipboard_session(
                 None,
                 false,
                 None,
+                None,
                 Some(stop_proxy),
             );
         })
@@ -2099,6 +2102,7 @@ fn run_drag_session(audit: apse::proxy::AuditConfig) {
                 None,
                 false,
                 None,
+                None,
                 Some(stop_proxy),
             );
         })
@@ -2612,6 +2616,7 @@ fn two_fd_messages_in_one_datagram_keep_their_fds() {
                 apse::proxy::AuditConfig::default(),
                 None,
                 false,
+                None,
                 None,
                 Some(stop_proxy),
             );
@@ -3144,6 +3149,7 @@ fn run_primary_session(policy: apse::proxy::ClipboardPolicy) {
                 None,
                 false,
                 None,
+                None,
                 Some(stop_proxy),
             );
         })
@@ -3293,6 +3299,7 @@ fn run_broker_session(
                 audit,
                 Some(broker_cfg),
                 false,
+                None,
                 None,
                 Some(stop_proxy),
             );
@@ -3665,6 +3672,7 @@ fn run_copy_out_session(broker_reachable: bool) {
                 Some(broker_cfg),
                 false,
                 None,
+                None,
                 Some(stop_proxy),
             );
         })
@@ -3901,6 +3909,7 @@ fn run_copy_out_burst_session(broker_reachable: bool) {
                 apse::proxy::AuditConfig::default(),
                 Some(broker_cfg),
                 false,
+                None,
                 None,
                 Some(stop_proxy),
             );

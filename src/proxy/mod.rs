@@ -450,18 +450,17 @@ impl CopyOutGate {
     /// release socketpair): forward the held `set_selection` bytes to
     /// the compositor (they carry no fds) and audit `gate=released`.
     /// `selection` is `"clipboard"`, `"primary"`, or `"any"` (the
-    /// first pending, clipboard preferred). Returns the reply byte the
-    /// event loop writes back to the caller (`b'1'` when a hold was
-    /// released, `b'0'` when nothing was pending — a replace, an
-    /// expiry, or the app's destroy already cleared it) and, when a
-    /// hold was released, the selection that was (the caller updates
-    /// the release map and re-arms the clipboard gate's attribution).
+    /// first pending, clipboard preferred). Returns, when a hold was
+    /// released, the selection that was (the caller updates the
+    /// release map and re-arms the clipboard gate's attribution);
+    /// `None` when nothing was pending (a replace, an expiry, or the
+    /// app's destroy already cleared it).
     fn release(
         &mut self,
         selection: &str,
         up: &ProxySocket,
         audit: &AuditConfig,
-    ) -> Result<(u8, Option<&'static str>), RelayEnd> {
+    ) -> Result<Option<&'static str>, RelayEnd> {
         let which: &'static str = match selection {
             "clipboard" => "clipboard",
             "primary" => "primary",
@@ -471,18 +470,18 @@ impl CopyOutGate {
                 } else if self.held_primary.is_some() {
                     "primary"
                 } else {
-                    return Ok((b'0', None));
+                    return Ok(None);
                 }
             }
             // An unknown selection name: treat it as a no-op poke
             // (the caller got a bad name, not a pending hold).
-            _ => return Ok((b'0', None)),
+            _ => return Ok(None),
         };
         let Some(h) = self.slot_mut(which).unwrap().take() else {
             // Nothing pending in the named slot: the poke raced a
             // replace, an expiry, or the app's destroy.
             debug!("copy-out release: no pending {which} hold to release");
-            return Ok((b'0', None));
+            return Ok(None);
         };
         let n = up.send(&h.raw, &[]).map_err(RelayEnd::Io)?;
         if n != h.raw.len() {
@@ -501,7 +500,7 @@ impl CopyOutGate {
             payload_bytes: None,
         });
         info!("{which} copy-out released: the held set_selection is forwarded to the compositor");
-        Ok((b'1', Some(which)))
+        Ok(Some(which))
     }
 }
 
@@ -826,8 +825,9 @@ impl Relay {
 
     /// Drain the release socketpair (the event loop wrote one poke
     /// byte per pending arm request, possibly coalesced) and, for
-    /// each, release the matching held write, write the reply byte
-    /// back (`b'1'` when a hold was released, `b'0'` when nothing was
+    /// each, release the matching held write, write the reply back
+    /// (a two-byte frame: `b'1'` + the selection's letter `'c'`/`'p'`
+    /// when a hold was released, `b'0'` alone when nothing was
     /// pending), and update the shared state the release affects:
     /// the release map (the entry now points at no hold) and the
     /// clipboard gate's attribution (the forwarded write's echo must
@@ -858,17 +858,27 @@ impl Relay {
                     b'p' => "primary",
                     _ => "any",
                 };
-                let (reply, released) = gate.release(selection, up, audit)?;
-                if let Some(which) = released {
-                    // The hold is gone: re-arm the clipboard gate's
-                    // attribution so the compositor's echo of the
-                    // just-forwarded write is attributed own (the app's
-                    // own read-back must keep working under deny), and
-                    // drop this relay's release-map entry.
-                    clipboard.rearm_pending(which);
-                    Self::clear_release_map_entry(release_map, release_write, which);
-                }
-                let _ = rustix::net::send(&gate.signal, &[reply], SendFlags::DONTWAIT);
+                let released = gate.release(selection, up, audit)?;
+                let reply = match released {
+                    Some(which) => {
+                        // The hold is gone: re-arm the clipboard gate's
+                        // attribution so the compositor's echo of the
+                        // just-forwarded write is attributed own (the app's
+                        // own read-back must keep working under deny), and
+                        // drop this relay's release-map entry.
+                        clipboard.rearm_pending(which);
+                        Self::clear_release_map_entry(release_map, release_write, which);
+                        // The reply names the released selection, so the
+                        // event loop can build the ack even for an `'a'`
+                        // poke (it only sent "any", not the name).
+                        match which {
+                            "primary" => vec![b'1', b'p'],
+                            _ => vec![b'1', b'c'],
+                        }
+                    }
+                    None => vec![b'0'],
+                };
+                let _ = rustix::net::send(&gate.signal, &reply, SendFlags::DONTWAIT);
             }
         }
         Ok(())
@@ -1681,6 +1691,148 @@ fn match_desc(dir: Dir, sender: &Interface, opcode: u16) -> Result<&'static Mess
 // Accept loop
 // ------------------------------------------------------------------------
 
+/// The per-instance arm socket's file name, inside the *parent* of
+/// the instance runtime dir (Phase 6.5.9, the copy-out gate):
+/// `arm-<app>-<instance>.sock`. Deliberately **not** inside the
+/// instance dir — that dir is the app's in-sandbox `XDG_RUNTIME_DIR`
+/// (home of the public Wayland socket), so an arm socket there would
+/// be reachable from inside the sandbox and the app could self-arm,
+/// bypassing the gate. At the parent level the path does not resolve
+/// inside the sandbox at all (the rootfs carry binds the instance dir
+/// *itself* into the fresh `/run/user/<uid>/apse/`).
+pub fn arm_socket_name(app: &str, instance: &str) -> String {
+    format!("arm-{app}-{instance}.sock")
+}
+
+/// Answer one `apse arm --out` request on the per-instance arm
+/// socket (Phase 6.5.9): read the N-D-JSON release request, poke the
+/// release socketpair of whichever relay currently holds the named
+/// selection (or the first pending one), wait for that relay's reply
+/// frame, and write the N-D-JSON ack back to the caller.
+///
+/// The reply frame is two bytes when a hold was released (`b'1'` +
+/// the selection's letter) and one byte (`b'0'`) when nothing was
+/// pending. A missing entry in the release map (the relay holding
+/// the selection died, or none holds it) answers `released: false`
+/// without poking anyone: the caller re-copies and re-arms.
+/// Bounded by [`ARM_READ_TIMEOUT`] on the request read and
+/// [`ARM_REPLY_TIMEOUT`] on the reply (a stale entry — its relay died
+/// — can never answer; the wait ends in a `released: false` ack).
+const ARM_READ_TIMEOUT: Duration = Duration::from_secs(5);
+const ARM_REPLY_TIMEOUT: Duration = Duration::from_secs(2);
+
+fn handle_arm_request(mut stream: UnixStream, release_map: Option<&ReleaseMap>) -> io::Result<()> {
+    let _ = stream.set_read_timeout(Some(ARM_READ_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(ARM_READ_TIMEOUT));
+    let mut raw = [0u8; 1024];
+    use std::io::{Read, Write};
+    let n = stream.read(&mut raw)?;
+    let line = String::from_utf8(raw[..n].to_vec()).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("the arm request is not UTF-8: {e}"),
+        )
+    })?;
+    let request = crate::broker::decode_arm_release(line.trim())
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("bad arm request: {e}")))?;
+    // Which held selection to poke: the named one, or — unnamed — the
+    // first pending one, clipboard preferred (the release map's keys
+    // name the held selections, so the choice needs no peek into any
+    // relay).
+    let key: &'static str = match request.selection.as_deref() {
+        Some("primary") => "primary",
+        Some(_) => "clipboard",
+        None => {
+            let m = release_map
+                .as_ref()
+                .map(|m| m.lock().unwrap())
+                .expect("checked by the caller");
+            if m.get("clipboard").is_some() {
+                "clipboard"
+            } else if m.get("primary").is_some() {
+                "primary"
+            } else {
+                "none"
+            }
+        }
+    };
+    let (released, selection) = if key == "none" {
+        (false, None)
+    } else {
+        let entry = release_map
+            .as_ref()
+            .and_then(|m| m.lock().unwrap().get(key).cloned());
+        match entry {
+            Some(write) => {
+                let poke = if key == "primary" { b'p' } else { b'c' };
+                let n = rustix::net::send(&write, &[poke], SendFlags::DONTWAIT)
+                    .map_err(io::Error::other)?;
+                if n != 1 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::ConnectionAborted,
+                        "the holding relay's release end rejected the poke",
+                    ));
+                }
+                // The relay answers within one of its poll cycles:
+                // `b'0'` alone (nothing pending) or `b'1'` plus the
+                // released selection's letter (a two-byte frame). Stop
+                // as soon as the first byte is decisive: `b'0'` needs
+                // no second byte, `b'1'` does.
+                let mut frame = [0u8; 2];
+                let deadline = Instant::now() + ARM_REPLY_TIMEOUT;
+                let mut got = 0usize;
+                while got < 2 && !(got >= 1 && frame[0] != b'1') {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    let mut wait = [PollFd::new(&write, PollFlags::IN)];
+                    match poll(
+                        &mut wait,
+                        Some(&Timespec {
+                            tv_sec: remaining.as_secs() as i64,
+                            tv_nsec: remaining.as_nanos() as i64 % 1_000_000_000,
+                        }),
+                    ) {
+                        Ok(_) => {}
+                        Err(Errno::INTR) => continue,
+                        Err(e) => return Err(e.into()),
+                    }
+                    match rustix::net::recv(&write, &mut frame[..2 - got], RecvFlags::DONTWAIT) {
+                        Ok((_, n)) => got += n,
+                        Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock) => continue,
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+                if got >= 1 && frame[0] == b'1' {
+                    (
+                        true,
+                        Some(if got >= 2 {
+                            match frame[1] {
+                                b'p' => "primary".to_owned(),
+                                _ => "clipboard".to_owned(),
+                            }
+                        } else {
+                            key.to_owned()
+                        }),
+                    )
+                } else {
+                    (false, None)
+                }
+            }
+            None => (false, None),
+        }
+    };
+    let ack = crate::broker::encode_arm_release_ack(&crate::broker::ArmReleaseAck {
+        v: crate::broker::PROTOCOL_VERSION,
+        kind: crate::broker::ARM_RELEASE_ACK_KIND.to_owned(),
+        released,
+        selection,
+    })?;
+    stream.write_all(ack.as_bytes())?;
+    Ok(())
+}
+
 /// Bind a listening Wayland socket at `path`, removing a stale socket
 /// file first. The socket file is chmod'ed to 0600 (the default bind
 /// mode is `0777 & !umask`).
@@ -1792,6 +1944,7 @@ pub fn event_loop(
     broker: Option<BrokerConfig>,
     copy_out_gate: bool,
     release_map: Option<ReleaseMap>,
+    arm_listener: Option<&UnixListener>,
     stop: Option<Arc<AtomicBool>>,
 ) -> io::Result<LoopEnd> {
     let policy = Arc::new(policy.clone());
@@ -1807,11 +1960,14 @@ pub fn event_loop(
     };
     let timeout: Option<&Timespec> = stop.as_ref().map(|_| &tick);
     loop {
-        let mut polls: Vec<PollFd> = Vec::with_capacity(2);
+        let mut polls: Vec<PollFd> = Vec::with_capacity(3);
         if let Some(sf) = &sigfd {
             polls.push(PollFd::new(sf, PollFlags::IN));
         }
         polls.push(PollFd::new(public, PollFlags::IN));
+        if let Some(al) = &arm_listener {
+            polls.push(PollFd::new(al, PollFlags::IN));
+        }
         match poll(&mut polls, timeout) {
             Ok(_) => {}
             Err(Errno::INTR) => continue,
@@ -1822,12 +1978,24 @@ pub fn event_loop(
                 continue;
             }
             // Index 0 is the signalfd when present; the last entry is
-            // always the public listener.
+            // the arm listener when present; the public listener is
+            // second when there is a signalfd, first when there is
+            // not, and last-but-one when the arm listener is.
             if let Some(sf) = sigfd.as_ref().filter(|_| idx == 0) {
                 match handle_signal(sf)? {
                     SignalAction::Exit => return Ok(LoopEnd::Stopped),
                     SignalAction::ReExec => return Ok(LoopEnd::ReExec),
                     SignalAction::Continue => {}
+                }
+            } else if let Some(al) = arm_listener.as_ref().filter(|_| idx + 1 == polls.len()) {
+                match al.accept() {
+                    Ok((stream, _)) => {
+                        if let Err(e) = handle_arm_request(stream, release_map.as_ref()) {
+                            warn!("arm socket: {e}");
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                    Err(e) => return Err(e),
                 }
             } else {
                 match public.accept() {

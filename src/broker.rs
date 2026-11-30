@@ -120,6 +120,13 @@ pub const NOTIFY_KIND: &str = "clipboard-write";
 pub const ARM_KIND: &str = "clipboard-arm";
 /// The response kind to an accepted [`ARM_KIND`] request.
 pub const ARM_ACK_KIND: &str = "clipboard-arm-ack";
+/// The release request kind (Phase 6.5.9, the copy-out gate): the
+/// host releases the copy-out a relay is holding — sent by `apse arm
+/// --out` directly to the target relay's per-instance arm socket
+/// (never to the broker; the pending write exists only on the relay).
+pub const ARM_RELEASE_KIND: &str = "clipboard-arm-release";
+/// The response kind to an [`ARM_RELEASE_KIND`] request.
+pub const ARM_RELEASE_ACK_KIND: &str = "clipboard-arm-release-ack";
 /// The default arm TTL (milliseconds): shorter than the 30 s prompt
 /// timeout — a standing pre-authorization, and a stale arm must not
 /// silently permit a later paste.
@@ -261,6 +268,51 @@ pub struct ArmAck {
     pub ttl_ms: u64,
     /// When the token expires (epoch milliseconds).
     pub expires_at_ms: u64,
+}
+
+/// A release request (Phase 6.5.9, the copy-out gate): the host
+/// releases the copy-out the target relay is holding — the relay
+/// forwards the held `set_selection` to the compositor so the copy
+/// reaches the host clipboard. Sent by `apse arm --out` on the
+/// relay's per-instance arm socket (the relay answers directly;
+/// there is no broker on this channel — the pending write exists
+/// only on the relay).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArmRelease {
+    /// The protocol version (currently 1).
+    pub v: u8,
+    /// The request kind ([`ARM_RELEASE_KIND`]).
+    pub kind: String,
+    /// The app ID from the security context (echoed in the ack so a
+    /// keybinding can show what was released).
+    pub app: String,
+    /// The instance ID from the security context (echoed in the ack).
+    pub instance: String,
+    /// Which selection to release: `"clipboard"` or `"primary"`.
+    /// Absent: the first pending one (clipboard preferred).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection: Option<String>,
+}
+
+/// The relay's ack for an accepted release request: what (if
+/// anything) was released, so the CLI can print the user the
+/// visible feedback a keybinding should give. The CLI already knows
+/// the app/instance it named (the request's), so the ack carries
+/// only the outcome.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArmReleaseAck {
+    /// The protocol version (currently 1).
+    pub v: u8,
+    /// The response kind ([`ARM_RELEASE_ACK_KIND`]).
+    pub kind: String,
+    /// `true` when a held write was released (the `set_selection` was
+    /// forwarded to the compositor), `false` when nothing was held
+    /// (a replace, an expiry, or the app's destroy cleared it first —
+    /// the user should re-copy).
+    pub released: bool,
+    /// The selection that was released (absent when nothing was).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selection: Option<String>,
 }
 
 /// The broker's answer to the proxy: allow the read (opening an
@@ -452,6 +504,48 @@ pub fn decode_arm_ack(line: &str) -> Result<ArmAck, String> {
         ));
     }
     if ack.kind != ARM_ACK_KIND {
+        return Err(format!("unknown response kind {:?}", ack.kind));
+    }
+    Ok(ack)
+}
+
+/// Encode a release request line (the `apse arm --out` → relay
+/// direction, Phase 6.5.9).
+pub fn encode_arm_release(req: &ArmRelease) -> io::Result<String> {
+    encode(req)
+}
+
+/// Decode a release request line; the version and kind must match.
+pub fn decode_arm_release(line: &str) -> Result<ArmRelease, String> {
+    let req = decode::<ArmRelease>(line)?;
+    if req.v != PROTOCOL_VERSION {
+        return Err(format!(
+            "unsupported protocol version {} (the relay speaks {PROTOCOL_VERSION})",
+            req.v
+        ));
+    }
+    if req.kind != ARM_RELEASE_KIND {
+        return Err(format!("unknown request kind {:?}", req.kind));
+    }
+    Ok(req)
+}
+
+/// Encode a release ack line (the relay → `apse arm --out` reply,
+/// Phase 6.5.9).
+pub fn encode_arm_release_ack(ack: &ArmReleaseAck) -> io::Result<String> {
+    encode(ack)
+}
+
+/// Decode a release ack line; the version and kind must match.
+pub fn decode_arm_release_ack(line: &str) -> Result<ArmReleaseAck, String> {
+    let ack = decode::<ArmReleaseAck>(line)?;
+    if ack.v != PROTOCOL_VERSION {
+        return Err(format!(
+            "unsupported protocol version {} (the relay speaks {PROTOCOL_VERSION})",
+            ack.v
+        ));
+    }
+    if ack.kind != ARM_RELEASE_ACK_KIND {
         return Err(format!("unknown response kind {:?}", ack.kind));
     }
     Ok(ack)

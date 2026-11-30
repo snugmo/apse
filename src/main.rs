@@ -319,6 +319,31 @@ fn run_proxy(args: &WaylandArgs) -> Result<()> {
         );
     }
     let release_map = copy_out_gate.then(apse::proxy::ReleaseMap::default);
+    // The per-instance arm socket (Phase 6.5.9): the release path of
+    // the copy-out gate. It sits in the *parent* of the instance
+    // runtime dir (`$XDG_RUNTIME_DIR/apse/arm-<app>-<inst>.sock`),
+    // never inside it, so a sandboxed app cannot self-arm (the
+    // instance dir is the app's in-sandbox XDG_RUNTIME_DIR). Only
+    // bound when the gate is on; `apse arm --out` connects here.
+    let arm_listener = if copy_out_gate {
+        let xdg = xdg::BaseDirectories::new()
+            .get_runtime_directory()
+            .with_context(|| {
+                "XDG_RUNTIME_DIR must be set: the arm socket lives in \
+                 $XDG_RUNTIME_DIR/apse (parent of the instance dir)"
+            })?
+            .clone();
+        let arm_dir = xdg.join("apse");
+        std::fs::create_dir_all(&arm_dir)
+            .with_context(|| format!("creating the arm socket's dir {arm_dir:?} failed"))?;
+        let arm_path = arm_dir.join(apse::proxy::arm_socket_name(&app_id, &instance_id));
+        let listener = apse::proxy::bind_listener(&arm_path)
+            .with_context(|| format!("binding the arm socket {arm_path:?} failed"))?;
+        info!("Arm socket: {arm_path:?} (release the held copy-out with `apse arm --out`)");
+        Some(listener)
+    } else {
+        None
+    };
     // The audit identity. Always on; `RUST_LOG=warn` suppresses the stream.
     let audit = apse::proxy::AuditConfig::new(app_id.clone(), instance_id.clone());
     // The optional prompt broker: when a denied read lands, the
@@ -358,16 +383,19 @@ fn run_proxy(args: &WaylandArgs) -> Result<()> {
         broker,
         copy_out_gate,
         release_map,
+        arm_listener.as_ref(),
         None,
     )? {
         LoopEnd::Stopped => {}
         LoopEnd::ReExec => {
             // SIGHUP: close the reference pipe (invalidating the old
-            // tag) and the public listener (freeing its path, or the
-            // activated fd). In-flight app connections are severed
-            // (the relay is per-connection).
+            // tag), the public listener (freeing its path, or the
+            // activated fd), and the arm listener (freeing its
+            // socket path for the re-exec's rebind). In-flight app
+            // connections are severed (the relay is per-connection).
             drop(close_fd);
             drop(public);
+            drop(arm_listener);
             if args.socket_activation {
                 info!(
                     "SIGHUP: socket-activated; exiting for a systemd restart \
@@ -543,18 +571,22 @@ fn run_decide(args: &DecideArgs) -> Result<()> {
     }
 }
 
-/// Arm mode (PLAN 6.5.8): pre-authorize one clipboard read for one
-/// apse instance over the broker's main socket. The next matching
-/// read by that instance is answered `allow` without a prompt
-/// (one-shot, TTL-bounded). `--focus` resolves the keyboard-focused
+/// Arm mode. `--in` (the default, PLAN 6.5.8): pre-authorize one
+/// clipboard read for one apse instance over the broker's main
+/// socket. The next matching read by that instance is answered
+/// `allow` without a prompt (one-shot, TTL-bounded). `--out` (PLAN
+/// 6.5.9): release the instance's held copy-out by connecting to
+/// that relay's per-instance arm socket, which forwards the
+/// `set_selection` the relay has been holding so the copy reaches
+/// the host clipboard. `--focus` resolves the keyboard-focused
 /// window to an instance via the compositor's i3-IPC tree (by the
 /// node's pid, never its app_id).
 fn run_arm(args: &ArmArgs) -> Result<()> {
     let xdg = xdg::BaseDirectories::new()
         .get_runtime_directory()
         .with_context(|| {
-            "XDG_RUNTIME_DIR must be set: the broker socket lives under it \
-             (and --focus needs it for the compositor's i3-IPC socket)"
+            "XDG_RUNTIME_DIR must be set: the broker socket and the arm \
+             socket live under it (and --focus needs it for the compositor's i3-IPC socket)"
         })?
         .clone();
 
@@ -570,6 +602,56 @@ fn run_arm(args: &ArmArgs) -> Result<()> {
             args.instance_id.clone().expect("checked by validate()"),
         )
     };
+
+    if args.arm_out {
+        // 6.5.9: the release path talks straight to the target
+        // relay's per-instance arm socket (no broker in the middle —
+        // the pending write exists only on that relay).
+        let arm_dir = xdg.join("apse");
+        let arm_path = arm_dir.join(apse::proxy::arm_socket_name(&app, &instance));
+        let request = apse::broker::encode_arm_release(&apse::broker::ArmRelease {
+            v: apse::broker::PROTOCOL_VERSION,
+            kind: apse::broker::ARM_RELEASE_KIND.to_owned(),
+            app: app.clone(),
+            instance: instance.clone(),
+            selection: args.selection.clone(),
+        })?;
+        let mut stream = std::os::unix::net::UnixStream::connect(&arm_path).with_context(|| {
+            format!(
+                "connecting to the arm socket {arm_path:?} failed (is a `--proxy` relay \
+                 running with --copy-out-gate for {} / {}?)",
+                app, instance
+            )
+        })?;
+        let _ = stream.set_read_timeout(Some(apse::broker::DECIDER_READ_TIMEOUT));
+        stream
+            .write_all(request.as_bytes())
+            .context("writing to the arm socket failed")?;
+        let mut line = String::new();
+        apse::broker::read_line(&mut stream, &mut line)
+            .context("reading the arm socket's reply failed")?;
+        if line.is_empty() {
+            anyhow::bail!("the arm socket closed without a reply");
+        }
+        let ack = apse::broker::decode_arm_release_ack(&line)
+            .map_err(|e| anyhow::anyhow!("{e}"))
+            .with_context(|| format!("malformed reply from the arm socket: {line:?}"))?;
+        if ack.released {
+            let sel = ack.selection.as_deref().unwrap_or("clipboard");
+            println!(
+                "released {} / {} ({}): the held copy-out is now on the host clipboard",
+                app, instance, sel
+            );
+        } else {
+            println!(
+                "nothing pending on {} / {}: the relay holds no {} copy (re-copy and try again)",
+                app,
+                instance,
+                args.selection.as_deref().unwrap_or("held")
+            );
+        }
+        return Ok(());
+    }
 
     let socket = args
         .broker_socket
