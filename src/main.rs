@@ -503,7 +503,11 @@ fn run_decide(args: &DecideArgs) -> Result<()> {
              running — an --auto-decide broker never binds one?)"
         )
     })?;
-    let _ = stream.set_read_timeout(Some(apse::broker::DECIDER_READ_TIMEOUT));
+    stream
+        .set_read_timeout(Some(apse::broker::DECIDER_READ_TIMEOUT))
+        .with_context(|| {
+            format!("setting the read timeout on the decision socket {socket:?} failed")
+        })?;
     stream
         .write_all(request.as_bytes())
         .context("writing to the broker decision socket failed")?;
@@ -623,7 +627,11 @@ fn run_arm(args: &ArmArgs) -> Result<()> {
                 app, instance
             )
         })?;
-        let _ = stream.set_read_timeout(Some(apse::broker::DECIDER_READ_TIMEOUT));
+        stream
+            .set_read_timeout(Some(apse::broker::DECIDER_READ_TIMEOUT))
+            .with_context(|| {
+                format!("setting the read timeout on the arm socket {arm_path:?} failed")
+            })?;
         stream
             .write_all(request.as_bytes())
             .context("writing to the arm socket failed")?;
@@ -674,7 +682,11 @@ fn run_arm(args: &ArmArgs) -> Result<()> {
              running — check the apse-broker unit?)"
         )
     })?;
-    let _ = stream.set_read_timeout(Some(apse::broker::DECIDER_READ_TIMEOUT));
+    stream
+        .set_read_timeout(Some(apse::broker::DECIDER_READ_TIMEOUT))
+        .with_context(|| {
+            format!("setting the read timeout on the broker socket {socket:?} failed")
+        })?;
     stream
         .write_all(request.as_bytes())
         .context("writing to the broker socket failed")?;

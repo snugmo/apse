@@ -202,7 +202,9 @@ impl ProxySocket {
         let raw = stream.into_raw_fd();
         let fd = unsafe { OwnedFd::from_raw_fd(raw) };
         // Protocol sockets must not leak into child processes.
-        let _ = rustix::io::fcntl_setfd(&fd, rustix::io::FdFlags::CLOEXEC);
+        if let Err(e) = rustix::io::fcntl_setfd(&fd, rustix::io::FdFlags::CLOEXEC) {
+            warn!("could not set CLOEXEC on the protocol socket: {e}");
+        }
         Self { fd }
     }
 
@@ -850,7 +852,10 @@ impl Relay {
                 // complete (the poll told us at least one byte was
                 // ready before we got here).
                 Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock) => break,
-                Err(_) => break,
+                Err(e) => {
+                    warn!("release socketpair: the poke drain stopped early: {e}");
+                    break;
+                }
             };
             for b in &buf[..n] {
                 let selection = match b {
@@ -878,7 +883,9 @@ impl Relay {
                     }
                     None => vec![b'0'],
                 };
-                let _ = rustix::net::send(&gate.signal, &reply, SendFlags::DONTWAIT);
+                if let Err(e) = rustix::net::send(&gate.signal, &reply, SendFlags::DONTWAIT) {
+                    warn!("release socketpair: the reply to the {selection} poke was lost: {e}");
+                }
             }
         }
         Ok(())
@@ -1721,8 +1728,17 @@ const ARM_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const ARM_REPLY_TIMEOUT: Duration = Duration::from_secs(2);
 
 fn handle_arm_request(mut stream: UnixStream, release_map: Option<&ReleaseMap>) -> io::Result<()> {
-    let _ = stream.set_read_timeout(Some(ARM_READ_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(ARM_READ_TIMEOUT));
+    // Fail closed: the bound keeps a stuck client from holding the
+    // event loop, so a failed set drops the connection rather than
+    // serving an unbounded read.
+    if let Err(e) = stream
+        .set_read_timeout(Some(ARM_READ_TIMEOUT))
+        .and_then(|()| stream.set_write_timeout(Some(ARM_READ_TIMEOUT)))
+    {
+        return Err(io::Error::other(format!(
+            "setting the arm request read/write bound failed: {e}"
+        )));
+    }
     let mut raw = [0u8; 1024];
     use std::io::{Read, Write};
     let n = stream.read(&mut raw)?;

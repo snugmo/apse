@@ -1195,7 +1195,12 @@ pub fn run(args: &BrokerArgs, listener: UnixListener) -> io::Result<()> {
 /// on connect, and [`DECIDER_READ_TIMEOUT`] bounds how long a stuck
 /// one can hold the loop.
 fn handle_decider(mut stream: UnixStream, core: &BrokerCore) {
-    let _ = stream.set_read_timeout(Some(DECIDER_READ_TIMEOUT));
+    // Fail closed: the bound keeps a stuck decider from holding the
+    // single-threaded loop, so a failed set drops the connection.
+    if let Err(e) = stream.set_read_timeout(Some(DECIDER_READ_TIMEOUT)) {
+        warn!("broker: the decision socket lost its read bound: {e}; dropping the connection");
+        return;
+    }
     let mut line = String::new();
     if read_line(&mut stream, &mut line).is_err() || line.is_empty() {
         warn!("broker: the decision connection timed out or closed before a line; ignoring");
@@ -1278,7 +1283,12 @@ fn handle_decider(mut stream: UnixStream, core: &BrokerCore) {
 /// arrival order holds regardless of thread scheduling (LESSONS
 /// #17).
 pub fn handle_connection(mut stream: UnixStream, args: &BrokerArgs, core: &BrokerCore, seq: u32) {
-    let _ = stream.set_read_timeout(Some(args.timeout));
+    // Fail closed: a failed set would leave the read unbounded and
+    // hang the single-threaded loop.
+    if let Err(e) = stream.set_read_timeout(Some(args.timeout)) {
+        warn!("broker: the request socket lost its read bound: {e}; dropping the connection");
+        return;
+    }
     let mut line = String::new();
     if read_line(&mut stream, &mut line).is_err() || line.is_empty() {
         warn!("broker: the request connection closed before a line; ignoring");
