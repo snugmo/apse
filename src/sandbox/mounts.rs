@@ -215,6 +215,8 @@ fn relabel_to(p: &Path, want: &str) {
     // has no MAC check (`selinux_inode_getsecurity` only converts the
     // inode's SID to a context string), so it is safe from any label.
     let mut buf = [0u8; 256];
+    // SAFETY: `cpath` is a valid, NUL-terminated CString; the
+    // name is a c-string literal; `buf` is valid for its length.
     let n = unsafe {
         libc::getxattr(
             cpath.as_ptr(),
@@ -238,9 +240,10 @@ fn relabel_to(p: &Path, want: &str) {
             return;
         }
     }
-    // The kernel NUL-terminates the value itself (kmemdup_nul); pass
-    // the exact byte length, the path as a NUL-terminated CString
-    // (a raw Rust byte buffer is not one — LESSONS #43).
+    // SAFETY: `cpath` is a valid, NUL-terminated CString (a raw
+    // Rust byte buffer is not one — LESSONS #43); the value
+    // pointer is valid for its exact byte length (the kernel
+    // NUL-terminates the stored value itself, kmemdup_nul).
     let r = unsafe {
         libc::setxattr(
             cpath.as_ptr(),

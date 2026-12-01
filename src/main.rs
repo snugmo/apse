@@ -57,6 +57,8 @@ fn main() -> Result<()> {
     // zero-padded buffer and passes it to `set_task_comm` as-is), so
     // a newline would land *inside* the 15-char comm.
     let comm = c"apse";
+    // SAFETY: both pointers are c-string literals — valid and
+    // NUL-terminated; `comm` is valid for the byte count written.
     let fd = unsafe { libc::open(c"/proc/self/comm".as_ptr(), libc::O_WRONLY) };
     if fd >= 0 {
         unsafe {
@@ -900,6 +902,8 @@ int main(void) {
             }
             let after_set = get();
             let _ = writeln!(o, "after_set: {after_set}");
+            // SAFETY: fork(2) in a test child; each branch only
+            // writes to the pipe and exits.
             match unsafe { fork() } {
                 Ok(ForkResult::Child) => {
                     let in_child = get();

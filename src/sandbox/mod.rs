@@ -450,6 +450,8 @@ fn a_branch(state: RunState) -> ! {
     }
     // The second fork: B is the app and is PID 1 of the new
     // pid namespace.
+    // SAFETY: fork(2) from a single-threaded point in the process
+    // lifecycle; the parent only handles `app` below.
     let app = match unsafe { fork() } {
         Ok(app) => app,
         Err(e) => {
@@ -524,12 +526,13 @@ fn a_branch(state: RunState) -> ! {
             // has it: B becomes the pipe's only reader, and B
             // closes it after the verdict (or at exit).
             unsafe { libc::close(state.ar) };
-            // Ignore SIGPIPE: on the failure path our verdict
-            // write below can hit a pipe whose reader (B) is
-            // already gone, which would otherwise kill us
-            // before we reap B and corrupt B's exit status. B
-            // (and the app it execs) already inherited the
-            // default disposition from the fork above.
+            // SAFETY: setting the SIGPIPE disposition to IGN is
+            // safe here: B (and the app it execs) already
+            // inherited the default disposition from the fork
+            // above, and IGN only matters on the failure path,
+            // where a verdict write to a pipe whose reader (B)
+            // is already gone would otherwise kill us before we
+            // reap B and corrupt B's exit status.
             unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) };
             log::debug!(
                 "A[{}]: arm=A2, B pid {} (kept pr={} sa={} aw={}); waiting for the fd number",

@@ -431,6 +431,10 @@ mod tests {
                 .map(|s| format!("ok (ino {})", s.ino()))
                 .unwrap_or_else(|e| format!("GONE: {e}"));
             let dir_c = format!("{}\0", dir.to_str().unwrap());
+            // SAFETY: all three path pointers are valid,
+            // NUL-terminated (the c-string literals, and `dir_c`
+            // with its explicit trailing NUL); the data pointer
+            // is null.
             let st = unsafe {
                 libc::mount(
                     c"tmpfs".as_ptr(),

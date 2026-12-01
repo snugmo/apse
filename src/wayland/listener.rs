@@ -21,6 +21,8 @@ pub fn obtain_listener(args: &WaylandArgs) -> Result<(String, String, UnixListen
         // "app@instance" instance names and the socket unit sets
         // FileDescriptorName=%i, so the name normally contains no '@' and
         // the derivation panicked.
+        // SAFETY: the crate consumes the activation fds and unsets
+        // LISTEN_FDS, so nothing else will use them.
         match unsafe { sd_notify::listen_fds_with_names_and_unset_env() } {
             Ok(mut it) => match it.len() {
                 0 => bail!(
@@ -33,8 +35,10 @@ pub fn obtain_listener(args: &WaylandArgs) -> Result<(String, String, UnixListen
                         .next()
                         .expect("iterator has exactly one element (len checked above)");
                     info!("Received socket {name} ({raw_fd:#?}) from parent");
-                    // SAFETY: sd_notify::listen_fds_with_names_and_unset_env() unsets the LISTEN_FDS variable so we should be
-                    // the only user of this fd
+                    // SAFETY: the fd comes from `listen_fds` above
+                    // (a valid, open one); the UnixListener takes
+                    // sole ownership — no other handle to it
+                    // exists.
                     let listener = unsafe { UnixListener::from_raw_fd(raw_fd) };
                     Ok((app_id, instance_id, listener))
                 }

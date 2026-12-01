@@ -372,6 +372,9 @@ pub(crate) fn apply(caps: &CapabilitySet, block_ptrace: bool) -> Result<OwnedFd>
             std::io::Error::from_raw_os_error(e.errno())
         )
     })?;
+    // SAFETY: `notify` is the listener fd nono's install handed
+    // over — a valid, open fd; this OwnedFd becomes its sole
+    // owner.
     Ok(unsafe { OwnedFd::from_raw_fd(notify) })
 }
 
