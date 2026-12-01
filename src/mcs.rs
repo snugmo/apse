@@ -214,7 +214,7 @@ const STOCK_TYPE: &str = "unconfined_t";
 
 /// Task 8.6 (`--no-selinux` / `APSE_NO_SELINUX`): run *this
 /// invocation* outside the apse SELinux module — a one-time self
-/// re-exec to the binary's **stock** context: [`STOCK_TYPE`] with
+/// re-exec to the binary's **stock** context: `STOCK_TYPE` with
 /// the process's **current** range. The re-exec'd process (and
 /// everything it forks) is then exactly what the unrelabeled
 /// binary would be: no MCS narrowing, no shim, no exec-context

@@ -80,7 +80,7 @@
 //! `apse_xsocket_t` type by a named filetrans, so the `xserver_t`
 //! grants on the auth file are module→module instead of the
 //! `xserver_t → user_tmp_t` base→base rules the old layout forced.
-//! [`ensure_xdir`] removes and recreates a stale `x/` a
+//! `ensure_xdir` removes and recreates a stale `x/` a
 //! pre-filetrans satellite left behind (the mixed-version upgrade
 //! window), liveness-probed, so a live X socket is never
 //! disturbed, and — in confined mode — relabels the dir to the
