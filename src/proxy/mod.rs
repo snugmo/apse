@@ -1,128 +1,62 @@
-//! The transparent Wayland proxy (`--proxy`).
+//! The transparent Wayland proxy (`--proxy`): a per-connection relay between
+//! the app's socket and the compositor.
 //!
 //! ## Topology
 //!
-//! The proxy runs two listening sockets:
+//! Two listening sockets. The **public** one (`--listen`) is what the app
+//! connects to as `WAYLAND_DISPLAY`; it carries no security context and only
+//! this process accepts on it. The **tagged** one (`--tagged-socket`) is bound
+//! by the proxy and handed to the compositor as a
+//! `wp_security_context_manager_v1` listener (the tagging itself lives in
+//! [`crate::wayland::context`]); the proxy never accepts on it. For each app
+//! connection the relay dials the tagged path, and the compositor — which
+//! holds the listener — accepts the other end and stamps it with the security
+//! context (engine/app/instance).
 //!
-//! * **public** (`--listen`): the socket the sandboxed app actually
-//!   connects to (`WAYLAND_DISPLAY`). It carries *no* security context;
-//!   only the proxy accepts on it.
-//! * **tagged** (`--tagged-socket`): bound by the proxy and passed to
-//!   the compositor via `wp_security_context_manager_v1.create_listener()`
-//!   (the tagging lives in `wayland::context`). The proxy never accepts
-//!   on it.
-//!   For every app connection it opens a fresh connection to that path,
-//!   and the compositor — which holds the listener — accepts the other
-//!   end and stamps it with the security context
-//!   (sandbox_engine/app_id/instance_id).
+//! The relay is a raw, bidirectional pass-through: object IDs go through
+//! unchanged (it allocates none) and fd arguments are forwarded out-of-band
+//! (SCM_RIGHTS) in signature order. Each connection keeps
+//! [`objects::ObjectTables`] bookkeeping so every message can be parsed —
+//! that parseability is what the interceptors below build on. The relay is
+//! convention-agnostic: a connection's first (display-addressed) message pins
+//! which object-ID layout its peers use (C libwayland vs Rust wayland-backend),
+//! and two ends that disagree fail closed (see [`objects`]).
 //!
-//! The relay between the two ends of each app connection is a raw,
-//! bidirectional pass-through of the Wayland protocol: object IDs pass
-//! through unchanged (the proxy never allocates any) and fd arguments
-//! are forwarded out-of-band (SCM_RIGHTS) in signature order. Each relay
-//! keeps per-connection object bookkeeping ([`objects::ObjectTables`])
-//! so it can parse every message — the foundation for the interception
-//! phases (global allowlist, clipboard gating, …).
+//! ## What it intercepts
 //!
-//! The relay is convention-agnostic: it does not assume which object-ID
-//! convention the peers use (C libwayland: display at ID 0; Rust
-//! wayland-backend: ID 1). Each connection's first message is always
-//! addressed to the display, which pins the convention for that
-//! connection; two ends that disagree fail closed (see [`objects`]).
+//! * **Global allowlist** ([`policy`]): with an active policy, `wl_registry`
+//!   globals outside the list are hidden and a `bind` of a name the client was
+//!   never shown is a synthetic `invalid_object` that tears the connection
+//!   down; with the default policy the relay is pure pass-through.
+//! * **Selection receive-gate** ([`clipboard`]): with the `deny` policy it
+//!   gates `receive` on both selection protocols, relaying only reads of data
+//!   the app set itself, and (with a broker) asks the user before dropping a
+//!   read of host data.
+//! * **Copy-out gate** (6.5.9, `--copy-out-gate`): holds the app's
+//!   `set_selection` per selection and releases it on demand through the
+//!   per-instance arm socket.
+//! * **Selection audit** ([`audit`]): every selection event becomes one
+//!   size-only record on the `audit` log target.
 //!
-//! ## Global allowlist (Phase 2)
+//! The *why* behind these — the threat model, the consent and copy-out flows,
+//! and the phase history — lives in `README.md` (The transparent relay, The
+//! prompt broker and the decider, Threat model) and the decision log in
+//! `PLAN.md`; keep this module doc a map, not a re-statement of them.
 //!
-//! With an active [`policy::Policy`], the proxy filters the
-//! `wl_registry` traffic of each connection: `global` events for
-//! interfaces outside the allowlist are dropped (and so is the matching
-//! `global_remove`), and any `bind` of a name the client was never
-//! shown is answered with a synthetic `wl_display.error`
-//! (`invalid_object`) and the connection is torn down. This matters
-//! because a client can `bind` a global by name even if it never saw
-//! the announcement, so hiding the registry alone would not hide the
-//! object. With the default (inactive) policy the proxy is a pure
-//! pass-through.
+//! ## Invariants
 //!
-//! ## Selection gate (Phase 3, extended in Phase 5)
-//!
-//! With an active [`clipboard::ClipboardGate`] (the `deny` policy),
-//! the proxy gates the one request shape that moves selection data
-//! into a sandboxed app — on *either* of the two protocols that
-//! carry selections: `wl_data_offer.receive` (the stable
-//! clipboard) and `zwp_primary_selection_offer_v1.receive` (the
-//! X-style primary selection, the `wp_primary_selection_unstable_v1`
-//! protocol wlroots/sway implements; Phase 5 closed it as a second
-//! instance of the same gate, because the stable protocol alone
-//! left middle-click paste wide open). Each hands the app's own fd
-//! to the compositor, which makes the current selection owner write
-//! into it — and the owner may be the host desktop. The gate relays
-//! a `receive` only when the data it reads is provably the app's own
-//! (a read-back of the selection the app itself set *on that
-//! protocol*; the two echo sequences are tracked separately); every
-//! other read is dropped silently (the app sees an empty selection
-//! instead of crashing). In both policies a `receive` whose fd is
-//! not an in-memory channel (memfd/pipe/socket) is a fatal protocol
-//! error: compositors do not inspect the fd they are handed, so
-//! without the check a sandboxed app could direct selection data
-//! into a path in its mount space (the shared `downloads` volume)
-//! instead of keeping it in memory.
-//!
-//! ## The prompt broker (Phase 4)
-//!
-//! The `deny` policy is a safe default, not a wall: the user may
-//! legitimately want to paste host data into the sandbox once in a
-//! while. When the relay is configured with a [`broker::BrokerConfig`]
-//! (the `--broker-socket` flag), a read the gate would drop is first
-//! *asked*: the relay opens a fresh connection to the host broker
-//! (which announces the request to the desktop and waits for the
-//! user's decision — see [`crate::broker`]) and, if the user allows
-//! it, calls [`clipboard::ClipboardGate::unlock`] with the intent
-//! window from the answer (1500 ms by default) and forwards the read.
-//! The window covers the burst an approved paste usually comes in
-//! (one `receive` per mime type, retries); after it, the gate is
-//! closed again. A missing broker, a timeout, or a malformed answer
-//! keeps the drop — the broker is optional and fails closed.
-//!
-//! ## The selection audit log (Phase 9)
-//!
-//! Every selection event the relay observes becomes one record under
-//! the `audit` log target (see [`audit`]): a **write** (`set_selection`
-//! with a non-NULL source, or a `start_drag`), a **clear** (a NULL
-//! source), a **read** (`receive`, with the gate's decision), and a
-//! **serve** (a `send` event on one of the app's source objects —
-//! the per-mime byte flow behind a write). A serve on the client's
-//! active drag source is labeled `selection=drag` (the 6.5.5
-//! refinement — a `wl_data_source` is shared by the clipboard and
-//! the drag, and the wire does not say which); every other serve is
-//! `clipboard` (or `primary` for the zwp protocol). The record
-//! carries app, instance, selection, action, origin, mime, the
-//! gate's decision, the fd's class, and the payload *size* — never
-//! the contents. The default sink writes one line per record, which
-//! in deployment reaches the host journal via the unit's
-//! `StandardError=journal`: the persistent record, as opposed to the
-//! Phase 6 notification (visible in the moment only). The audit is
-//! always on while the relay runs (one line per event;
-//! `RUST_LOG=warn` suppresses the stream).
-//!
-//! A payload size is only measurable where a size is reported: a
-//! memfd grows as its writer writes, so the relay keeps a duplicate
-//! of the relevant fd and re-measures it (an `fstat`, never a read)
-//! at a short poll tick until the size settles; a pipe or socket
-//! reports no size (the record omits the field). A dropped read
-//! records 0 bytes — the app's fd stayed empty, which is the truth.
-//!
-//! ## Fail-closed
-//!
-//! Every error path drops both ends of the affected connection (the
-//! `OwnedFd`s are dropped, the peers see a clean EOF): a parse error, a
-//! protocol violation the bookkeeping detects (message on an unknown
-//! object, ID-range violation, reuse of a live ID, bind of an interface
-//! the proxy cannot parse), a partial send, or any I/O error. A clean
-//! EOF (the app quit, or the compositor closed the tagged connection)
-//! ends the relay the same way — that is the normal teardown.
-//!
-//! One OS thread per app connection; the main thread runs the accept
-//! loop on a signalfd (production) or a stop flag (tests).
+//! * **Fail-closed.** Any error — a parse error, a protocol violation the
+//!   bookkeeping detects (a message on an unknown object, an ID-range
+//!   violation, reuse of a live ID, a `bind` of an interface the relay cannot
+//!   parse), a partial send, or any I/O error — drops both ends of the
+//!   affected connection (the peers see a clean EOF); a clean EOF (the app
+//!   quit, or the compositor closed the tagged end) is the normal teardown.
+//! * A `receive` whose fd is not an in-memory channel (memfd/pipe/socket) is a
+//!   fatal protocol error: a compositor does not inspect the fd it is handed,
+//!   so without the check an app could direct selection data to a path in its
+//!   mount space.
+//! * One OS thread per app connection; the main thread runs the accept loop
+//!   on a signalfd (production) or a stop flag (tests).
 
 pub mod audit;
 pub mod broker;
