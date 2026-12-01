@@ -1,94 +1,60 @@
-//! The prompt broker (Phase 4).
-//!
-//! ## Why the broker
-//!
-//! Under `--clipboard-policy=deny` the proxy drops every read of a
-//! selection the sandboxed app did not create itself (see
-//! [`crate::proxy::clipboard`]): the app sees an empty clipboard. That
-//! is the safe default, but the user may legitimately want to paste
-//! host data into the sandbox — for one read, at the moment it
-//! happens, decided by the *user* and not by the app. The broker is
-//! where that decision lives: it runs on the **host** (a user service
-//! in the desktop session, outside every sandbox), because only the
-//! host can see the user and answer for them.
+//! The prompt broker (Phase 4): where the user's consent for a dropped
+//! clipboard read lives. It runs on the **host** (a desktop-session user
+//! service, outside every sandbox) because only the host can see the user and
+//! answer for them; the proxy consults it when its [`crate::proxy::clipboard`]
+//! gate would drop a read. The design rationale (copy-in vs copy-out, the
+//! tripwire, the decider UX) is in `README.md` (The prompt broker and the
+//! decider; Threat model).
 //!
 //! ## The protocol
 //!
 //! Newline-delimited JSON over two Unix stream sockets.
 //!
-//! **The broker socket** (the proxy → the broker; one line each way
-//! per connection):
+//! **The broker socket** (proxy → broker; one line each way per connection),
+//! keyed on the `kind` field:
 //!
-//! * A *consent request*: the proxy (which hit a foreign read its
-//!   gate dropped) connects and sends
-//!   `{"v":1,"kind":"clipboard-read","app":"…","instance":"…","mime":"…"}`.
-//!   The broker announces the prompt to the desktop (`notify-send`)
-//!   and registers it in its queue of pending prompts, then answers
-//!   — after the user's decision or the timeout — with one line:
-//!   `{"decision":"allow","window_ms":1500}` or
-//!   `{"decision":"deny","reason":"…"}`.
-//! * A *copy-out notification* (Phase 6, one-way): when a sandboxed
-//!   app *writes* to the clipboard or the primary selection (a
-//!   `set_selection`), the proxy connects and sends
-//!   `{"v":1,"kind":"clipboard-write","app":"…","instance":"…","selection":"…"}`.
-//!   The broker fires a desktop notification (`notify-send`) and
-//!   closes the connection **without a reply**. The notification is
-//!   fire-and-forget and **fails open**: a missing or busy broker
-//!   simply loses the notice; the write itself is never altered or
-//!   delayed. This is the copy-*out* signal — the data the app just
-//!   placed is now reachable by every client on the desktop (the
-//!   consent flow above covers the copy-*in* direction). See Phase 6
-//!   in the README threat model.
-//! * An *arm request* (Phase 6.5.8, request/response): the host
-//!   pre-authorizes **one** read of a selection **for one instance**,
-//!   so the next paste into that instance is delivered without the
-//!   prompt round-trip:
-//!   `{"v":1,"kind":"clipboard-arm","app":"…","instance":"…",
-//!   "selection":"…"?,"mime":"…"?,"ttl_ms":N?}`. The broker records
-//!   a one-shot, TTL-bounded token keyed by (app, instance) (one arm
-//!   per instance; a re-arm replaces it) and answers with
-//!   `{"v":1,"kind":"clipboard-arm-ack",…,"one_shot":true,
-//!   "ttl_ms":N,"expires_at_ms":…}`. A later `clipboard-read` from
-//!   the same (app, instance) that matches the token's
-//!   selection/mime consumes it atomically and is answered with an
-//!   `allow` whose `via` field is `"armed"` (the relay audits the
-//!   read as `armed`, not `approved`); any other read falls through
-//!   to the interactive prompt. Sent by `apse arm`, never by the
-//!   relay. A `--auto-decide` broker refuses the request (an arm
-//!   would be inert there; the reply is an `error` line).
+//! * **`clipboard-read`** (request/response, the consent prompt):
+//!   `{"v":1,"kind":"clipboard-read","app":"…","instance":"…","mime":"…"}` →
+//!   after the user's decision or the timeout, `{"decision":"allow",
+//!   "window_ms":1500}` or `{"decision":"deny","reason":"…"}`. The broker
+//!   announces the prompt to the desktop (`notify-send`) and queues it while
+//!   it waits.
+//! * **`clipboard-write`** (one-way, the copy-*out* notice):
+//!   `{"v":1,"kind":"clipboard-write","app":"…","instance":"…",
+//!   "selection":"…"}` → the broker fires a desktop notification and closes
+//!   **without a reply**. Fire-and-forget and **fails open**: a missing or
+//!   busy broker simply loses the notice; the write is never altered or
+//!   delayed.
+//! * **`clipboard-arm`** (request/response, 6.5.8; sent by `apse arm`, never
+//!   by the relay): `{"v":1,"kind":"clipboard-arm","app":"…","instance":"…",
+//!   "selection":"…"?,"mime":"…"?,"ttl_ms":N?}` → an ack carrying the
+//!   one-shot, TTL-bounded token (`one_shot`, `ttl_ms`, `expires_at_ms`),
+//!   keyed by (app, instance) — a re-arm replaces it. A later matching
+//!   `clipboard-read` from the same pair consumes it atomically and is
+//!   answered with an `allow` whose `via` is `"armed"`; any other read falls
+//!   through to the interactive prompt. A `--auto-decide` broker refuses it.
 //!
-//! **The decision socket** (`apse decide` → the broker): bound
-//! **once, for the life of the session** (in interactive mode), at
-//! the runtime directory's [`DECISION_SOCKET`] — no more per-prompt
-//! bind, no more `latest` pointer:
+//! **The decision socket** (`apse decide` → broker), bound **once for the
+//! session** in interactive mode at the runtime dir's [`DECISION_SOCKET`]:
 //!
-//! * `{"v":1,"kind":"list"}` receives
-//!   `{"v":1,"kind":"pending","prompts":[{…},…]}` — the pending
-//!   prompts in arrival order (oldest first), each with an id,
-//!   app/instance, selection, mime, and the time left on its
-//!   deadline.
-//! * `{"v":1,"kind":"decide","decision":"allow"|"deny","prompt":<id>?}`
-//!   receives either `{"v":1,"kind":"resolved","prompt":<id>,
-//!   "decision":"…"}` or
-//!   `{"v":1,"kind":"error","reason":"no-pending-prompt" |
-//!   "unknown-prompt" | …}`. Omitting `prompt` targets the **oldest**
-//!   pending prompt.
+//! * `{"v":1,"kind":"list"}` → `{"v":1,"kind":"pending","prompts":[…]}`, the
+//!   pending prompts oldest-first, each with an id, app/instance, selection,
+//!   mime, and time left on its deadline.
+//! * `{"v":1,"kind":"decide","decision":"allow"|"deny","prompt":<id>?}` →
+//!   `{"v":1,"kind":"resolved","prompt":<id>,"decision":"…"}` or an `error`
+//!   line; omitting `prompt` targets the **oldest** pending prompt.
 //!
-//! The run loop is event-driven: the main thread services both
-//! sockets via `poll(2)` while each proxy connection gets its own
-//! thread (a prompt waiting on the user parks that thread on a
-//! condvar). Several prompts can therefore be pending at once, and
-//! the decider can list them or target any of them by id.
-//!
-//! On an allow, the proxy opens the gate's *intent window*
-//! ([`crate::proxy::clipboard::ClipboardGate::unlock`] with the
-//! `window_ms` from the response, 1500 ms by default): this read, and
-//! any further reads until the window closes, go through without
-//! another prompt — an approved paste usually comes in a short burst
-//! (one `receive` per mime type, or the app retrying). After the
-//! window, the gate is closed again. Every failure path — the broker
-//! missing, a timeout, a malformed answer — fails closed on both
-//! sides and the read is dropped as if there were no broker.
+//! The run loop is event-driven: the main thread services both sockets via
+//! `poll(2)` while each proxy connection gets its own thread (a prompt
+//! waiting on the user parks that thread on a condvar), so several prompts can
+//! be pending at once and the decider can target any of them by id. On an
+//! allow, the proxy opens the gate's *intent window*
+//! ([`crate::proxy::clipboard::ClipboardGate::unlock`] with the response's
+//! `window_ms`, 1500 ms default): this read and any further reads until the
+//! window closes go through without another prompt (an approved paste comes in
+//! a short burst). Every failure path — broker missing, timeout, malformed
+//! answer — fails closed on both sides and the read is dropped as if there
+//! were no broker.
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Write};
