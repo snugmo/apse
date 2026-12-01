@@ -1,6 +1,6 @@
 # The prompt broker (clipboard consent prompts; copy-out
-# notifications): the host-side service for the clipboard
-# receive-gate.
+# notifications; paste arms): the host-side service for the
+# clipboard receive-gate.
 #
 # Runs in the user's desktop session: it must reach the session bus
 # for notify-send and it must be the thing that waits for *the
@@ -8,9 +8,9 @@
 #
 # Socket-activated by apse-broker.socket: systemd passes the
 # listening socket via LISTEN_FDS and this service consumes it with
-# --socket-activation. The first dropped foreign read from any
-# proxy wakes it; when no proxy has asked for a while it stays
-# dormant.
+# --socket-activation. Any request from a proxy (a dropped read,
+# a copy-out notification, an arm) wakes it; when none has asked
+# for a while it stays dormant.
 #
 # The binary is expected at /usr/local/bin/apse (build it with
 # `cargo build --release`); override ExecStart in a drop-in if yours
@@ -39,6 +39,18 @@
 # clipboard or primary selection. The broker runs notify-send and
 # closes with no reply — no decision socket, no wait, no consent. It
 # is fire-and-forget: a lost notification never affects the write.
+#
+# The third kind is the paste arm (`clipboard-arm`, from `apse
+# arm`, usually a keybinding): a one-shot pre-authorization of the
+# next matching clipboard *read* into a named instance (the
+# focused window, or --app-id/--instance-id). The broker answers
+# the connection with a single ack (the armed scope and its
+# effective TTL) and closes — no decision socket, no wait. The
+# arm is atomic, keyed by (app, instance); the next matching
+# dropped read in that instance consumes it and goes through
+# without a prompt (the relay audits the read `armed`, not
+# `approved`). A stale arm is swept and never consumed, and an
+# --auto-decide broker refuses to arm at all (decision #53).
 #
 # APSE_BROKER_TIMEOUT_MILLIS (default 30000) bounds the wait; the
 # same variable can be set here for a session-wide default.
