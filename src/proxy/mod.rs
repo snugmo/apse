@@ -142,7 +142,7 @@ use std::io::{self, IoSlice, IoSliceMut};
 use std::mem::MaybeUninit;
 use std::os::fd::{AsFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -636,18 +636,102 @@ struct Relay {
     release_map: Option<ReleaseMap>,
 }
 
+/// The per-message view of a relay's shared state: the disjoint
+/// borrows [`Relay::pump`] hands to [`RelayContext::forward`] and its
+/// two helpers (the selection-write observer and the interceptor).
+///
+/// Each field borrows a *different* field of the owning [`Relay`]
+/// (one reference per field, disjoint mutability), so a method on the
+/// context may borrow any single field's referent at a time. The
+/// parsed sender/desc values are `&'static`, so no message ever
+/// holds a borrow into the relay across the helpers' calls.
+struct RelayContext<'a> {
+    /// The per-connection object bookkeeping: the parse target for
+    /// each message, the `sender_interface`/`apply` state, and the
+    /// display id used to address injected `wl_display.error` events.
+    tables: &'a mut ObjectTables,
+    /// The global-allowlist interceptor (Phase 2): the shown/hidden
+    /// global state `wl_registry` traffic mutates.
+    globals: &'a mut GlobalInterceptor,
+    /// The clipboard receive-gate (Phase 3/5): origin state inferred
+    /// from the data_device/offer traffic; decides the `receive`
+    /// requests and the held/cancelled write state.
+    clipboard: &'a mut ClipboardGate,
+    /// The optional prompt broker (Phase 4): consulted before a
+    /// dropped foreign read is consumed; an approved answer unlocks
+    /// the gate for its intent window.
+    broker: Option<&'a BrokerConfig>,
+    /// The audit identity and sink (Phase 9): every selection event
+    /// the relay observes becomes one record under the `audit` target
+    /// (the host journal in deployment).
+    audit: &'a AuditConfig,
+    /// Pending payload-size probes (Phase 9): retained duplicates of
+    /// fds that will carry selection payload, measured as they settle.
+    probes: &'a mut Vec<SizeProbe>,
+    /// The copy-out gate (Phase 6.5.9, `--copy-out-gate`): holds the
+    /// app's `set_selection` writes per selection until released or
+    /// expired. `None` in pass-through mode.
+    gate: Option<&'a mut CopyOutGate>,
+    /// The event loop's release map (Phase 6.5.9): this relay keeps
+    /// the entry for a selection it holds pointed at its release
+    /// socketpair end (held on the gate), so the event loop can poke
+    /// it on an `apse arm --out`.
+    release_map: Option<&'a ReleaseMap>,
+}
+
+/// The proxy process's shared configuration: everything
+/// [`event_loop`] and the relays it spawns are built from.
+///
+/// The event loop borrows it; each accepted connection gets a
+/// clone for its relay thread ([`spawn_relay`]), which hands it
+/// (moved) to [`Relay::new`]. The per-connection clone is cheap —
+/// the path is a string copy, the policy is an `Arc`, the
+/// clipboard policy and the copy-out flag are `Copy`, and the
+/// audit/broker/release-map fields are the same values the loop
+/// used to clone argument-by-argument.
+#[derive(Clone)]
+pub struct RelayConfig {
+    /// The tagged listener's path: each relay's upstream
+    /// (compositor-stamped) connection connects here.
+    pub tagged_path: PathBuf,
+    /// The global allowlist (Phase 2): an `Arc` so the loop and
+    /// every relay thread share one clone by refcount.
+    pub policy: Arc<Policy>,
+    /// The clipboard receive-gate policy (Phase 3/5).
+    pub clipboard: ClipboardPolicy,
+    /// The audit identity and sink (Phase 9): every selection event
+    /// the relay observes becomes one record under the `audit` target
+    /// (the host journal in deployment).
+    pub audit: AuditConfig,
+    /// The optional prompt broker (Phase 4): consulted before a
+    /// dropped foreign read is consumed; an approved answer unlocks
+    /// the gate for its intent window.
+    pub broker: Option<BrokerConfig>,
+    /// The copy-out gate (Phase 6.5.9, `--copy-out-gate`): when on,
+    /// every relay gets a gate and a per-relay release socketpair
+    /// (`false` in pass-through mode).
+    pub copy_out_gate: bool,
+    /// The release map (Phase 6.5.9): maps a held selection to the
+    /// poke end of the relay that currently holds it, so an
+    /// `apse arm --out` can release the matching hold. The caller
+    /// creates it, one per proxy process.
+    pub release_map: Option<ReleaseMap>,
+}
+
 impl Relay {
-    #[allow(clippy::too_many_arguments)]
-    fn new(
-        down: UnixStream,
-        up: UnixStream,
-        policy: Arc<Policy>,
-        clipboard: ClipboardPolicy,
-        audit: AuditConfig,
-        broker: Option<BrokerConfig>,
-        gate: Option<CopyOutGate>,
-        release_map: Option<ReleaseMap>,
-    ) -> Self {
+    /// One connection's relay over its two sockets, configured by the
+    /// shared [`RelayConfig`] (moved in; the spawned thread owns it)
+    /// plus the per-connection copy-out gate (`None` in pass-through
+    /// mode).
+    fn new(down: UnixStream, up: UnixStream, cfg: RelayConfig, gate: Option<CopyOutGate>) -> Self {
+        let RelayConfig {
+            policy,
+            clipboard,
+            audit,
+            broker,
+            release_map,
+            ..
+        } = cfg;
         Self {
             down: ProxySocket::new(down),
             up: ProxySocket::new(up),
@@ -986,25 +1070,61 @@ impl Relay {
                 None => return Ok(()),
             };
             let raw = &reassembled[..len];
-            Self::forward(
-                &mut self.tables,
-                &mut self.g,
-                &mut self.clipboard,
-                self.broker.as_ref(),
-                &self.audit,
-                &mut self.probes,
-                self.gate.as_mut(),
-                self.release_map.as_ref(),
-                dir,
-                raw,
-                fds,
-                &self.down,
-                &self.up,
-            )?;
+            let mut ctx = RelayContext {
+                tables: &mut self.tables,
+                globals: &mut self.g,
+                clipboard: &mut self.clipboard,
+                broker: self.broker.as_ref(),
+                audit: &self.audit,
+                probes: &mut self.probes,
+                gate: self.gate.as_mut(),
+                release_map: self.release_map.as_ref(),
+            };
+            ctx.forward(dir, raw, fds, &self.down, &self.up)?;
             reassembled.drain(..len);
         }
     }
 
+    /// Serialize a synthetic `wl_display.error` event addressed to this
+    /// connection's display object.
+    ///
+    /// The shape follows what a real compositor posts for a display-level
+    /// failure — both `libwayland` (`wl_resource_post_error(
+    /// display_resource, WL_DISPLAY_ERROR_*, …)`) and wayland-backend
+    /// (`Client::post_display_error`) emit it from the display object,
+    /// with the `object_id` argument also naming the display:
+    /// `error(object_id, code, message)`.
+    fn display_error(tables: &ObjectTables, code: u32, message: &str) -> Result<Vec<u8>, RelayEnd> {
+        let (opcode, _) = WL_DISPLAY_INTERFACE
+            .events
+            .iter()
+            .enumerate()
+            .find(|(_, d)| d.name == "error")
+            .ok_or_else(|| {
+                RelayEnd::Protocol("no wl_display.error event in the protocol".into())
+            })?;
+        let display_id = tables.display().unwrap_or(1);
+        let msg = Message {
+            sender_id: display_id,
+            opcode: opcode as u16,
+            args: vec![
+                Argument::Object(display_id),
+                Argument::Uint(code),
+                Argument::Str(Some(Box::new(CString::new(message).map_err(|e| {
+                    RelayEnd::Protocol(format!("bad error message: {e}"))
+                })?))),
+            ]
+            .into(),
+        };
+        let mut buf = vec![0u8; 512];
+        let mut fds = Vec::new();
+        let n = wire::write_message(&msg, &mut buf, &mut fds)
+            .map_err(|e| RelayEnd::Protocol(e.to_string()))?;
+        Ok(buf[..n].to_vec())
+    }
+}
+
+impl<'a> RelayContext<'a> {
     /// Parse, validate, bookkeep and — where the policy says to —
     /// intercept one complete message, then relay its original bytes
     /// (with its fds) to the other side.
@@ -1017,19 +1137,8 @@ impl Relay {
     /// clipboard or the primary selection is *held* — audited
     /// `gate=held` and stored, never forwarded — until released or
     /// expired; a `destroy` of a held source expires the hold.
-    // These are the per-message relay's natural parameters; bundling
-    // them into a struct would add indirection for no clarity (a
-    // RelayCtx holding tables/g/clipboard is possible but churny).
-    #[allow(clippy::too_many_arguments)]
     fn forward(
-        tables: &mut ObjectTables,
-        g: &mut GlobalInterceptor,
-        clipboard: &mut ClipboardGate,
-        broker: Option<&BrokerConfig>,
-        audit: &AuditConfig,
-        probes: &mut Vec<SizeProbe>,
-        gate: Option<&mut CopyOutGate>,
-        release_map: Option<&ReleaseMap>,
+        &mut self,
         dir: Dir,
         raw: &[u8],
         src_fds: &mut VecDeque<OwnedFd>,
@@ -1047,7 +1156,8 @@ impl Relay {
         let word2 = u32::from_le_bytes(raw[4..8].try_into().unwrap());
         let opcode = (word2 & 0xFFFF) as u16;
 
-        let sender = tables
+        let sender = self
+            .tables
             .sender_interface(sender_id)
             .map_err(|e: BookkeepingError| RelayEnd::Protocol(e.to_string()))?;
         let desc = match_desc(dir, sender, opcode)?;
@@ -1107,7 +1217,7 @@ impl Relay {
                 desc.name, sender.name
             )));
         }
-        tables
+        self.tables
             .apply(dir, &msg, desc, sender)
             .map_err(|e| RelayEnd::Protocol(e.to_string()))?;
 
@@ -1116,28 +1226,15 @@ impl Relay {
         // (it only reacts to that; everything else is a no-op). It
         // never hides events — the single decision point is the
         // `receive` request below.
-        clipboard.observe(dir, sender, desc, &msg);
+        self.clipboard.observe(dir, sender, desc, &msg);
 
         // ---- Phase 6 + 9: a selection write or clear (the app's
-        if Self::observe_selection_write(
-            dir,
-            sender,
-            desc,
-            &msg,
-            raw,
-            clipboard,
-            broker,
-            audit,
-            gate,
-            release_map,
-        ) {
+        if self.observe_selection_write(dir, sender, desc, &msg, raw) {
             return Ok(());
         }
 
         // ---- Phase 2 + 3 (+ 5): the interceptors. ----
-        let action = Self::intercept(
-            tables, g, clipboard, broker, audit, probes, down, dir, desc, sender, &msg,
-        )?;
+        let action = self.intercept(down, dir, desc, sender, &msg)?;
 
         if matches!(action, ForwardAction::Drop) {
             // `scratch` (any fds belonging to this message) is dropped
@@ -1193,18 +1290,13 @@ impl Relay {
     // to release. A `set` that was *held* is the only write the
     // relay never forwarded, so the source object is still alive
     // (the compositor never learned of it) and can be destroyed.
-    #[allow(clippy::too_many_arguments)]
     fn observe_selection_write(
+        &mut self,
         dir: Dir,
         sender: &Interface,
         desc: &MessageDesc,
         msg: &Message<u32, OwnedFd>,
         raw: &[u8],
-        clipboard: &mut ClipboardGate,
-        broker: Option<&BrokerConfig>,
-        audit: &AuditConfig,
-        mut gate: Option<&mut CopyOutGate>,
-        release_map: Option<&ReleaseMap>,
     ) -> bool {
         if let Some((selection, write)) = ClipboardGate::set_selection(dir, sender, desc, msg) {
             match write {
@@ -1226,38 +1318,39 @@ impl Relay {
                     // The tripwire still fires on the hold. A `drag`
                     // `set` (a `start_drag`) is out of scope and
                     // stays pass-through.
-                    let held =
-                        if let (true, Some(g)) = (!matches!(selection, "drag"), gate.as_mut()) {
-                            let now = Instant::now();
-                            *g.slot_mut(selection).unwrap() = Some(HeldWrite {
-                                raw: raw.to_vec(),
-                                source_id,
-                                expires_at: now + g.ttl,
-                            });
-                            audit.audit(&AuditRecord {
-                                selection,
-                                action: "set",
-                                origin: Some("own"),
-                                mime: None,
-                                gate: Some("held"),
-                                fd_kind: None,
-                                payload_bytes: None,
-                            });
-                            CopyOutGate::note(clipboard, broker, selection);
-                            true
-                        } else {
-                            audit.audit(&AuditRecord {
-                                selection,
-                                action: "set",
-                                origin: Some("own"),
-                                mime: None,
-                                gate: None,
-                                fd_kind: None,
-                                payload_bytes: None,
-                            });
-                            CopyOutGate::note(clipboard, broker, selection);
-                            false
-                        };
+                    let held = if let (true, Some(g)) =
+                        (!matches!(selection, "drag"), self.gate.as_mut())
+                    {
+                        let now = Instant::now();
+                        *g.slot_mut(selection).unwrap() = Some(HeldWrite {
+                            raw: raw.to_vec(),
+                            source_id,
+                            expires_at: now + g.ttl,
+                        });
+                        self.audit.audit(&AuditRecord {
+                            selection,
+                            action: "set",
+                            origin: Some("own"),
+                            mime: None,
+                            gate: Some("held"),
+                            fd_kind: None,
+                            payload_bytes: None,
+                        });
+                        CopyOutGate::note(self.clipboard, self.broker, selection);
+                        true
+                    } else {
+                        self.audit.audit(&AuditRecord {
+                            selection,
+                            action: "set",
+                            origin: Some("own"),
+                            mime: None,
+                            gate: None,
+                            fd_kind: None,
+                            payload_bytes: None,
+                        });
+                        CopyOutGate::note(self.clipboard, self.broker, selection);
+                        false
+                    };
                     if held {
                         // The held write is not forwarded (the
                         // compositor never sees it), so undo the
@@ -1268,8 +1361,8 @@ impl Relay {
                         // point the release map's entry for this
                         // selection at this relay's release end (a
                         // new copy replaces the previous entry).
-                        clipboard.cancel_pending(selection);
-                        if let (Some(map), Some(g)) = (release_map, gate.as_ref()) {
+                        self.clipboard.cancel_pending(selection);
+                        if let (Some(map), Some(g)) = (self.release_map, self.gate.as_ref()) {
                             map.lock()
                                 .unwrap()
                                 .insert(selection, g.release_write.clone());
@@ -1286,11 +1379,11 @@ impl Relay {
                     // so this is the origin of the selection that is
                     // about to be cleared.
                     let origin = if selection == "primary" {
-                        clipboard.primary_selection_origin()
+                        self.clipboard.primary_selection_origin()
                     } else {
-                        clipboard.selection_origin()
+                        self.clipboard.selection_origin()
                     };
-                    audit.audit(&AuditRecord {
+                    self.audit.audit(&AuditRecord {
                         selection,
                         action: "clear",
                         origin: origin.map(|o| o.as_str()),
@@ -1309,14 +1402,14 @@ impl Relay {
                 sender.name,
                 "wl_data_source" | "zwp_primary_selection_source_v1"
             )
-            && let Some(g) = gate.as_mut()
+            && let Some(g) = self.gate.as_mut()
             && let Some(selection) = g.expire_source(msg.sender_id)
         {
             debug!(
                 "{selection} gate: the app destroyed the source of the held write; \
                  the hold is expired"
             );
-            audit.audit(&AuditRecord {
+            self.audit.audit(&AuditRecord {
                 selection,
                 action: "set",
                 origin: Some("own"),
@@ -1330,7 +1423,7 @@ impl Relay {
             // cancelled at the hold (see above); an expiry keeps it
             // cancelled. Drop the release-map entry (guarded on
             // identity, so a newer relay's replace survives).
-            Self::clear_release_map_entry(release_map, &g.release_write, selection);
+            Relay::clear_release_map_entry(self.release_map, &g.release_write, selection);
         }
         false
     }
@@ -1359,14 +1452,8 @@ impl Relay {
     // crashing. An error here (a `receive` fd that is not an
     // in-memory channel, in either policy) fails the connection
     // closed.
-    #[allow(clippy::too_many_arguments)]
     fn intercept(
-        tables: &ObjectTables,
-        g: &mut GlobalInterceptor,
-        clipboard: &mut ClipboardGate,
-        broker: Option<&BrokerConfig>,
-        audit: &AuditConfig,
-        probes: &mut Vec<SizeProbe>,
+        &mut self,
         down: &ProxySocket,
         dir: Dir,
         desc: &MessageDesc,
@@ -1390,7 +1477,8 @@ impl Relay {
             let mime = first_str_arg(msg).unwrap_or_default();
             let recv_fd = first_fd_arg(msg);
 
-            let decision = clipboard
+            let decision = self
+                .clipboard
                 .on_receive(msg, primary)
                 .map_err(RelayEnd::Protocol)?;
 
@@ -1399,7 +1487,7 @@ impl Relay {
             // broker approval (`approved`); a drop is a policy deny,
             // a broker deny, a timeout, or an unreachable broker
             // (`dropped` — fail closed).
-            let (final_action, gate) = match (decision.action, broker) {
+            let (final_action, gate) = match (decision.action, self.broker) {
                 (ForwardAction::Forward, _) => (ForwardAction::Forward, "forward"),
                 // The gate dropped a read of a foreign selection (the
                 // `deny` policy with no active consent window). If a
@@ -1411,7 +1499,7 @@ impl Relay {
                 // (fail closed).
                 (ForwardAction::Drop, Some(broker)) => match broker.ask(selection, &mime) {
                     Ok(AskOutcome::Allow { via }) => {
-                        clipboard.unlock(Instant::now() + broker.window);
+                        self.clipboard.unlock(Instant::now() + broker.window);
                         // Phase 6.5.8: an allow from a consumed arm
                         // is audited `armed`, not `approved` (the
                         // user's gesture was the arm, not a
@@ -1460,12 +1548,12 @@ impl Relay {
                 // The fd was never handed to the compositor: it
                 // stayed empty, which is the truth the record keeps.
                 record.payload_bytes = Some(0);
-                audit.audit(&record);
+                self.audit.audit(&record);
             } else {
                 let measurable = decision.fd_kind == FdKind::Memfd;
                 if let (true, Some(fd)) = (measurable, recv_fd) {
                     match SizeProbe::new(fd, record.clone()) {
-                        Ok(p) => probes.push(p),
+                        Ok(p) => self.probes.push(p),
                         Err(e) => {
                             // A dup failure does not break the relay
                             // (the read still goes through); the
@@ -1473,11 +1561,11 @@ impl Relay {
                             warn!(
                                 "read audit: dup of the receive fd failed ({e}); emitting without a size"
                             );
-                            audit.audit(&record);
+                            self.audit.audit(&record);
                         }
                     }
                 } else {
-                    audit.audit(&record);
+                    self.audit.audit(&record);
                 }
             }
 
@@ -1508,7 +1596,7 @@ impl Relay {
                 // destroyed — the 6.5.5 refinement), so its serves
                 // are labeled `drag`; every other source's stays
                 // `clipboard`.
-                if clipboard.active_drag_source() == Some(msg.sender_id) {
+                if self.clipboard.active_drag_source() == Some(msg.sender_id) {
                     "drag"
                 } else {
                     "clipboard"
@@ -1529,16 +1617,16 @@ impl Relay {
             let measurable = matches!(fd_kind, Some(FdKind::Memfd));
             if let (true, Some(fd)) = (measurable, send_fd) {
                 match SizeProbe::new(fd, record.clone()) {
-                    Ok(p) => probes.push(p),
+                    Ok(p) => self.probes.push(p),
                     Err(e) => {
                         warn!(
                             "serve audit: dup of the send fd failed ({e}); emitting without a size"
                         );
-                        audit.audit(&record);
+                        self.audit.audit(&record);
                     }
                 }
             } else {
-                audit.audit(&record);
+                self.audit.audit(&record);
             }
             ForwardAction::Forward
         } else if sender.name == "wl_registry" {
@@ -1554,11 +1642,11 @@ impl Relay {
                             ));
                         }
                     };
-                    if g.policy.allows(&iface) {
-                        g.shown.insert(name);
+                    if self.globals.policy.allows(&iface) {
+                        self.globals.shown.insert(name);
                         ForwardAction::Forward
                     } else {
-                        g.hidden.insert(name);
+                        self.globals.hidden.insert(name);
                         debug!("hiding global {name} ({iface}) per the allowlist");
                         ForwardAction::Drop
                     }
@@ -1572,7 +1660,7 @@ impl Relay {
                             ));
                         }
                     };
-                    if g.hidden.remove(&name) {
+                    if self.globals.hidden.remove(&name) {
                         // We hid it, so the client never saw the
                         // announcement: the removal is unneeded.
                         debug!("dropping global_remove {name} (the global was hidden)");
@@ -1580,7 +1668,7 @@ impl Relay {
                     } else {
                         // Shown (the client must be told to drop its binding)
                         // or a stray removal the client will ignore.
-                        g.shown.remove(&name);
+                        self.globals.shown.remove(&name);
                         ForwardAction::Forward
                     }
                 }
@@ -1593,13 +1681,14 @@ impl Relay {
                             ));
                         }
                     };
-                    if g.shown.contains(&name) {
+                    if self.globals.shown.contains(&name) {
                         ForwardAction::Forward
                     } else {
                         let what = format!(
                             "apse: bind of global {name} is blocked by the global allowlist"
                         );
-                        let err = Self::display_error(tables, 0 /* invalid_object */, &what)?;
+                        let err =
+                            Relay::display_error(self.tables, 0 /* invalid_object */, &what)?;
                         let n = down.send(&err, &[]).map_err(RelayEnd::Io)?;
                         if n != err.len() {
                             return Err(RelayEnd::Protocol(
@@ -1620,44 +1709,6 @@ impl Relay {
             ForwardAction::Forward
         };
         Ok(action)
-    }
-
-    /// Serialize a synthetic `wl_display.error` event addressed to this
-    /// connection's display object.
-    ///
-    /// The shape follows what a real compositor posts for a display-level
-    /// failure — both `libwayland` (`wl_resource_post_error(
-    /// display_resource, WL_DISPLAY_ERROR_*, …)`) and wayland-backend
-    /// (`Client::post_display_error`) emit it from the display object,
-    /// with the `object_id` argument also naming the display:
-    /// `error(object_id, code, message)`.
-    fn display_error(tables: &ObjectTables, code: u32, message: &str) -> Result<Vec<u8>, RelayEnd> {
-        let (opcode, _) = WL_DISPLAY_INTERFACE
-            .events
-            .iter()
-            .enumerate()
-            .find(|(_, d)| d.name == "error")
-            .ok_or_else(|| {
-                RelayEnd::Protocol("no wl_display.error event in the protocol".into())
-            })?;
-        let display_id = tables.display().unwrap_or(1);
-        let msg = Message {
-            sender_id: display_id,
-            opcode: opcode as u16,
-            args: vec![
-                Argument::Object(display_id),
-                Argument::Uint(code),
-                Argument::Str(Some(Box::new(CString::new(message).map_err(|e| {
-                    RelayEnd::Protocol(format!("bad error message: {e}"))
-                })?))),
-            ]
-            .into(),
-        };
-        let mut buf = vec![0u8; 512];
-        let mut fds = Vec::new();
-        let n = wire::write_message(&msg, &mut buf, &mut fds)
-            .map_err(|e| RelayEnd::Protocol(e.to_string()))?;
-        Ok(buf[..n].to_vec())
     }
 }
 
@@ -1890,17 +1941,13 @@ pub fn bind_listener(path: &Path) -> io::Result<UnixListener> {
 /// The tagged connection is the one the compositor stamps with the
 /// security context; the app's own connection (on the public socket)
 /// carries none.
-#[allow(clippy::too_many_arguments)]
-fn spawn_relay(
-    app: UnixStream,
-    tagged_path: &Path,
-    policy: Arc<Policy>,
-    clipboard: ClipboardPolicy,
-    audit: AuditConfig,
-    broker: Option<BrokerConfig>,
-    copy_out_gate: bool,
-    release_map: Option<ReleaseMap>,
-) -> io::Result<()> {
+fn spawn_relay(app: UnixStream, cfg: &RelayConfig) -> io::Result<()> {
+    // The per-connection clone (the loop keeps its own): cheap — the
+    // policy is an `Arc`, and the rest is the same payload the loop
+    // used to pass argument-by-argument.
+    let cfg = cfg.clone();
+    let tagged_path = &cfg.tagged_path;
+    let copy_out_gate = cfg.copy_out_gate;
     // The copy-out gate's release channel: one socketpair per relay.
     // The relay keeps `signal` (it receives the poke and sends the
     // reply); the event loop's release map holds `release_write` (it
@@ -1923,8 +1970,7 @@ fn spawn_relay(
             // Block the signalfd-bound mask so SIGTERM/SIGINT/SIGHUP
             // reach the main thread's signalfd, not this thread.
             let _ = crate::fds::signal_mask().thread_block();
-            let mut relay =
-                Relay::new(app, up, policy, clipboard, audit, broker, gate, release_map);
+            let mut relay = Relay::new(app, up, cfg, gate);
             let end = relay.run();
             // Teardown: if this relay is still holding a write, clear
             // its release-map entries so the event loop does not poke
@@ -1961,20 +2007,12 @@ fn spawn_relay(
 /// creates it, one per proxy process) maps a held selection to the
 /// poke end of the relay that currently holds it, so an `arm --out`
 /// can release the matching hold.
-#[allow(clippy::too_many_arguments)]
 pub fn event_loop(
     public: &UnixListener,
-    tagged_path: &Path,
-    policy: &Policy,
-    clipboard: ClipboardPolicy,
-    audit: AuditConfig,
-    broker: Option<BrokerConfig>,
-    copy_out_gate: bool,
-    release_map: Option<ReleaseMap>,
+    cfg: &RelayConfig,
     arm_listener: Option<&UnixListener>,
     stop: Option<Arc<AtomicBool>>,
 ) -> io::Result<LoopEnd> {
-    let policy = Arc::new(policy.clone());
     let sigfd = match stop {
         None => Some(crate::fds::setup_signalfd()?),
         Some(_) => None,
@@ -2017,7 +2055,7 @@ pub fn event_loop(
             } else if let Some(al) = arm_listener.as_ref().filter(|_| idx + 1 == polls.len()) {
                 match al.accept() {
                     Ok((stream, _)) => {
-                        if let Err(e) = handle_arm_request(stream, release_map.as_ref()) {
+                        if let Err(e) = handle_arm_request(stream, cfg.release_map.as_ref()) {
                             warn!("arm socket: {e}");
                         }
                     }
@@ -2027,16 +2065,7 @@ pub fn event_loop(
             } else {
                 match public.accept() {
                     Ok((stream, _)) => {
-                        if let Err(e) = spawn_relay(
-                            stream,
-                            tagged_path,
-                            policy.clone(),
-                            clipboard,
-                            audit.clone(),
-                            broker.clone(),
-                            copy_out_gate,
-                            release_map.clone(),
-                        ) {
+                        if let Err(e) = spawn_relay(stream, cfg) {
                             warn!("dropping app connection: {e}");
                         }
                     }

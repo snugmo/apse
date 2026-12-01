@@ -25,6 +25,7 @@ use env_logger::Env;
 use log::{Level, info, log_enabled};
 use std::io::Write as _;
 use std::path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::cli::{
@@ -424,13 +425,17 @@ fn run_proxy(args: &WaylandArgs) -> Result<()> {
     };
     match apse::proxy::event_loop(
         &public,
-        &tagged_path,
-        &policy,
-        clipboard,
-        audit,
-        broker,
-        copy_out_gate,
-        release_map,
+        &apse::proxy::RelayConfig {
+            tagged_path: tagged_path.clone(),
+            // One full clone here (what the loop used to do); every
+            // relay the loop spawns then shares it by refcount.
+            policy: Arc::new(policy.clone()),
+            clipboard,
+            audit,
+            broker,
+            copy_out_gate,
+            release_map,
+        },
         arm_listener.as_ref(),
         None,
     )? {

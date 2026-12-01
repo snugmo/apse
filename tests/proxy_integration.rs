@@ -671,13 +671,15 @@ fn relay_passes_messages_and_fds() {
         .spawn(move || {
             let _ = apse::proxy::event_loop(
                 &public,
-                &tagged_for_proxy,
-                &apse::proxy::Policy::all(),
-                apse::proxy::ClipboardPolicy::Allow,
-                apse::proxy::AuditConfig::default(),
-                None,
-                false,
-                None,
+                &apse::proxy::RelayConfig {
+                    tagged_path: tagged_for_proxy.clone(),
+                    policy: Arc::new(apse::proxy::Policy::all()),
+                    clipboard: apse::proxy::ClipboardPolicy::Allow,
+                    audit: apse::proxy::AuditConfig::default(),
+                    broker: None,
+                    copy_out_gate: false,
+                    release_map: None,
+                },
                 None,
                 Some(stop_proxy),
             );
@@ -739,13 +741,15 @@ fn allowlist_hides_globals_and_rejects_their_binds() {
         .spawn(move || {
             let _ = apse::proxy::event_loop(
                 &public,
-                &tagged_for_proxy,
-                &apse::proxy::Policy::from_csv("wl_compositor"),
-                apse::proxy::ClipboardPolicy::Allow,
-                apse::proxy::AuditConfig::default(),
-                None,
-                false,
-                None,
+                &apse::proxy::RelayConfig {
+                    tagged_path: tagged_for_proxy.clone(),
+                    policy: Arc::new(apse::proxy::Policy::from_csv("wl_compositor")),
+                    clipboard: apse::proxy::ClipboardPolicy::Allow,
+                    audit: apse::proxy::AuditConfig::default(),
+                    broker: None,
+                    copy_out_gate: false,
+                    release_map: None,
+                },
                 None,
                 Some(stop_proxy),
             );
@@ -1429,13 +1433,15 @@ fn run_clipboard_session(
         .spawn(move || {
             let _ = apse::proxy::event_loop(
                 &public,
-                &tagged_for_proxy,
-                &apse::proxy::Policy::all(),
-                policy,
-                audit,
-                None,
-                false,
-                None,
+                &apse::proxy::RelayConfig {
+                    tagged_path: tagged_for_proxy.clone(),
+                    policy: Arc::new(apse::proxy::Policy::all()),
+                    clipboard: policy,
+                    audit,
+                    broker: None,
+                    copy_out_gate: false,
+                    release_map: None,
+                },
                 None,
                 Some(stop_proxy),
             );
@@ -1703,13 +1709,15 @@ fn spawn_gate_session(audit: apse::proxy::AuditConfig) -> GateWorld {
         .spawn(move || {
             apse::proxy::event_loop(
                 &public,
-                &tagged_for_proxy,
-                &apse::proxy::Policy::all(),
-                apse::proxy::ClipboardPolicy::Deny,
-                audit,
-                None,
-                true,
-                Some(release_map),
+                &apse::proxy::RelayConfig {
+                    tagged_path: tagged_for_proxy.clone(),
+                    policy: Arc::new(apse::proxy::Policy::all()),
+                    clipboard: apse::proxy::ClipboardPolicy::Deny,
+                    audit,
+                    broker: None,
+                    copy_out_gate: true,
+                    release_map: Some(release_map),
+                },
                 Some(&arm_listener),
                 Some(stop_proxy),
             )
@@ -2843,13 +2851,15 @@ fn run_drag_session(audit: apse::proxy::AuditConfig) {
         .spawn(move || {
             let _ = apse::proxy::event_loop(
                 &public,
-                &tagged_for_proxy,
-                &apse::proxy::Policy::all(),
-                apse::proxy::ClipboardPolicy::Allow,
-                audit,
-                None,
-                false,
-                None,
+                &apse::proxy::RelayConfig {
+                    tagged_path: tagged_for_proxy.clone(),
+                    policy: Arc::new(apse::proxy::Policy::all()),
+                    clipboard: apse::proxy::ClipboardPolicy::Allow,
+                    audit,
+                    broker: None,
+                    copy_out_gate: false,
+                    release_map: None,
+                },
                 None,
                 Some(stop_proxy),
             );
@@ -3358,13 +3368,15 @@ fn two_fd_messages_in_one_datagram_keep_their_fds() {
         .spawn(move || {
             let _ = apse::proxy::event_loop(
                 &public,
-                &tagged_for_proxy,
-                &apse::proxy::Policy::all(),
-                apse::proxy::ClipboardPolicy::Allow,
-                apse::proxy::AuditConfig::default(),
-                None,
-                false,
-                None,
+                &apse::proxy::RelayConfig {
+                    tagged_path: tagged_for_proxy.clone(),
+                    policy: Arc::new(apse::proxy::Policy::all()),
+                    clipboard: apse::proxy::ClipboardPolicy::Allow,
+                    audit: apse::proxy::AuditConfig::default(),
+                    broker: None,
+                    copy_out_gate: false,
+                    release_map: None,
+                },
                 None,
                 Some(stop_proxy),
             );
@@ -3890,13 +3902,15 @@ fn run_primary_session(policy: apse::proxy::ClipboardPolicy) {
         .spawn(move || {
             let _ = apse::proxy::event_loop(
                 &public,
-                &tagged_for_proxy,
-                &apse::proxy::Policy::all(),
-                policy,
-                apse::proxy::AuditConfig::default(),
-                None,
-                false,
-                None,
+                &apse::proxy::RelayConfig {
+                    tagged_path: tagged_for_proxy.clone(),
+                    policy: Arc::new(apse::proxy::Policy::all()),
+                    clipboard: policy,
+                    audit: apse::proxy::AuditConfig::default(),
+                    broker: None,
+                    copy_out_gate: false,
+                    release_map: None,
+                },
                 None,
                 Some(stop_proxy),
             );
@@ -4041,13 +4055,15 @@ fn run_broker_session(
             };
             let _ = apse::proxy::event_loop(
                 &public,
-                &tagged_for_proxy,
-                &apse::proxy::Policy::all(),
-                apse::proxy::ClipboardPolicy::Deny,
-                audit,
-                Some(broker_cfg),
-                false,
-                None,
+                &apse::proxy::RelayConfig {
+                    tagged_path: tagged_for_proxy.clone(),
+                    policy: Arc::new(apse::proxy::Policy::all()),
+                    clipboard: apse::proxy::ClipboardPolicy::Deny,
+                    audit,
+                    broker: Some(broker_cfg),
+                    copy_out_gate: false,
+                    release_map: None,
+                },
                 None,
                 Some(stop_proxy),
             );
@@ -4413,13 +4429,15 @@ fn run_copy_out_session(broker_reachable: bool) {
             };
             let _ = apse::proxy::event_loop(
                 &public,
-                &tagged_for_proxy,
-                &apse::proxy::Policy::all(),
-                apse::proxy::ClipboardPolicy::Allow,
-                apse::proxy::AuditConfig::default(),
-                Some(broker_cfg),
-                false,
-                None,
+                &apse::proxy::RelayConfig {
+                    tagged_path: tagged_for_proxy.clone(),
+                    policy: Arc::new(apse::proxy::Policy::all()),
+                    clipboard: apse::proxy::ClipboardPolicy::Allow,
+                    audit: apse::proxy::AuditConfig::default(),
+                    broker: Some(broker_cfg),
+                    copy_out_gate: false,
+                    release_map: None,
+                },
                 None,
                 Some(stop_proxy),
             );
@@ -4651,13 +4669,15 @@ fn run_copy_out_burst_session(broker_reachable: bool) {
             };
             let _ = apse::proxy::event_loop(
                 &public,
-                &tagged_for_proxy,
-                &apse::proxy::Policy::all(),
-                apse::proxy::ClipboardPolicy::Allow,
-                apse::proxy::AuditConfig::default(),
-                Some(broker_cfg),
-                false,
-                None,
+                &apse::proxy::RelayConfig {
+                    tagged_path: tagged_for_proxy.clone(),
+                    policy: Arc::new(apse::proxy::Policy::all()),
+                    clipboard: apse::proxy::ClipboardPolicy::Allow,
+                    audit: apse::proxy::AuditConfig::default(),
+                    broker: Some(broker_cfg),
+                    copy_out_gate: false,
+                    release_map: None,
+                },
                 None,
                 Some(stop_proxy),
             );
