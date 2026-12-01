@@ -683,8 +683,8 @@ struct RelayContext<'a> {
 /// [`event_loop`] and the relays it spawns are built from.
 ///
 /// The event loop borrows it; each accepted connection gets a
-/// clone for its relay thread ([`spawn_relay`]), which hands it
-/// (moved) to [`Relay::new`]. The per-connection clone is cheap —
+/// clone for its relay thread (`spawn_relay`), which hands it
+/// (moved) to `Relay::new`. The per-connection clone is cheap —
 /// the path is a string copy, the policy is an `Arc`, the
 /// clipboard policy and the copy-out flag are `Copy`, and the
 /// audit/broker/release-map fields are the same values the loop
