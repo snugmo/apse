@@ -47,7 +47,7 @@ pub fn prepare_bind_path<P: AsRef<Path>>(path: P) -> io::Result<()> {
                     "{path:?} is served by a live process (connect succeeded); \
                      stop that process first (a previous apse still running, or a \
                      name collision with a socket owned by another service, e.g. \
-                     the compositor's own?)"
+                     the compositor's own wayland-1)"
                 ),
             )),
             Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
