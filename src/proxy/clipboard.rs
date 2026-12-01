@@ -419,6 +419,25 @@ impl ClipboardGate {
         desc: &MessageDesc,
         msg: &Message<u32, OwnedFd>,
     ) {
+        // The sender's protocol family selects which echo sequence is
+        // observed; the two arms share the attribution state (own_offers,
+        // pending, …) but are tracked on separate fields.
+        if sender.name.starts_with("zwp_primary_selection") {
+            self.observe_primary(dir, sender, desc, msg);
+        } else {
+            self.observe_clipboard(dir, sender, desc, msg);
+        }
+    }
+
+    /// Observe the stable clipboard protocol (the `wl_data_*`
+    /// family): the origin proof on its own echo sequence.
+    fn observe_clipboard(
+        &mut self,
+        dir: Dir,
+        sender: &Interface,
+        desc: &MessageDesc,
+        msg: &Message<u32, OwnedFd>,
+    ) {
         match (dir, sender.name, desc.name) {
             (Dir::ClientToServer, "wl_data_device_manager", "create_data_source") => {
                 if let Some(Argument::NewId(id)) = msg.args.first()
@@ -525,10 +544,22 @@ impl ClipboardGate {
             (Dir::ClientToServer, "wl_data_offer", "destroy") => {
                 self.own_offers.remove(&msg.sender_id);
             }
-            // ---- Phase 5: the primary-selection protocol
-            // (wp_primary_selection_unstable_v1, the zwp_* family).
-            // Structurally the same origin proof, on its own
-            // echo sequence.
+            _ => {}
+        }
+    }
+
+    // ---- Phase 5: the primary-selection protocol
+    // (wp_primary_selection_unstable_v1, the zwp_* family).
+    // Structurally the same origin proof, on its own
+    // echo sequence.
+    fn observe_primary(
+        &mut self,
+        dir: Dir,
+        sender: &Interface,
+        desc: &MessageDesc,
+        msg: &Message<u32, OwnedFd>,
+    ) {
+        match (dir, sender.name, desc.name) {
             (Dir::ClientToServer, "zwp_primary_selection_device_manager_v1", "create_source") => {
                 if let Some(Argument::NewId(id)) = msg.args.first()
                     && *id != 0
