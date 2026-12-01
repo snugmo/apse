@@ -1028,7 +1028,7 @@ impl Relay {
         broker: Option<&BrokerConfig>,
         audit: &AuditConfig,
         probes: &mut Vec<SizeProbe>,
-        mut gate: Option<&mut CopyOutGate>,
+        gate: Option<&mut CopyOutGate>,
         release_map: Option<&ReleaseMap>,
         dir: Dir,
         raw: &[u8],
@@ -1119,29 +1119,94 @@ impl Relay {
         clipboard.observe(dir, sender, desc, &msg);
 
         // ---- Phase 6 + 9: a selection write or clear (the app's
-        // `set_selection`). ----
-        // A client `set_selection` with a non-NULL source is the app
-        // placing data on that selection — the one direction that
-        // moves data *out* of the sandbox (the read-gate below covers
-        // the reverse); a NULL source clears it. No interceptor
-        // touches `set_selection`: the request is always forwarded.
-        // But two things happen here:
-        //
-        // * Phase 9: one audit record per event (`set` or `clear`).
-        //   The `set` records the *declaration* — the data itself is
-        //   served later, per mime, as the `serve` records (a `send`
-        //   event on the app's source objects), which is where the
-        //   payload size is measured. A `set` is always `own` (the
-        //   source is one this client created).
-        // * Phase 6: a copy-out *notification* (fire-and-forget) for a
-        //   `set` only — a `clear` places nothing, so there is nothing
-        //   to warn about. Fail-open: a missing/unreachable broker
-        //   only loses the notice; the write is forwarded regardless.
-        //   Rate-limited (Phase 6 follow-up): the gate fires at most
-        //   one per selection per window (one second by default) — a
-        //   rapid copier's burst of writes collapses to that; the
-        //   audit record above still lands for every write.
-        if let Some((selection, write)) = ClipboardGate::set_selection(dir, sender, desc, &msg) {
+        if Self::observe_selection_write(
+            dir,
+            sender,
+            desc,
+            &msg,
+            raw,
+            clipboard,
+            broker,
+            audit,
+            gate,
+            release_map,
+        ) {
+            return Ok(());
+        }
+
+        // ---- Phase 2 + 3 (+ 5): the interceptors. ----
+        let action = Self::intercept(
+            tables, g, clipboard, broker, audit, probes, down, dir, desc, sender, &msg,
+        )?;
+
+        if matches!(action, ForwardAction::Drop) {
+            // `scratch` (any fds belonging to this message) is dropped
+            // with it here; nothing is forwarded to the peer.
+            return Ok(());
+        }
+
+        let mut out_fds = Vec::with_capacity(msg.args.len());
+        for a in &msg.args {
+            if let Argument::Fd(f) = a {
+                out_fds.push(f.try_clone().map_err(RelayEnd::Io)?);
+            }
+        }
+        let n = dst.send(raw, &out_fds).map_err(RelayEnd::Io)?;
+        if n != raw.len() {
+            return Err(RelayEnd::Protocol(format!(
+                "partial send of '{}' ({} of {} bytes)",
+                desc.name,
+                n,
+                raw.len()
+            )));
+        }
+        Ok(())
+    }
+
+    // ---- Phase 6 + 9: a selection write or clear (the app's
+    // `set_selection`). ----
+    // A client `set_selection` with a non-NULL source is the app
+    // placing data on that selection — the one direction that
+    // moves data *out* of the sandbox (the read-gate below covers
+    // the reverse); a NULL source clears it. No interceptor
+    // touches `set_selection`: the request is always forwarded.
+    // But two things happen here:
+    //
+    // * Phase 9: one audit record per event (`set` or `clear`).
+    //   The `set` records the *declaration* — the data itself is
+    //   served later, per mime, as the `serve` records (a `send`
+    //   event on the app's source objects), which is where the
+    //   payload size is measured. A `set` is always `own` (the
+    //   source is one this client created).
+    // * Phase 6: a copy-out *notification* (fire-and-forget) for a
+    //   `set` only — a `clear` places nothing, so there is nothing
+    //   to warn about. Fail-open: a missing/unreachable broker
+    //   only loses the notice; the write is forwarded regardless.
+    //   Rate-limited (Phase 6 follow-up): the gate fires at most
+    //   one per selection per window (one second by default) — a
+    //   rapid copier's burst of writes collapses to that; the
+    //   audit record above still lands for every write.
+    // Phase 6.5.9: the app destroying the source of a held write
+    // (a `wl_data_source.destroy` or a
+    // `zwp_primary_selection_source_v1.destroy`) expires it —
+    // the data the hold names is gone, so there is nothing left
+    // to release. A `set` that was *held* is the only write the
+    // relay never forwarded, so the source object is still alive
+    // (the compositor never learned of it) and can be destroyed.
+    #[allow(clippy::too_many_arguments)]
+    fn observe_selection_write(
+        dir: Dir,
+        sender: &Interface,
+        desc: &MessageDesc,
+        msg: &Message<u32, OwnedFd>,
+        raw: &[u8],
+        clipboard: &mut ClipboardGate,
+        broker: Option<&BrokerConfig>,
+        audit: &AuditConfig,
+        mut gate: Option<&mut CopyOutGate>,
+        release_map: Option<&ReleaseMap>,
+    ) -> bool {
+        if let Some((selection, write)) = ClipboardGate::set_selection(dir, sender, desc, msg) {
             match write {
                 SelectionWrite::Set => {
                     // The app's source the selection is set to (the
@@ -1209,7 +1274,7 @@ impl Relay {
                                 .unwrap()
                                 .insert(selection, g.release_write.clone());
                         }
-                        return Ok(());
+                        return true;
                     }
                 }
                 SelectionWrite::Clear => {
@@ -1237,13 +1302,7 @@ impl Relay {
                 }
             }
         }
-        // Phase 6.5.9: the app destroying the source of a held write
-        // (a `wl_data_source.destroy` or a
-        // `zwp_primary_selection_source_v1.destroy`) expires it —
-        // the data the hold names is gone, so there is nothing left
-        // to release. A `set` that was *held* is the only write the
-        // relay never forwarded, so the source object is still alive
-        // (the compositor never learned of it) and can be destroyed.
+
         if dir == Dir::ClientToServer
             && desc.name == "destroy"
             && matches!(
@@ -1273,31 +1332,47 @@ impl Relay {
             // identity, so a newer relay's replace survives).
             Self::clear_release_map_entry(release_map, &g.release_write, selection);
         }
+        false
+    }
 
-        // ---- Phase 2 + 3 (+ 5): the interceptors. ----
-        // Only `wl_registry` and the `receive` requests of the two
-        // selection protocols (`wl_data_offer`, and
-        // `zwp_primary_selection_offer_v1` since Phase 5) are
-        // decided on; everything else is a straight pass-through.
-        //
-        // Phase 2, the global allowlist: a hidden global is never
-        // announced to the client, so the only way it could be
-        // reached is a `bind` of a name the client was never shown —
-        // the proxy rejects that with a fatal `invalid_object` error
-        // instead of letting the compositor create the object by name.
-        //
-        // Phase 3, the clipboard receive-gate: a `receive` (client →
-        // server) is the only request that hands a client-created fd
-        // to the selection owner for the owner to write into. Under
-        // `deny` the request is forwarded only when the data it reads
-        // is provably the app's own (a read-back of the selection or
-        // drag the app itself set); otherwise it is consumed silently
-        // — the compositor never serves it, the app's fd (an
-        // in-memory channel, see the fd sanity check) stays empty,
-        // and the app sees an empty clipboard read instead of
-        // crashing. An error here (a `receive` fd that is not an
-        // in-memory channel, in either policy) fails the connection
-        // closed.
+    // ---- Phase 2 + 3 (+ 5): the interceptors. ----
+    // Only `wl_registry` and the `receive` requests of the two
+    // selection protocols (`wl_data_offer`, and
+    // `zwp_primary_selection_offer_v1` since Phase 5) are
+    // decided on; everything else is a straight pass-through.
+    //
+    // Phase 2, the global allowlist: a hidden global is never
+    // announced to the client, so the only way it could be
+    // reached is a `bind` of a name the client was never shown —
+    // the proxy rejects that with a fatal `invalid_object` error
+    // instead of letting the compositor create the object by name.
+    //
+    // Phase 3, the clipboard receive-gate: a `receive` (client →
+    // server) is the only request that hands a client-created fd
+    // to the selection owner for the owner to write into. Under
+    // `deny` the request is forwarded only when the data it reads
+    // is provably the app's own (a read-back of the selection or
+    // drag the app itself set); otherwise it is consumed silently
+    // — the compositor never serves it, the app's fd (an
+    // in-memory channel, see the fd sanity check) stays empty,
+    // and the app sees an empty clipboard read instead of
+    // crashing. An error here (a `receive` fd that is not an
+    // in-memory channel, in either policy) fails the connection
+    // closed.
+    #[allow(clippy::too_many_arguments)]
+    fn intercept(
+        tables: &ObjectTables,
+        g: &mut GlobalInterceptor,
+        clipboard: &mut ClipboardGate,
+        broker: Option<&BrokerConfig>,
+        audit: &AuditConfig,
+        probes: &mut Vec<SizeProbe>,
+        down: &ProxySocket,
+        dir: Dir,
+        desc: &MessageDesc,
+        sender: &Interface,
+        msg: &Message<u32, OwnedFd>,
+    ) -> Result<ForwardAction, RelayEnd> {
         let action = if dir == Dir::ClientToServer
             && desc.name == "receive"
             && matches!(
@@ -1312,11 +1387,11 @@ impl Relay {
             // The request is `receive(mime, fd)`: the mime names the
             // data, the fd is the app's in-memory channel the
             // selection owner will fill.
-            let mime = first_str_arg(&msg).unwrap_or_default();
-            let recv_fd = first_fd_arg(&msg);
+            let mime = first_str_arg(msg).unwrap_or_default();
+            let recv_fd = first_fd_arg(msg);
 
             let decision = clipboard
-                .on_receive(&msg, primary)
+                .on_receive(msg, primary)
                 .map_err(RelayEnd::Protocol)?;
 
             // The gate's decision as the audit spells it. A forward
@@ -1439,8 +1514,8 @@ impl Relay {
                     "clipboard"
                 }
             };
-            let mime = first_str_arg(&msg).unwrap_or_default();
-            let send_fd = first_fd_arg(&msg);
+            let mime = first_str_arg(msg).unwrap_or_default();
+            let send_fd = first_fd_arg(msg);
             let fd_kind: Option<FdKind> = send_fd.and_then(fd_class);
             let record = AuditRecord {
                 selection,
@@ -1544,29 +1619,7 @@ impl Relay {
         } else {
             ForwardAction::Forward
         };
-
-        if matches!(action, ForwardAction::Drop) {
-            // `scratch` (any fds belonging to this message) is dropped
-            // with it here; nothing is forwarded to the peer.
-            return Ok(());
-        }
-
-        let mut out_fds = Vec::with_capacity(msg.args.len());
-        for a in &msg.args {
-            if let Argument::Fd(f) = a {
-                out_fds.push(f.try_clone().map_err(RelayEnd::Io)?);
-            }
-        }
-        let n = dst.send(raw, &out_fds).map_err(RelayEnd::Io)?;
-        if n != raw.len() {
-            return Err(RelayEnd::Protocol(format!(
-                "partial send of '{}' ({} of {} bytes)",
-                desc.name,
-                n,
-                raw.len()
-            )));
-        }
-        Ok(())
+        Ok(action)
     }
 
     /// Serialize a synthetic `wl_display.error` event addressed to this
