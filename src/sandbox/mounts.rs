@@ -528,12 +528,42 @@ fn write_etc_files(base: &str, hostname: &str) -> Result<()> {
 /// unshared *before* the ro-bind, which makes cgroup2 read-only —
 /// decision #12) and before the second fork.
 pub(crate) fn build_rootfs(cfg: &SandboxConfig) -> Result<()> {
-    let prof = &cfg.profile;
     let uid = nix::unistd::getuid().as_raw();
     let home = std::env::var("HOME").context("HOME is required for the XDG rw-binds")?;
+    let scratch = rootfs_scratch_dir(cfg);
     let host_runtime = instance_runtime_dir(cfg);
+    let state_root = app_state_dir(cfg)?;
     let inst_name = namespaces::cgroup_name_for(&cfg.app_id, &cfg.instance_id);
 
+    // 1) Scratch: carry out of the tree what must survive the masks.
+    scratch_and_carry(cfg, &scratch, &host_runtime, &state_root)?;
+    // 2) A new layer over the whole tree (one-shot recursive
+    self_bind_root()?;
+    // 3) /dev: a fresh tmpfs with the standard nodes (bound, so they
+    rebuild_dev(&scratch, cfg.gpu)?;
+    // 4) /sys: a fresh tmpfs with binds of the subpaths. The sysfs
+    rebuild_sys(&scratch)?;
+    // 5) /run: a fresh tmpfs with **only** the per-instance dir. The
+    rebuild_run(&scratch, uid, &inst_name)?;
+    // 6) /tmp: a fresh tmpfs sized by the profile.
+    rebuild_tmp(&cfg.profile)?;
+    // 7) The app's home and XDG dirs (decision #43): the
+    bind_home_xdg(&scratch, &home, &cfg.profile)?;
+    // 7.5) The per-instance /etc files (task 8.10): the generated
+    bind_etc(uid, &inst_name)?;
+    // 8) Masks: empty tmpfs over the paths the app must not see
+    mask_paths(&home, &cfg.profile)?;
+    // 9) The assembled root becomes the process root.
+    chroot("/")?;
+    Ok(())
+}
+
+fn scratch_and_carry(
+    cfg: &SandboxConfig,
+    scratch: &str,
+    host_runtime: &str,
+    state_root: &str,
+) -> Result<()> {
     // 1) Scratch: carry out of the tree what must survive the masks.
     //    It lives on `/var/tmp` — a plain rootfs directory outside
     //    `/dev`, `/sys`, `/run` and `/tmp`, the four trees this
@@ -544,7 +574,6 @@ pub(crate) fn build_rootfs(cfg: &SandboxConfig) -> Result<()> {
     //    dir would be unresolvable after the mask). Not being in the
     //    capability set, the Landlock floor keeps the app out of it;
     //    `S` removes it on exit.
-    let scratch = rootfs_scratch_dir(cfg);
     for d in [
         format!("{scratch}/dev"),
         format!("{scratch}/sys/devices"),
@@ -557,7 +586,7 @@ pub(crate) fn build_rootfs(cfg: &SandboxConfig) -> Result<()> {
     // Other users must not walk the scratch on the host: it carries
     // the per-instance runtime dir (the home of the tagged Wayland
     // socket).
-    std::fs::set_permissions(&scratch, std::fs::Permissions::from_mode(0o700))
+    std::fs::set_permissions(scratch, std::fs::Permissions::from_mode(0o700))
         .with_context(|| format!("setting the mode of {scratch}"))?;
     for n in DEV_NODES {
         let src = format!("/dev/{n}");
@@ -590,7 +619,7 @@ pub(crate) fn build_rootfs(cfg: &SandboxConfig) -> Result<()> {
     // would silently hit the fresh tmpfs's empty stand-in directory
     // (a self-bind no-op that never crosses to the host).
     mount(
-        &host_runtime,
+        host_runtime,
         &format!("{scratch}/runtime"),
         "none",
         libc::MS_BIND,
@@ -607,7 +636,7 @@ pub(crate) fn build_rootfs(cfg: &SandboxConfig) -> Result<()> {
     // mounted in step 5), so the `host_runtime` path resolves to
     // the real per-instance dir.
     let hostname = namespaces::hostname_for(&cfg.app_id, &cfg.instance_id);
-    write_etc_files(&host_runtime, &hostname).context("generating the per-instance /etc files")?;
+    write_etc_files(host_runtime, &hostname).context("generating the per-instance /etc files")?;
     // The per-app state tree (decision #43), carried the same way:
     // its host path sits under the real home (the default
     // `XDG_STATE_HOME` is `$HOME/.local/state`), which step 7
@@ -615,22 +644,27 @@ pub(crate) fn build_rootfs(cfg: &SandboxConfig) -> Result<()> {
     // that bind would hit the private copy and could never reach
     // back to the host tree. (The runtime-dir carry is the same
     // trap one level up, decision #28.)
-    let state_root = app_state_dir(cfg)?;
     mount(
-        &state_root,
+        state_root,
         &format!("{scratch}/state"),
         "none",
         libc::MS_BIND,
         "",
     )
     .with_context(|| format!("carrying the per-app state tree {state_root}"))?;
+    Ok(())
+}
 
+fn self_bind_root() -> Result<()> {
     // 2) A new layer over the whole tree (one-shot recursive
     //    self-bind — verified unprivileged on 7.2.11). Not ro:
     //    `MS_RDONLY` is silently dropped on a bind of a foreign
     //    superblock on this kernel (decision #21).
     mount("/", "/", "none", libc::MS_BIND | libc::MS_REC, "")?;
+    Ok(())
+}
 
+fn rebuild_dev(scratch: &str, gpu: bool) -> Result<()> {
     // 3) /dev: a fresh tmpfs with the standard nodes (bound, so they
     //    keep their genfs labels), a fresh devpts instance (isolated
     //    from the host's pts) and a fresh /dev/shm.
@@ -672,10 +706,13 @@ pub(crate) fn build_rootfs(cfg: &SandboxConfig) -> Result<()> {
     // `tmpfs_t` grants (dir + file) already cover; no new policy.
     std::fs::create_dir("/dev/shm").context("creating /dev/shm")?;
     mount("none", "/dev/shm", "tmpfs", 0, "mode=1777")?;
-    if cfg.gpu {
+    if gpu {
         build_gpu()?;
     }
+    Ok(())
+}
 
+fn rebuild_sys(scratch: &str) -> Result<()> {
     // 4) /sys: a fresh tmpfs with binds of the subpaths. The sysfs
     //    mount root itself cannot be bound unprivileged (decision
     //    #18), and `devices/` + `class/` are all the app needs
@@ -702,7 +739,10 @@ pub(crate) fn build_rootfs(cfg: &SandboxConfig) -> Result<()> {
         libc::MS_BIND,
         "",
     )?;
+    Ok(())
+}
 
+fn rebuild_run(scratch: &str, uid: u32, inst_name: &str) -> Result<()> {
     // 5) /run: a fresh tmpfs with **only** the per-instance dir. The
     //    host's Wayland sockets sit directly under $XDG_RUNTIME_DIR
     //    and are deliberately invisible here — the app may reach only
@@ -726,7 +766,10 @@ pub(crate) fn build_rootfs(cfg: &SandboxConfig) -> Result<()> {
         libc::MS_BIND,
         "",
     )?;
+    Ok(())
+}
 
+fn rebuild_tmp(prof: &crate::profile::Profile) -> Result<()> {
     // 6) /tmp: a fresh tmpfs sized by the profile.
     let data = if prof.tmp_size_mib == 0 {
         "mode=1777".to_string()
@@ -734,7 +777,10 @@ pub(crate) fn build_rootfs(cfg: &SandboxConfig) -> Result<()> {
         format!("mode=1777,size={mib}M", mib = prof.tmp_size_mib)
     };
     mount("none", "/tmp", "tmpfs", 0, &data)?;
+    Ok(())
+}
 
+fn bind_home_xdg(scratch: &str, home: &str, prof: &crate::profile::Profile) -> Result<()> {
     // 7) The app's home and XDG dirs (decision #43): the
     //    per-app state tree (carried into the scratch in step 1) is
     //    bound over the standard locations — the app's `$HOME` is
@@ -747,7 +793,7 @@ pub(crate) fn build_rootfs(cfg: &SandboxConfig) -> Result<()> {
     //    path writable again — verified on 7.2.11 (no
     //    `MS_REMOUNT` step: that is EPERM for mounts we do not own,
     //    and unnecessary).
-    for b in home_xdg_targets(&home) {
+    for b in home_xdg_targets(home) {
         let src = format!("{scratch}/state/{}", b.sub);
         // A target under the home was pre-created by S inside
         // the private home: the bind is unconditional. A target
@@ -763,7 +809,10 @@ pub(crate) fn build_rootfs(cfg: &SandboxConfig) -> Result<()> {
             mount(d, d, "none", libc::MS_BIND, "")?;
         }
     }
+    Ok(())
+}
 
+fn bind_etc(uid: u32, inst_name: &str) -> Result<()> {
     // 7.5) The per-instance /etc files (task 8.10): the generated
     // `hosts`/`hostname` (written to the runtime dir in step 1,
     // which step 5 bound into the fresh /run) are bound over the
@@ -796,7 +845,10 @@ pub(crate) fn build_rootfs(cfg: &SandboxConfig) -> Result<()> {
         )
         .with_context(|| format!("binding {tgt}"))?;
     }
+    Ok(())
+}
 
+fn mask_paths(home: &str, prof: &crate::profile::Profile) -> Result<()> {
     // 8) Masks: empty tmpfs over the paths the app must not see
     //    (§3.3: `/root`, `/home/*` except ours, `/boot`, `/var`,
     //    `/srv`, `/media`, `/mnt`, `/opt/*` except the app's own
@@ -829,9 +881,6 @@ pub(crate) fn build_rootfs(cfg: &SandboxConfig) -> Result<()> {
     for m in &masks {
         mount("none", m, "tmpfs", 0, "mode=755")?;
     }
-
-    // 9) The assembled root becomes the process root.
-    chroot("/")?;
     Ok(())
 }
 
