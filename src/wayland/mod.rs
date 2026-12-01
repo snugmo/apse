@@ -1,11 +1,19 @@
-//! The tagged Wayland socket: everything the original single-purpose
-//! apse did.
+//! The tagged Wayland socket: a listening socket the host compositor
+//! stamps with a `wp_security_context_v1` context (engine/app/instance)
+//! so it can apply per-context policy to the clients that connect.
 //!
-//! `apse wayland` (the original mode) wraps
-//! [`listener::obtain_listener`] + [`context::create_security_context`];
-//! the `apse run` pipeline (PLAN.md Phase 5.1) creates the tagged
-//! socket from the supervisor side, *before* the first fork, via
-//! [`prepare_tagged_socket`].
+//! `apse wayland` (tag-and-park) wraps [`listener::obtain_listener`] +
+//! [`context::create_security_context`]; the `run` pipeline (PLAN.md
+//! Phase 5.1) creates the socket from the supervisor side, *before* the
+//! first fork, via [`prepare_tagged_socket`]. The app only ever sees
+//! this tagged socket, never the host's; the tag stays valid only while
+//! the reference pipe is open (the ownership note on
+//! [`context::create_security_context`]).
+//!
+//! The *why* — the protocol repurposed in the opposite direction, the
+//! nesting guard — lives in `README.md` ("Why `wp_security_context_v1`",
+//! "The Wayland side") and the decision log in `PLAN.md`; keep this
+//! doc a map, not a re-statement.
 
 pub mod context;
 pub mod listener;
