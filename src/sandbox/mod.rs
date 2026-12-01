@@ -23,6 +23,7 @@ use nix::sys::wait::{WaitStatus, waitpid};
 use nix::unistd::{ForkResult, Pid, fork};
 use std::ffi::OsString;
 use std::os::fd::AsRawFd;
+use std::os::fd::RawFd;
 use std::os::unix::fs::FileTypeExt;
 use std::os::unix::process::CommandExt;
 use std::sync::Arc;
@@ -71,6 +72,33 @@ pub(crate) struct SandboxConfig {
     pub debug: bool,
 }
 
+/// The pre-fork state of the `run_sandboxed` pipeline, built by
+/// `build_run_state` and shared by the three post-fork branches
+/// (S/A/B).
+///
+/// Field order = original declaration order of the `run_sandboxed`
+/// prologue locals (drop-order fidelity for the drops that outlive
+/// the forks).
+struct RunState<'a> {
+    command: &'a [OsString],
+    config: &'a SandboxConfig,
+    hostname: String,
+    creds: userns::Credentials,
+    fwd_mask: Option<nix::sys::signal::SigSet>,
+    sub_cgroup: String,
+    runtime_dir: String,
+    runtime_dir_preexisting: bool,
+    shim: Option<std::path::PathBuf>,
+    sandbox_runtime: String,
+    tagged: Option<crate::wayland::TaggedWayland>,
+    pr: RawFd,
+    pw: RawFd,
+    sa: RawFd,
+    ss: RawFd,
+    ar: RawFd,
+    aw: RawFd,
+}
+
 /// Run `command` inside the full namespace set, as our real uid
 /// (PLAN.md §3; decisions #9, #10, #12, #14). Returns the command's
 /// exit code.
@@ -102,7 +130,7 @@ pub(crate) struct SandboxConfig {
 ///
 /// Setup failures inside a child are reported on stderr and exit
 /// with 126 (the shell convention for "cannot execute").
-pub(crate) fn run_sandboxed(command: &[OsString], config: &SandboxConfig) -> Result<i32> {
+fn build_run_state<'a>(command: &'a [OsString], config: &'a SandboxConfig) -> Result<RunState<'a>> {
     if command.is_empty() {
         return Err(anyhow!("no command to run"));
     }
@@ -323,649 +351,688 @@ pub(crate) fn run_sandboxed(command: &[OsString], config: &SandboxConfig) -> Res
     let ss = supervise::leak(sock_s);
     let ar = supervise::leak(ack_read);
     let aw = supervise::leak(ack_write);
+    Ok(RunState {
+        command,
+        config,
+        hostname,
+        creds,
+        fwd_mask,
+        sub_cgroup,
+        runtime_dir,
+        runtime_dir_preexisting,
+        shim,
+        sandbox_runtime,
+        tagged,
+        pr,
+        pw,
+        sa,
+        ss,
+        ar,
+        aw,
+    })
+}
+
+// A: the intermediate child. Everything from here on runs in
+// the user/mount/pid namespaces we claim below; on success we
+// never return (we exit with the app's status).
+fn a_branch(state: RunState) -> ! {
+    // A keeps the B→A pipe (read end `pr`, write end `pw` until
+    // the second fork), the A→S socketpair end `sa`, the A→B
+    // verdict pipe write end `aw`, and — until the second
+    // fork — the verdict pipe read end `ar` too: B is the
+    // verdict's reader and must *inherit* it, so A closes its
+    // copy only *after* the fork (mirroring `pw`). A never
+    // uses S's socketpair end, so close that now (before
+    // forking B, so B does not inherit it).
+    unsafe { libc::close(state.ss) };
+    log::debug!(
+        "A[{}]: arm=A (kept pr={} pw={} sa={} aw={})",
+        std::process::id(),
+        state.pr,
+        state.pw,
+        state.sa,
+        state.aw
+    );
+    // decision #42: the pdeathsig cascade, first link
+    // (A←S): whenever S dies — a SIGKILL, a crash, anything
+    // the AppKillGuard cannot intercept — the kernel queues
+    // SIGUSR1 at us. SIGUSR1, deliberately not SIGTERM: A
+    // keeps the pre-fork block on TERM/INT/HUP (below), and
+    // a pdeathsig that lands in a block stays *pending*
+    // forever and would never be delivered, while the block
+    // itself must stay (a group-wide Ctrl-C must not kill
+    // A before it reaps B). Nothing else in the pipeline
+    // sends USR1, so the signal means exactly "S is gone".
+    // A never execs, so the setting survives (unlike B's —
+    // see the shim). 7.2 `fork` resets the value to 0 (it
+    // is *not* inherited), so B arms its own link itself,
+    // explicitly, right before its exec.
+    if !apse::pdeathsig::set(libc::SIGUSR1) {
+        let e = std::io::Error::last_os_error();
+        error!(
+            "A: setting the pdeathsig failed: {e}; \
+                     the S-death backstop is off for this run"
+        );
+    }
+    // A *keeps* the pre-fork block on the forwardable
+    // signals: it must survive a group-wide TERM/INT/HUP
+    // (Ctrl-C, `timeout`, systemd's kill) until it has
+    // reaped B — if A died first, S would end the run while
+    // the app is still alive and the supervisor is gone,
+    // and the app's trapped syscalls would all fail,
+    // freezing it on screen (B unblocks them before exec,
+    // below).
+    if let Err(e) = userns::enter_userns(&state.creds) {
+        error!("user namespace setup failed: {e:#}");
+        std::process::exit(126);
+    }
+    if let Err(e) = namespaces::enter_mountns() {
+        error!("mount namespace setup failed: {e:#}");
+        std::process::exit(126);
+    }
+    if let Err(e) = namespaces::enter_pidns() {
+        error!("pid namespace setup failed: {e:#}");
+        std::process::exit(126);
+    }
+    // The cgroup ns must be unshared **before** the rootfs
+    // build: the ro-bind of `/` makes cgroup2 read-only, and
+    // the instance sub-cgroup is created and entered here
+    // (decision #12). B, a fork of A, inherits the namespace
+    // and the membership.
+    let cgroup_name = namespaces::cgroup_name_for(&state.config.app_id, &state.config.instance_id);
+    if let Err(e) = namespaces::enter_cgroupns(&cgroup_name) {
+        error!("cgroup namespace setup failed: {e:#}");
+        std::process::exit(126);
+    }
+    if let Err(e) = mounts::build_rootfs(state.config) {
+        error!("rootfs construction failed: {e:#}");
+        std::process::exit(126);
+    }
+    // The second fork: B is the app and is PID 1 of the new
+    // pid namespace.
+    let app = match unsafe { fork() } {
+        Ok(app) => app,
+        Err(e) => {
+            error!("forking the app child: {e}");
+            std::process::exit(126);
+        }
+    };
+    match app {
+        ForkResult::Child => b_branch(state),
+        ForkResult::Parent { child } => {
+            // decision #42: install the pdeathsig handler
+            // now — *after* the second fork, so B does not
+            // inherit it (B's USR1 stays at its default
+            // disposition: a delivery to B kills B, which
+            // is the pre-exec answer to "A is gone"; B's
+            // exec resets the handler again, and in
+            // confined mode the loader re-arms the
+            // *signal*). The handler only sets a flag (a
+            // single word store — the only
+            // async-signal-safe action it takes); the
+            // actual teardown runs in normal context
+            // below, woken by the `EINTR` the delivery
+            // causes in A's blocking operations. `sa_mask`
+            // is A's current block, so the TERM/INT/HUP
+            // block is not dropped for the handler's
+            // duration (an empty `sa_mask` would unblock
+            // them while the handler runs).
+            {
+                let mask = match &state.fwd_mask {
+                    Some(m) => *m,
+                    None => nix::sys::signal::SigSet::empty(),
+                };
+                let act = nix::sys::signal::SigAction::new(
+                    nix::sys::signal::SigHandler::Handler(a_s_gone_handler),
+                    nix::sys::signal::SaFlags::empty(),
+                    mask,
+                );
+                // SAFETY: a valid handler and a valid mask
+                // (A's own block or empty); no SA_SIGINFO.
+                if let Err(e) =
+                    unsafe { nix::sys::signal::sigaction(nix::sys::signal::Signal::SIGUSR1, &act) }
+                {
+                    warn!(
+                        "A: installing the pdeathsig handler failed: {e}; \
+                                 the S-death backstop is off for this run"
+                    );
+                }
+            }
+            // A is done with the B→A pipe's write end (B holds
+            // the only writer now) — close our copy *before*
+            // blocking on the read below: if B dies before
+            // writing (any setup failure) its copy is released
+            // at exit, and with ours closed the read sees EOF
+            // instead of blocking forever (our copy would
+            // otherwise be the pipe's last writer, holding the
+            // read open past B's death — a zombie B releases
+            // its fds at exit, so only A's copy would remain).
+            unsafe { libc::close(state.pw) };
+            // Read the listener's fd number B wrote, complete
+            // the handoff (decision #23) — as B's direct
+            // parent, the one process Yama `restricted` lets
+            // `pidfd_getfd` B, extract a copy of B's listener
+            // into our own table and `SCM_RIGHTS` it to S —
+            // and send B the verdict (decision #26): this
+            // runs while B is still pre-exec (blocked in
+            // `wait_ack`), so the extract cannot race the
+            // exec. On failure we tell B to die: the Landlock
+            // floor B installed still holds, and we just reap
+            // and propagate B's status.
+            //
+            // Drop our copy of the verdict read end now that B
+            // has it: B becomes the pipe's only reader, and B
+            // closes it after the verdict (or at exit).
+            unsafe { libc::close(state.ar) };
+            // Ignore SIGPIPE: on the failure path our verdict
+            // write below can hit a pipe whose reader (B) is
+            // already gone, which would otherwise kill us
+            // before we reap B and corrupt B's exit status. B
+            // (and the app it execs) already inherited the
+            // default disposition from the fork above.
+            unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) };
+            log::debug!(
+                "A[{}]: arm=A2, B pid {} (kept pr={} sa={} aw={}); waiting for the fd number",
+                std::process::id(),
+                child.as_raw(),
+                state.pr,
+                state.sa,
+                state.aw
+            );
+            let handed_off = match supervise::read_fdnum(state.pr) {
+                Ok(Some(num)) => {
+                    let ok = match supervise::extract_and_send(child.as_raw(), num, state.sa) {
+                        Ok(listener) => {
+                            // 5.4: report B's host-visible pid to S,
+                            // right after the listener, so S can
+                            // signal the app (A is outside the new
+                            // pid ns, so this is the pid S sees).
+                            // If the send fails the run continues
+                            // un-signalled: the floors still hold.
+                            let _ = supervise::send_app_pid(state.sa, child.as_raw());
+                            drop(listener);
+                            true
+                        }
+                        Err(e) => {
+                            log::debug!("A: listener handoff failed: {e:#}");
+                            false
+                        }
+                    };
+                    let _ = supervise::send_ack(state.aw, if ok { 1 } else { 0 });
+                    ok
+                }
+                Ok(None) => {
+                    // B died before writing (setup failure):
+                    // tell it not to exec — the write may hit
+                    // a closed pipe, which is exactly the point.
+                    let _ = supervise::send_ack(state.aw, 0);
+                    false
+                }
+                Err(e) => {
+                    log::debug!("A: reading the listener fd number failed: {e:#}");
+                    let _ = supervise::send_ack(state.aw, 0);
+                    false
+                }
+            };
+            unsafe { libc::close(state.pr) };
+            unsafe { libc::close(state.aw) };
+            unsafe { libc::close(state.sa) };
+            if !handed_off {
+                log::debug!("A: no supervisor (handoff failed; B will not exec)");
+            }
+            // Reap B and exit with B's status: exit codes and
+            // 128+signal propagate reliably through this fork
+            // (probed in Phase 2). The kernel does not kill us
+            // when B (the pid namespace's PID 1) dies
+            // (decision #14) — we exit by choice, so no
+            // orphans.
+            // `EINTR` is retried, never fatal (decision #41):
+            // A inherits S's narrow signal block (the three
+            // forwarded signals only), so any other signal
+            // that reaches it interrupts this wait — and a
+            // fatal `EINTR` here used to exit 126 *without*
+            // reaping B, leaving B (reparented to the host
+            // init) running on forever, unsupervised.
+            // decision #42: if the pdeathsig was delivered
+            // while A was in one of its fast (non-blocking)
+            // operations, tear down before entering the
+            // blocking wait.
+            a_pdeath_check(child.as_raw());
+            let code = match waitpid_retry(child, "the app child", Some(&A_S_GONE)) {
+                Ok(WaitStatus::Exited(_, code)) => code,
+                Ok(WaitStatus::Signaled(_, sig, _)) => 128 + sig as i32,
+                Ok(other) => {
+                    error!("unexpected wait status for the app child: {other:?}");
+                    126
+                }
+                // The pdeathsig escape (see `waitpid_retry`):
+                // S is gone — kill B and leave.
+                Err(e) if e.downcast_ref::<Errno>() == Some(&Errno::EINTR) => {
+                    a_tear_down(child.as_raw());
+                }
+                Err(e) => {
+                    error!("waiting for the app child failed: {e:#}");
+                    126
+                }
+            };
+            std::process::exit(code);
+        }
+    }
+}
+
+// B: the app. It keeps only the B→A pipe write end
+// (`pw`) and the A→B verdict read end (`ar`); the
+// other ends are closed now so none reaches the
+// exec'd app (decisions #23, #26).
+fn b_branch(state: RunState) -> ! {
+    unsafe { libc::close(state.pr) };
+    unsafe { libc::close(state.sa) };
+    unsafe { libc::close(state.aw) };
+    log::debug!(
+        "B[{}]: arm=B (kept pw={} ar={})",
+        std::process::id(),
+        state.pw,
+        state.ar
+    );
+    // The app keeps its historical (unblocked)
+    // signal behavior: undo the inherited pre-fork
+    // block so the exec'd app receives TERM/INT/HUP
+    // normally (a handler runs only for unblocked
+    // signals; B is pid 1 of its own pid namespace,
+    // so default-action delivery is ignored
+    // regardless — decision #13).
+    if let Some(m) = &state.fwd_mask
+        && let Err(e) = m.thread_unblock()
+    {
+        log::warn!("B: unblocking the forwardable signals failed: {e}");
+    }
+    // The remaining namespaces, the credential check,
+    // and — Phase 4 — the combined seccomp-notify filter
+    // plus the Landlock floor, then the exec.
+    if let Err(e) = (|| -> Result<()> {
+        namespaces::enter_ipcns()?;
+        namespaces::enter_utsns(&state.hostname)?;
+        if state.config.network == namespaces::NetworkMode::None {
+            namespaces::enter_netns()?;
+        }
+        // The fresh procfs must be mounted by B, the
+        // member of the new pid ns, so the view is
+        // namespaced (the app is PID 1).
+        mounts::mount_namespaced()?;
+        userns::verify_locked(&state.creds)?;
+        // The app's CWD (decision #43). B inherits
+        // S's CWD — the host's launch dir — which
+        // sits under the real home and no longer
+        // resolves once the rootfs build replaces the
+        // real home with the private tree. An app
+        // that forks and `chdir(cwd)`s before its
+        // exec (foot's slave) then dies on the bad
+        // chdir before it ever reaches the exec.
+        // Point the CWD at the app's home instead:
+        // the `$HOME` string resolves through the
+        // rootfs binds to the private home. Done
+        // here, before the seccomp-notify filter and
+        // the Landlock floor are installed (either
+        // could mediate a chdir): the mount namespace
+        // is already up (inherited from A), so the
+        // target resolves to the private tree.
+        {
+            let home = std::env::var("HOME").unwrap_or_default();
+            let target = if !home.is_empty() && std::path::Path::new(&home).is_dir() {
+                home
+            } else {
+                String::from("/")
+            };
+            if let Err(e) = mounts::chdir(&target) {
+                warn!(
+                    "B: chdir to the app's home ({target}) failed: {e}; \
+                                     the app keeps the inherited CWD"
+                );
+            }
+        }
+        // Phase 8.2 (MCS): carry the instance's
+        // category into the app's exec (the module's
+        // `apse_t → apse_app_t` dyntransition).
+        // This must happen *before* `policy::apply`
+        // below: the openat of `/proc/self/attr/exec`
+        // would then be trapped by the seccomp-notify
+        // filter and answered `EACCES` by the
+        // supervisor (`/proc` is Read-only in the
+        // capability set), and denied by the Landlock
+        // floor for the same reason — the write only
+        // works from a floor-less `apse_t` process,
+        // like S's. A write failure just drops the
+        // range (logged); the exec goes on.
+        if let Err(e) = apse::mcs::set_exec_context("apse_app_t") {
+            warn!("{e}");
+        }
+        // Phase 4: build the single capability set that
+        // drives both floors, install the combined
+        // filter first, then the Landlock floor (the
+        // filter must precede Landlock — decision #22).
+        let caps =
+            policy::capability_set(state.config, std::path::Path::new(&state.sandbox_runtime))
+                .context("building the app's capability set")?;
+        let notify = policy::apply(&caps, !state.config.debug)
+            .context("installing the seccomp-notify filter + Landlock floor")?;
+        // Hand the listener up to the supervisor
+        // (decision #23): B's own `sendmsg` is trapped,
+        // so it cannot `SCM_RIGHTS` the fd — write its
+        // *number* to the B→A pipe instead; A (B's
+        // parent) extracts it via `pidfd_getfd` and
+        // forwards it to S.
+        supervise::write_fdnum(state.pw, notify.as_raw_fd())
+            .context("handing the listener fd number to A")?;
+        unsafe { libc::close(state.pw) };
+        // Deterministic handoff (decision #26): the
+        // listener is `O_CLOEXEC` in our table, and
+        // A's `pidfd_getfd` on us succeeds only while
+        // we are the still-dumpable *pre-exec* process
+        // — so we must not start the exec until A has
+        // extracted the listener and handed it to S.
+        // If the verdict is a failure, exec is futile
+        // anyway (every openat the dynamic loader
+        // makes would be answered `ENOSYS`), so exit.
+        match supervise::wait_ack(state.ar, 10_000) {
+            Ok(1) => {
+                unsafe { libc::close(state.ar) };
+                // Close our copy; S's (the one it
+                // services) is the only one left.
+                drop(notify);
+                Ok(())
+            }
+            _ => bail!(
+                "the supervisor handoff did not complete; refusing to exec an unsupervised process"
+            ),
+        }
+    })() {
+        error!("sandbox setup failed: {e:#}");
+        std::process::exit(126);
+    }
+    // decision #42: B's link in the cascade (B←A).
+    // 7.2 `fork` reset the value to 0, so this set
+    // is an arming, not a re-arm (the belt). In
+    // confined mode the shim (the bridle) re-arms
+    // it *after* the transition: the confined exec
+    // (`apse_t` → `apse_app_t`) changes the
+    // process's SID, and `selinux_bprm_committing_creds`
+    // (`security/selinux/hooks.c:2545`, commit
+    // `4ac212ad4e8f`) *unconditionally* zeros
+    // `pdeath_signal` on any SID change — no
+    // permission (not even the granted `noatsecure`)
+    // can prevent it. (The legacy `secureexec`
+    // clear in `fs/exec.c` — set on a *denied*
+    // `noatsecure` check, setuid, or a capability
+    // change — and `commit_creds`'s independent
+    // clear on an actual credential change are
+    // secondary: this policy grants `noatsecure` on
+    // this transition, and the uid/caps are
+    // unchanged.) In unconfined mode the exec
+    // changes no SID, the belt survives as is, and
+    // no shim is built (above) or loaded.
+    // `prctl` is not trapped by the filter
+    // installed above, so the constructor is safe
+    // to run under it; the loader's `openat` of the
+    // `.so` is trapped and allowed (the file sits in
+    // the app's own writable runtime dir).
+    if !apse::pdeathsig::set(libc::SIGUSR1) {
+        let e = std::io::Error::last_os_error();
+        warn!("B: re-arming the pdeathsig failed: {e}");
+    }
+    let mut env = app_env(state.config, &state.runtime_dir);
+    if let Some(shim) = &state.shim {
+        let shim_in = std::path::Path::new(&state.sandbox_runtime)
+            .join(shim.file_name().expect("the shim path has a file name"));
+        let shim_s = shim_in.to_string_lossy().into_owned();
+        // Append, never clobber: a profile may set
+        // its own LD_PRELOAD.
+        if let Some(existing) = env.get("LD_PRELOAD").cloned() {
+            env.insert("LD_PRELOAD".into(), format!("{existing}:{shim_s}"));
+        } else {
+            env.insert("LD_PRELOAD".into(), shim_s);
+        }
+    }
+    exec_app(state.command, &env);
+}
+
+// S (us): the supervisor. We keep only the S↔A socketpair
+// end (`ss`); the B→A pipe, the A→S end, and both ends of
+// the verdict pipe are ours to drop here (decisions
+// #23, #26). `ss` receives the notify listener from A
+// (blocking; A sends it once B has handed up the fd
+// number, or A exits early and `ss` sees EOF).
+fn s_branch(state: RunState, child: Pid) -> Result<i32> {
+    unsafe { libc::close(state.pr) };
+    unsafe { libc::close(state.pw) };
+    unsafe { libc::close(state.sa) };
+    unsafe { libc::close(state.ar) };
+    unsafe { libc::close(state.aw) };
+    // 5.4/Phase 6: this thread already has the forwardable
+    // signals (TERM/INT/HUP) blocked — the block was moved
+    // ahead of the session-bus scope call (before any fork or
+    // thread exists) so that even the zbus/tokio worker
+    // threads inherit it, and no default-action delivery can
+    // kill the process during the handoff. The forwarder
+    // thread (below) reads them from a signalfd and turns
+    // each into a signal at the app; if the earlier block
+    // failed, `fwd_mask` is `None` and forwarding is disabled
+    // (the pre-5.4 behavior) — the run itself does not
+    // depend on it.
+    log::debug!(
+        "S[{}]: arm=S (kept ss={}); waiting for the listener",
+        std::process::id(),
+        state.ss
+    );
+    // 5.2: the tagged Wayland socket is held *by this branch*
+    // (S, the supervisor) from here until the process exits:
+    // the listener copy and the reference pipe ("close" fd)
+    // drop only when `run_sandboxed` returns, and their
+    // close — the compositor's untag trigger — happens no
+    // later than the app's death (which is what ends this
+    // function).
+    let RunState { tagged, .. } = state;
+    if let Some(t) = &tagged {
+        log::debug!(
+            "S: holding the tagged Wayland socket {} (close_fd {})",
+            t.host_path,
+            t.close_fd.as_raw_fd()
+        );
+    }
+
+    // The supervisor runs on a side thread so this one can
+    // block in `waitpid` for A. It services B's trapped
+    // syscalls; S itself never installs the filter.
+    let stop = Arc::new(AtomicBool::new(false));
+    let flags = Arc::new(AppSignalFlags::default());
+    let mut supervisor: Option<std::thread::JoinHandle<()>> = None;
+    // Assigned in both arms below (armed or not).
+    let forwarder: Option<std::thread::JoinHandle<()>>;
+    // decision #41: armed once the handoff completes, held to
+    // the end of the run (see the struct's docs).
+    let mut kill_guard = AppKillGuard::disarmed();
+    let handoff_ok = match supervise::recv_fd(state.ss) {
+        Ok(Some(notify)) => {
+            // 5.4: A reported B's host-visible pid right after
+            // the listener (same socket, same order).
+            let app_pid = match supervise::recv_app_pid(state.ss) {
+                Ok(Some(p)) => Some(p),
+                _ => {
+                    log::debug!("S: no app pid reported; forwarding disabled");
+                    None
+                }
+            };
+            // decision #41: the app is running; from this
+            // instant, any exit of this process must not
+            // leave its lineage behind (see the guard).
+            kill_guard.sub_cgroup = Some(state.sub_cgroup.clone());
+            unsafe { libc::close(state.ss) };
+            log::debug!(
+                "S[{}]: got the listener (fd {})",
+                std::process::id(),
+                notify.as_raw_fd()
+            );
+            match policy::capability_set(state.config, std::path::Path::new(&state.sandbox_runtime))
+            {
+                Ok(caps) => {
+                    let stop2 = Arc::clone(&stop);
+                    supervisor = Some(std::thread::spawn(move || {
+                        supervise::supervisor(notify, caps, stop2)
+                    }));
+                }
+                Err(e) => {
+                    // Mediation needs the same capability set
+                    // that built the floor; without it we
+                    // cannot decide, so disable the supervisor
+                    // (the Landlock floor B installed still
+                    // holds). `notify` closes here.
+                    log::warn!(
+                        "supervisor: capability set unavailable ({e:#}); supervisor disabled"
+                    );
+                }
+            }
+            forwarder = arm_signal_forwarder(
+                state.fwd_mask.as_ref(),
+                app_pid,
+                Arc::clone(&flags),
+                Arc::clone(&stop),
+            );
+            // 5.4: sd-notify — the app is running (or about
+            // to exec), so the unit is up. No-op (and
+            // `Ok`) when `$NOTIFY_SOCKET` is unset; a send
+            // failure (socket gone) is logged, not fatal.
+            if let Err(e) = sd_notify::notify(&[sd_notify::NotifyState::Ready]) {
+                log::debug!("sd-notify READY=1: {e}");
+            }
+            true
+        }
+        _ => {
+            // EOF (B died before the handoff) or a recv error:
+            // nothing to supervise; the floor still holds in
+            // whatever B ran.
+            unsafe { libc::close(state.ss) };
+            log::debug!("S: no supervisor (handoff did not complete)");
+            // 5.4: arm the forwarder anyway (there is no app
+            // pid to signal): a TERM/INT in this short window
+            // is a clean shutdown (S exits 0, below) rather
+            // than a signal stuck blocked, and a HUP keeps
+            // its 129.
+            forwarder = arm_signal_forwarder(
+                state.fwd_mask.as_ref(),
+                None,
+                Arc::clone(&flags),
+                Arc::clone(&stop),
+            );
+            false
+        }
+    };
+
+    // Reap A, which carries B's status. `EINTR` is retried,
+    // never fatal (decision #41): S blocks only the three
+    // signals it forwards, so any other signal that reaches
+    // it (a terminal session's TSTP/TTIN/TTOU/CHLD — even a
+    // plain SIGSTOP→SIGCONT cycle) interrupts the blocking
+    // wait, and a fatal `EINTR` here used to kill S — and
+    // with it the forwarder thread, whose TERM→KILL
+    // escalation is the only thing keeping B finite.
+    let code = match waitpid_retry(child, "the sandbox child", None)? {
+        WaitStatus::Exited(_, code) => code,
+        // 128+signal, the shell convention.
+        WaitStatus::Signaled(_, sig, _) => 128 + sig as i32,
+        other => {
+            return Err(anyhow!(
+                "unexpected wait status for the sandbox child: {other:?}"
+            ));
+        }
+    };
+    // The app (and A) are gone: tell the supervisor and the
+    // forwarder to stop and join them (each exits within one
+    // poll tick; the forwarder's signalfd closes with its
+    // thread).
+    stop.store(true, Ordering::Relaxed);
+    if let Some(t) = supervisor {
+        let _ = t.join();
+    }
+    if let Some(t) = forwarder {
+        let _ = t.join();
+    }
+    // 5.2/5.4: the tagged Wayland socket closes exactly now
+    // that the app is dead: dropping S's listener copy and
+    // the reference pipe is what triggers the compositor's
+    // untag (the pipe's EOF), and that happens no later than
+    // this point. The path is captured before the drop: the
+    // cleanup below unlinks that one file by path (the untag
+    // already happened; a liveness probe could still be
+    // accepted by the compositor's now-dying dup).
+    let own_tagged = tagged.as_ref().map(|t| t.host_path.clone());
+    drop(tagged);
+    // Best-effort cleanup of the per-instance sub-cgroup: the
+    // app is dead, so it is empty (a parallel instance sharing
+    // the name may still hold it — that just makes the rmdir
+    // fail with ENOTEMPTY, which we ignore).
+    if let Err(e) = std::fs::remove_dir(&state.sub_cgroup)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        log::warn!(
+            "cleaning up the sub-cgroup {sub_cgroup} failed: {e}",
+            sub_cgroup = state.sub_cgroup
+        );
+    }
+    // Best-effort removal of the rootfs scratch (its mounts
+    // died with the children's mount ns; the directory
+    // itself is a plain host directory on /var/tmp).
+    let scratch = mounts::rootfs_scratch_dir(state.config);
+    if let Err(e) = std::fs::remove_dir_all(&scratch)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        log::warn!("cleaning up the rootfs scratch {scratch} failed: {e}");
+    }
+    // The scratch's parent may be left empty (a sibling
+    // instance still running makes this ENOTEMPTY — ignored).
+    if let Some(parent) = std::path::Path::new(&scratch).parent() {
+        let _ = std::fs::remove_dir(parent);
+    }
+    // 5.4: the per-instance runtime dir is no longer needed
+    // (the tagged socket, and whatever the app created in
+    // it). The step-1 carry is a *bind*, so the dir is still
+    // at its host path (decision #28). But the dir is
+    // *shared*: a long-lived sidecar (the `--proxy` relay,
+    // `dbus-proxy`, `xwayland`) may bind its public socket
+    // here too, and a blind `remove_dir_all` would destroy a
+    // running sidecar's socket file (decision #40) — so the
+    // removal spares the live ones; and it may be *owned by
+    // another run* (decision #51) — then only this run's own
+    // artifacts may go.
+    teardown_runtime_dir(
+        &state.runtime_dir,
+        own_tagged.as_deref(),
+        state.runtime_dir_preexisting,
+    );
+    // 5.4: the signals S was asked to stop on override the
+    // app's status: HUP keeps the historical `apse`
+    // semantics — 129 (128+SIGHUP) — and a TERM/INT that
+    // reached S with no app to forward to (handoff failure)
+    // is a clean shutdown (0). When the app ran, its status
+    // (possibly after the forwarded-and-escalated stop) wins.
+    let code = if flags.hup.load(Ordering::Relaxed) {
+        129
+    } else if flags.term.load(Ordering::Relaxed) && !handoff_ok {
+        0
+    } else {
+        code
+    };
+    Ok(code)
+}
+
+pub(crate) fn run_sandboxed(command: &[OsString], config: &SandboxConfig) -> Result<i32> {
+    let state = build_run_state(command, config)?;
 
     // SAFETY: fork(2) from a single-threaded point in the process
     // lifecycle; the parent only handles `child` below.
     match unsafe { fork() }.context("forking the sandbox child")? {
-        // A: the intermediate child. Everything from here on runs in
-        // the user/mount/pid namespaces we claim below; on success we
-        // never return (we exit with the app's status).
-        ForkResult::Child => {
-            // A keeps the B→A pipe (read end `pr`, write end `pw` until
-            // the second fork), the A→S socketpair end `sa`, the A→B
-            // verdict pipe write end `aw`, and — until the second
-            // fork — the verdict pipe read end `ar` too: B is the
-            // verdict's reader and must *inherit* it, so A closes its
-            // copy only *after* the fork (mirroring `pw`). A never
-            // uses S's socketpair end, so close that now (before
-            // forking B, so B does not inherit it).
-            unsafe { libc::close(ss) };
-            log::debug!(
-                "A[{}]: arm=A (kept pr={} pw={} sa={} aw={})",
-                std::process::id(),
-                pr,
-                pw,
-                sa,
-                aw
-            );
-            // decision #42: the pdeathsig cascade, first link
-            // (A←S): whenever S dies — a SIGKILL, a crash, anything
-            // the AppKillGuard cannot intercept — the kernel queues
-            // SIGUSR1 at us. SIGUSR1, deliberately not SIGTERM: A
-            // keeps the pre-fork block on TERM/INT/HUP (below), and
-            // a pdeathsig that lands in a block stays *pending*
-            // forever and would never be delivered, while the block
-            // itself must stay (a group-wide Ctrl-C must not kill
-            // A before it reaps B). Nothing else in the pipeline
-            // sends USR1, so the signal means exactly "S is gone".
-            // A never execs, so the setting survives (unlike B's —
-            // see the shim). 7.2 `fork` resets the value to 0 (it
-            // is *not* inherited), so B arms its own link itself,
-            // explicitly, right before its exec.
-            if !apse::pdeathsig::set(libc::SIGUSR1) {
-                let e = std::io::Error::last_os_error();
-                error!(
-                    "A: setting the pdeathsig failed: {e}; \
-                     the S-death backstop is off for this run"
-                );
-            }
-            // A *keeps* the pre-fork block on the forwardable
-            // signals: it must survive a group-wide TERM/INT/HUP
-            // (Ctrl-C, `timeout`, systemd's kill) until it has
-            // reaped B — if A died first, S would end the run while
-            // the app is still alive and the supervisor is gone,
-            // and the app's trapped syscalls would all fail,
-            // freezing it on screen (B unblocks them before exec,
-            // below).
-            if let Err(e) = userns::enter_userns(&creds) {
-                error!("user namespace setup failed: {e:#}");
-                std::process::exit(126);
-            }
-            if let Err(e) = namespaces::enter_mountns() {
-                error!("mount namespace setup failed: {e:#}");
-                std::process::exit(126);
-            }
-            if let Err(e) = namespaces::enter_pidns() {
-                error!("pid namespace setup failed: {e:#}");
-                std::process::exit(126);
-            }
-            // The cgroup ns must be unshared **before** the rootfs
-            // build: the ro-bind of `/` makes cgroup2 read-only, and
-            // the instance sub-cgroup is created and entered here
-            // (decision #12). B, a fork of A, inherits the namespace
-            // and the membership.
-            let cgroup_name = namespaces::cgroup_name_for(&config.app_id, &config.instance_id);
-            if let Err(e) = namespaces::enter_cgroupns(&cgroup_name) {
-                error!("cgroup namespace setup failed: {e:#}");
-                std::process::exit(126);
-            }
-            if let Err(e) = mounts::build_rootfs(config) {
-                error!("rootfs construction failed: {e:#}");
-                std::process::exit(126);
-            }
-            // The second fork: B is the app and is PID 1 of the new
-            // pid namespace.
-            let app = match unsafe { fork() } {
-                Ok(app) => app,
-                Err(e) => {
-                    error!("forking the app child: {e}");
-                    std::process::exit(126);
-                }
-            };
-            match app {
-                ForkResult::Child => {
-                    // B: the app. It keeps only the B→A pipe write end
-                    // (`pw`) and the A→B verdict read end (`ar`); the
-                    // other ends are closed now so none reaches the
-                    // exec'd app (decisions #23, #26).
-                    unsafe { libc::close(pr) };
-                    unsafe { libc::close(sa) };
-                    unsafe { libc::close(aw) };
-                    log::debug!(
-                        "B[{}]: arm=B (kept pw={} ar={})",
-                        std::process::id(),
-                        pw,
-                        ar
-                    );
-                    // The app keeps its historical (unblocked)
-                    // signal behavior: undo the inherited pre-fork
-                    // block so the exec'd app receives TERM/INT/HUP
-                    // normally (a handler runs only for unblocked
-                    // signals; B is pid 1 of its own pid namespace,
-                    // so default-action delivery is ignored
-                    // regardless — decision #13).
-                    if let Some(m) = &fwd_mask
-                        && let Err(e) = m.thread_unblock()
-                    {
-                        log::warn!("B: unblocking the forwardable signals failed: {e}");
-                    }
-                    // The remaining namespaces, the credential check,
-                    // and — Phase 4 — the combined seccomp-notify filter
-                    // plus the Landlock floor, then the exec.
-                    if let Err(e) = (|| -> Result<()> {
-                        namespaces::enter_ipcns()?;
-                        namespaces::enter_utsns(&hostname)?;
-                        if config.network == namespaces::NetworkMode::None {
-                            namespaces::enter_netns()?;
-                        }
-                        // The fresh procfs must be mounted by B, the
-                        // member of the new pid ns, so the view is
-                        // namespaced (the app is PID 1).
-                        mounts::mount_namespaced()?;
-                        userns::verify_locked(&creds)?;
-                        // The app's CWD (decision #43). B inherits
-                        // S's CWD — the host's launch dir — which
-                        // sits under the real home and no longer
-                        // resolves once the rootfs build replaces the
-                        // real home with the private tree. An app
-                        // that forks and `chdir(cwd)`s before its
-                        // exec (foot's slave) then dies on the bad
-                        // chdir before it ever reaches the exec.
-                        // Point the CWD at the app's home instead:
-                        // the `$HOME` string resolves through the
-                        // rootfs binds to the private home. Done
-                        // here, before the seccomp-notify filter and
-                        // the Landlock floor are installed (either
-                        // could mediate a chdir): the mount namespace
-                        // is already up (inherited from A), so the
-                        // target resolves to the private tree.
-                        {
-                            let home = std::env::var("HOME").unwrap_or_default();
-                            let target = if !home.is_empty() && std::path::Path::new(&home).is_dir()
-                            {
-                                home
-                            } else {
-                                String::from("/")
-                            };
-                            if let Err(e) = mounts::chdir(&target) {
-                                warn!(
-                                    "B: chdir to the app's home ({target}) failed: {e}; \
-                                     the app keeps the inherited CWD"
-                                );
-                            }
-                        }
-                        // Phase 8.2 (MCS): carry the instance's
-                        // category into the app's exec (the module's
-                        // `apse_t → apse_app_t` dyntransition).
-                        // This must happen *before* `policy::apply`
-                        // below: the openat of `/proc/self/attr/exec`
-                        // would then be trapped by the seccomp-notify
-                        // filter and answered `EACCES` by the
-                        // supervisor (`/proc` is Read-only in the
-                        // capability set), and denied by the Landlock
-                        // floor for the same reason — the write only
-                        // works from a floor-less `apse_t` process,
-                        // like S's. A write failure just drops the
-                        // range (logged); the exec goes on.
-                        if let Err(e) = apse::mcs::set_exec_context("apse_app_t") {
-                            warn!("{e}");
-                        }
-                        // Phase 4: build the single capability set that
-                        // drives both floors, install the combined
-                        // filter first, then the Landlock floor (the
-                        // filter must precede Landlock — decision #22).
-                        let caps =
-                            policy::capability_set(config, std::path::Path::new(&sandbox_runtime))
-                                .context("building the app's capability set")?;
-                        let notify = policy::apply(&caps, !config.debug)
-                            .context("installing the seccomp-notify filter + Landlock floor")?;
-                        // Hand the listener up to the supervisor
-                        // (decision #23): B's own `sendmsg` is trapped,
-                        // so it cannot `SCM_RIGHTS` the fd — write its
-                        // *number* to the B→A pipe instead; A (B's
-                        // parent) extracts it via `pidfd_getfd` and
-                        // forwards it to S.
-                        supervise::write_fdnum(pw, notify.as_raw_fd())
-                            .context("handing the listener fd number to A")?;
-                        unsafe { libc::close(pw) };
-                        // Deterministic handoff (decision #26): the
-                        // listener is `O_CLOEXEC` in our table, and
-                        // A's `pidfd_getfd` on us succeeds only while
-                        // we are the still-dumpable *pre-exec* process
-                        // — so we must not start the exec until A has
-                        // extracted the listener and handed it to S.
-                        // If the verdict is a failure, exec is futile
-                        // anyway (every openat the dynamic loader
-                        // makes would be answered `ENOSYS`), so exit.
-                        match supervise::wait_ack(ar, 10_000) {
-                            Ok(1) => {
-                                unsafe { libc::close(ar) };
-                                // Close our copy; S's (the one it
-                                // services) is the only one left.
-                                drop(notify);
-                                Ok(())
-                            }
-                            _ => bail!(
-                                "the supervisor handoff did not complete; refusing to exec an unsupervised process"
-                            ),
-                        }
-                    })() {
-                        error!("sandbox setup failed: {e:#}");
-                        std::process::exit(126);
-                    }
-                    // decision #42: B's link in the cascade (B←A).
-                    // 7.2 `fork` reset the value to 0, so this set
-                    // is an arming, not a re-arm (the belt). In
-                    // confined mode the shim (the bridle) re-arms
-                    // it *after* the transition: the confined exec
-                    // (`apse_t` → `apse_app_t`) changes the
-                    // process's SID, and `selinux_bprm_committing_creds`
-                    // (`security/selinux/hooks.c:2545`, commit
-                    // `4ac212ad4e8f`) *unconditionally* zeros
-                    // `pdeath_signal` on any SID change — no
-                    // permission (not even the granted `noatsecure`)
-                    // can prevent it. (The legacy `secureexec`
-                    // clear in `fs/exec.c` — set on a *denied*
-                    // `noatsecure` check, setuid, or a capability
-                    // change — and `commit_creds`'s independent
-                    // clear on an actual credential change are
-                    // secondary: this policy grants `noatsecure` on
-                    // this transition, and the uid/caps are
-                    // unchanged.) In unconfined mode the exec
-                    // changes no SID, the belt survives as is, and
-                    // no shim is built (above) or loaded.
-                    // `prctl` is not trapped by the filter
-                    // installed above, so the constructor is safe
-                    // to run under it; the loader's `openat` of the
-                    // `.so` is trapped and allowed (the file sits in
-                    // the app's own writable runtime dir).
-                    if !apse::pdeathsig::set(libc::SIGUSR1) {
-                        let e = std::io::Error::last_os_error();
-                        warn!("B: re-arming the pdeathsig failed: {e}");
-                    }
-                    let mut env = app_env(config, &runtime_dir);
-                    if let Some(shim) = &shim {
-                        let shim_in = std::path::Path::new(&sandbox_runtime)
-                            .join(shim.file_name().expect("the shim path has a file name"));
-                        let shim_s = shim_in.to_string_lossy().into_owned();
-                        // Append, never clobber: a profile may set
-                        // its own LD_PRELOAD.
-                        if let Some(existing) = env.get("LD_PRELOAD").cloned() {
-                            env.insert("LD_PRELOAD".into(), format!("{existing}:{shim_s}"));
-                        } else {
-                            env.insert("LD_PRELOAD".into(), shim_s);
-                        }
-                    }
-                    exec_app(command, &env);
-                }
-                ForkResult::Parent { child } => {
-                    // decision #42: install the pdeathsig handler
-                    // now — *after* the second fork, so B does not
-                    // inherit it (B's USR1 stays at its default
-                    // disposition: a delivery to B kills B, which
-                    // is the pre-exec answer to "A is gone"; B's
-                    // exec resets the handler again, and in
-                    // confined mode the loader re-arms the
-                    // *signal*). The handler only sets a flag (a
-                    // single word store — the only
-                    // async-signal-safe action it takes); the
-                    // actual teardown runs in normal context
-                    // below, woken by the `EINTR` the delivery
-                    // causes in A's blocking operations. `sa_mask`
-                    // is A's current block, so the TERM/INT/HUP
-                    // block is not dropped for the handler's
-                    // duration (an empty `sa_mask` would unblock
-                    // them while the handler runs).
-                    {
-                        let mask = match &fwd_mask {
-                            Some(m) => *m,
-                            None => nix::sys::signal::SigSet::empty(),
-                        };
-                        let act = nix::sys::signal::SigAction::new(
-                            nix::sys::signal::SigHandler::Handler(a_s_gone_handler),
-                            nix::sys::signal::SaFlags::empty(),
-                            mask,
-                        );
-                        // SAFETY: a valid handler and a valid mask
-                        // (A's own block or empty); no SA_SIGINFO.
-                        if let Err(e) = unsafe {
-                            nix::sys::signal::sigaction(nix::sys::signal::Signal::SIGUSR1, &act)
-                        } {
-                            warn!(
-                                "A: installing the pdeathsig handler failed: {e}; \
-                                 the S-death backstop is off for this run"
-                            );
-                        }
-                    }
-                    // A is done with the B→A pipe's write end (B holds
-                    // the only writer now) — close our copy *before*
-                    // blocking on the read below: if B dies before
-                    // writing (any setup failure) its copy is released
-                    // at exit, and with ours closed the read sees EOF
-                    // instead of blocking forever (our copy would
-                    // otherwise be the pipe's last writer, holding the
-                    // read open past B's death — a zombie B releases
-                    // its fds at exit, so only A's copy would remain).
-                    unsafe { libc::close(pw) };
-                    // Read the listener's fd number B wrote, complete
-                    // the handoff (decision #23) — as B's direct
-                    // parent, the one process Yama `restricted` lets
-                    // `pidfd_getfd` B, extract a copy of B's listener
-                    // into our own table and `SCM_RIGHTS` it to S —
-                    // and send B the verdict (decision #26): this
-                    // runs while B is still pre-exec (blocked in
-                    // `wait_ack`), so the extract cannot race the
-                    // exec. On failure we tell B to die: the Landlock
-                    // floor B installed still holds, and we just reap
-                    // and propagate B's status.
-                    //
-                    // Drop our copy of the verdict read end now that B
-                    // has it: B becomes the pipe's only reader, and B
-                    // closes it after the verdict (or at exit).
-                    unsafe { libc::close(ar) };
-                    // Ignore SIGPIPE: on the failure path our verdict
-                    // write below can hit a pipe whose reader (B) is
-                    // already gone, which would otherwise kill us
-                    // before we reap B and corrupt B's exit status. B
-                    // (and the app it execs) already inherited the
-                    // default disposition from the fork above.
-                    unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) };
-                    log::debug!(
-                        "A[{}]: arm=A2, B pid {} (kept pr={} sa={} aw={}); waiting for the fd number",
-                        std::process::id(),
-                        child.as_raw(),
-                        pr,
-                        sa,
-                        aw
-                    );
-                    let handed_off = match supervise::read_fdnum(pr) {
-                        Ok(Some(num)) => {
-                            let ok = match supervise::extract_and_send(child.as_raw(), num, sa) {
-                                Ok(listener) => {
-                                    // 5.4: report B's host-visible pid to S,
-                                    // right after the listener, so S can
-                                    // signal the app (A is outside the new
-                                    // pid ns, so this is the pid S sees).
-                                    // If the send fails the run continues
-                                    // un-signalled: the floors still hold.
-                                    let _ = supervise::send_app_pid(sa, child.as_raw());
-                                    drop(listener);
-                                    true
-                                }
-                                Err(e) => {
-                                    log::debug!("A: listener handoff failed: {e:#}");
-                                    false
-                                }
-                            };
-                            let _ = supervise::send_ack(aw, if ok { 1 } else { 0 });
-                            ok
-                        }
-                        Ok(None) => {
-                            // B died before writing (setup failure):
-                            // tell it not to exec — the write may hit
-                            // a closed pipe, which is exactly the point.
-                            let _ = supervise::send_ack(aw, 0);
-                            false
-                        }
-                        Err(e) => {
-                            log::debug!("A: reading the listener fd number failed: {e:#}");
-                            let _ = supervise::send_ack(aw, 0);
-                            false
-                        }
-                    };
-                    unsafe { libc::close(pr) };
-                    unsafe { libc::close(aw) };
-                    unsafe { libc::close(sa) };
-                    if !handed_off {
-                        log::debug!("A: no supervisor (handoff failed; B will not exec)");
-                    }
-                    // Reap B and exit with B's status: exit codes and
-                    // 128+signal propagate reliably through this fork
-                    // (probed in Phase 2). The kernel does not kill us
-                    // when B (the pid namespace's PID 1) dies
-                    // (decision #14) — we exit by choice, so no
-                    // orphans.
-                    // `EINTR` is retried, never fatal (decision #41):
-                    // A inherits S's narrow signal block (the three
-                    // forwarded signals only), so any other signal
-                    // that reaches it interrupts this wait — and a
-                    // fatal `EINTR` here used to exit 126 *without*
-                    // reaping B, leaving B (reparented to the host
-                    // init) running on forever, unsupervised.
-                    // decision #42: if the pdeathsig was delivered
-                    // while A was in one of its fast (non-blocking)
-                    // operations, tear down before entering the
-                    // blocking wait.
-                    a_pdeath_check(child.as_raw());
-                    let code = match waitpid_retry(child, "the app child", Some(&A_S_GONE)) {
-                        Ok(WaitStatus::Exited(_, code)) => code,
-                        Ok(WaitStatus::Signaled(_, sig, _)) => 128 + sig as i32,
-                        Ok(other) => {
-                            error!("unexpected wait status for the app child: {other:?}");
-                            126
-                        }
-                        // The pdeathsig escape (see `waitpid_retry`):
-                        // S is gone — kill B and leave.
-                        Err(e) if e.downcast_ref::<Errno>() == Some(&Errno::EINTR) => {
-                            a_tear_down(child.as_raw());
-                        }
-                        Err(e) => {
-                            error!("waiting for the app child failed: {e:#}");
-                            126
-                        }
-                    };
-                    std::process::exit(code);
-                }
-            }
-        }
-        ForkResult::Parent { child } => {
-            // S (us): the supervisor. We keep only the S↔A socketpair
-            // end (`ss`); the B→A pipe, the A→S end, and both ends of
-            // the verdict pipe are ours to drop here (decisions
-            // #23, #26). `ss` receives the notify listener from A
-            // (blocking; A sends it once B has handed up the fd
-            // number, or A exits early and `ss` sees EOF).
-            unsafe { libc::close(pr) };
-            unsafe { libc::close(pw) };
-            unsafe { libc::close(sa) };
-            unsafe { libc::close(ar) };
-            unsafe { libc::close(aw) };
-            // 5.4/Phase 6: this thread already has the forwardable
-            // signals (TERM/INT/HUP) blocked — the block was moved
-            // ahead of the session-bus scope call (before any fork or
-            // thread exists) so that even the zbus/tokio worker
-            // threads inherit it, and no default-action delivery can
-            // kill the process during the handoff. The forwarder
-            // thread (below) reads them from a signalfd and turns
-            // each into a signal at the app; if the earlier block
-            // failed, `fwd_mask` is `None` and forwarding is disabled
-            // (the pre-5.4 behavior) — the run itself does not
-            // depend on it.
-            log::debug!(
-                "S[{}]: arm=S (kept ss={}); waiting for the listener",
-                std::process::id(),
-                ss
-            );
-            // 5.2: the tagged Wayland socket is held *by this branch*
-            // (S, the supervisor) from here until the process exits:
-            // the listener copy and the reference pipe ("close" fd)
-            // drop only when `run_sandboxed` returns, and their
-            // close — the compositor's untag trigger — happens no
-            // later than the app's death (which is what ends this
-            // function).
-            if let Some(t) = &tagged {
-                log::debug!(
-                    "S: holding the tagged Wayland socket {} (close_fd {})",
-                    t.host_path,
-                    t.close_fd.as_raw_fd()
-                );
-            }
-
-            // The supervisor runs on a side thread so this one can
-            // block in `waitpid` for A. It services B's trapped
-            // syscalls; S itself never installs the filter.
-            let stop = Arc::new(AtomicBool::new(false));
-            let flags = Arc::new(AppSignalFlags::default());
-            let mut supervisor: Option<std::thread::JoinHandle<()>> = None;
-            // Assigned in both arms below (armed or not).
-            let forwarder: Option<std::thread::JoinHandle<()>>;
-            // decision #41: armed once the handoff completes, held to
-            // the end of the run (see the struct's docs).
-            let mut kill_guard = AppKillGuard::disarmed();
-            let handoff_ok = match supervise::recv_fd(ss) {
-                Ok(Some(notify)) => {
-                    // 5.4: A reported B's host-visible pid right after
-                    // the listener (same socket, same order).
-                    let app_pid = match supervise::recv_app_pid(ss) {
-                        Ok(Some(p)) => Some(p),
-                        _ => {
-                            log::debug!("S: no app pid reported; forwarding disabled");
-                            None
-                        }
-                    };
-                    // decision #41: the app is running; from this
-                    // instant, any exit of this process must not
-                    // leave its lineage behind (see the guard).
-                    kill_guard.sub_cgroup = Some(sub_cgroup.clone());
-                    unsafe { libc::close(ss) };
-                    log::debug!(
-                        "S[{}]: got the listener (fd {})",
-                        std::process::id(),
-                        notify.as_raw_fd()
-                    );
-                    match policy::capability_set(config, std::path::Path::new(&sandbox_runtime)) {
-                        Ok(caps) => {
-                            let stop2 = Arc::clone(&stop);
-                            supervisor = Some(std::thread::spawn(move || {
-                                supervise::supervisor(notify, caps, stop2)
-                            }));
-                        }
-                        Err(e) => {
-                            // Mediation needs the same capability set
-                            // that built the floor; without it we
-                            // cannot decide, so disable the supervisor
-                            // (the Landlock floor B installed still
-                            // holds). `notify` closes here.
-                            log::warn!(
-                                "supervisor: capability set unavailable ({e:#}); supervisor disabled"
-                            );
-                        }
-                    }
-                    forwarder = arm_signal_forwarder(
-                        fwd_mask.as_ref(),
-                        app_pid,
-                        Arc::clone(&flags),
-                        Arc::clone(&stop),
-                    );
-                    // 5.4: sd-notify — the app is running (or about
-                    // to exec), so the unit is up. No-op (and
-                    // `Ok`) when `$NOTIFY_SOCKET` is unset; a send
-                    // failure (socket gone) is logged, not fatal.
-                    if let Err(e) = sd_notify::notify(&[sd_notify::NotifyState::Ready]) {
-                        log::debug!("sd-notify READY=1: {e}");
-                    }
-                    true
-                }
-                _ => {
-                    // EOF (B died before the handoff) or a recv error:
-                    // nothing to supervise; the floor still holds in
-                    // whatever B ran.
-                    unsafe { libc::close(ss) };
-                    log::debug!("S: no supervisor (handoff did not complete)");
-                    // 5.4: arm the forwarder anyway (there is no app
-                    // pid to signal): a TERM/INT in this short window
-                    // is a clean shutdown (S exits 0, below) rather
-                    // than a signal stuck blocked, and a HUP keeps
-                    // its 129.
-                    forwarder = arm_signal_forwarder(
-                        fwd_mask.as_ref(),
-                        None,
-                        Arc::clone(&flags),
-                        Arc::clone(&stop),
-                    );
-                    false
-                }
-            };
-
-            // Reap A, which carries B's status. `EINTR` is retried,
-            // never fatal (decision #41): S blocks only the three
-            // signals it forwards, so any other signal that reaches
-            // it (a terminal session's TSTP/TTIN/TTOU/CHLD — even a
-            // plain SIGSTOP→SIGCONT cycle) interrupts the blocking
-            // wait, and a fatal `EINTR` here used to kill S — and
-            // with it the forwarder thread, whose TERM→KILL
-            // escalation is the only thing keeping B finite.
-            let code = match waitpid_retry(child, "the sandbox child", None)? {
-                WaitStatus::Exited(_, code) => code,
-                // 128+signal, the shell convention.
-                WaitStatus::Signaled(_, sig, _) => 128 + sig as i32,
-                other => {
-                    return Err(anyhow!(
-                        "unexpected wait status for the sandbox child: {other:?}"
-                    ));
-                }
-            };
-            // The app (and A) are gone: tell the supervisor and the
-            // forwarder to stop and join them (each exits within one
-            // poll tick; the forwarder's signalfd closes with its
-            // thread).
-            stop.store(true, Ordering::Relaxed);
-            if let Some(t) = supervisor {
-                let _ = t.join();
-            }
-            if let Some(t) = forwarder {
-                let _ = t.join();
-            }
-            // 5.2/5.4: the tagged Wayland socket closes exactly now
-            // that the app is dead: dropping S's listener copy and
-            // the reference pipe is what triggers the compositor's
-            // untag (the pipe's EOF), and that happens no later than
-            // this point. The path is captured before the drop: the
-            // cleanup below unlinks that one file by path (the untag
-            // already happened; a liveness probe could still be
-            // accepted by the compositor's now-dying dup).
-            let own_tagged = tagged.as_ref().map(|t| t.host_path.clone());
-            drop(tagged);
-            // Best-effort cleanup of the per-instance sub-cgroup: the
-            // app is dead, so it is empty (a parallel instance sharing
-            // the name may still hold it — that just makes the rmdir
-            // fail with ENOTEMPTY, which we ignore).
-            if let Err(e) = std::fs::remove_dir(&sub_cgroup)
-                && e.kind() != std::io::ErrorKind::NotFound
-            {
-                log::warn!("cleaning up the sub-cgroup {sub_cgroup} failed: {e}");
-            }
-            // Best-effort removal of the rootfs scratch (its mounts
-            // died with the children's mount ns; the directory
-            // itself is a plain host directory on /var/tmp).
-            let scratch = mounts::rootfs_scratch_dir(config);
-            if let Err(e) = std::fs::remove_dir_all(&scratch)
-                && e.kind() != std::io::ErrorKind::NotFound
-            {
-                log::warn!("cleaning up the rootfs scratch {scratch} failed: {e}");
-            }
-            // The scratch's parent may be left empty (a sibling
-            // instance still running makes this ENOTEMPTY — ignored).
-            if let Some(parent) = std::path::Path::new(&scratch).parent() {
-                let _ = std::fs::remove_dir(parent);
-            }
-            // 5.4: the per-instance runtime dir is no longer needed
-            // (the tagged socket, and whatever the app created in
-            // it). The step-1 carry is a *bind*, so the dir is still
-            // at its host path (decision #28). But the dir is
-            // *shared*: a long-lived sidecar (the `--proxy` relay,
-            // `dbus-proxy`, `xwayland`) may bind its public socket
-            // here too, and a blind `remove_dir_all` would destroy a
-            // running sidecar's socket file (decision #40) — so the
-            // removal spares the live ones; and it may be *owned by
-            // another run* (decision #51) — then only this run's own
-            // artifacts may go.
-            teardown_runtime_dir(&runtime_dir, own_tagged.as_deref(), runtime_dir_preexisting);
-            // 5.4: the signals S was asked to stop on override the
-            // app's status: HUP keeps the historical `apse`
-            // semantics — 129 (128+SIGHUP) — and a TERM/INT that
-            // reached S with no app to forward to (handoff failure)
-            // is a clean shutdown (0). When the app ran, its status
-            // (possibly after the forwarded-and-escalated stop) wins.
-            let code = if flags.hup.load(Ordering::Relaxed) {
-                129
-            } else if flags.term.load(Ordering::Relaxed) && !handoff_ok {
-                0
-            } else {
-                code
-            };
-            Ok(code)
-        }
+        // The intermediate child: see `a_branch` (never returns).
+        ForkResult::Child => a_branch(state),
+        // The supervisor (us): see `s_branch` (the branch that returns).
+        ForkResult::Parent { child } => s_branch(state, child),
     }
 }
 
