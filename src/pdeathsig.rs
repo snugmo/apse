@@ -1,88 +1,41 @@
-//! The `PR_SET_PDEATHSIG` lifetime backstop: when a process's
-//! parent dies — whatever the cause (exit, `SIGKILL`, a crash) —
-//! the kernel sends it the signal it holds. The delivery happens
-//! in `forget_original_parent` (`kernel/exit.c`:
-//! `group_send_sig_info(pdeath_signal, SEND_SIG_NOINFO, …)`),
-//! which no parent-side blocking, masking, or handler can prevent
-//! — exactly what a "the supervisor is gone" backstop needs.
+//! The `PR_SET_PDEATHSIG` lifetime backstop: when a process's parent dies —
+//! by exit, `SIGKILL`, or crash — the kernel delivers the signal the process
+//! armed, and no parent-side masking or handler can stop it. That is exactly
+//! what a "the supervisor is gone" backstop needs. Users: the `xwayland`
+//! satellite (decision #37, `SIGTERM`) and the run pipeline (decision #42,
+//! `SIGUSR1`).
 //!
-//! Users: the `xwayland` satellite (decision #37, `SIGTERM`) and
-//! the run pipeline (decision #42, `SIGUSR1`). The `dbus-proxy`
-//! sidecar has none of this (its kill-backstop is the decision-#36
-//! fd lifetime) and would be a candidate for the same belt.
+//! ## The 7.2 semantics the design depends on
 //!
-//! **Linux 7.2 semantics** (the running kernel; verified against
-//! the `v7.2.11` source, `~/src/linux`):
+//! (source-level verification in LESSONS and `selinux/README.md`)
 //!
-//! * `fork(2)` **resets** the value to 0 (`kernel/fork.c`:
-//!   `p->pdeath_signal = 0`) — it is *not* inherited. Every link
-//!   in a cascade must set it itself, after its own fork;
-//! * `execve` **clears** it on any *SID-changing* exec,
-//!   **unconditionally**: `selinux_bprm_committing_creds`
-//!   (`security/selinux/hooks.c:2545`, commit `4ac212ad4e8f`)
-//!   sets `current->pdeath_signal = 0` whenever the exec changes
-//!   the process's SID (`new_crsec->sid != new_crsec->osid`) —
-//!   the confined runs do (`apse_t` → `apse_app_t` /
-//!   `xserver_t`). No permission can prevent it (in particular,
-//!   this policy's granted `noatsecure` on the `apse_t` →
-//!   `apse_app_t` transition is irrelevant to it). The legacy
-//!   paths coexist: a *denied* `noatsecure` check sets
-//!   `bprm->secureexec` (the `xserver_t` transition, where it is
-//!   not granted, takes it), `fs/exec.c` clears the belt on
-//!   `secureexec` (setuid/setgid and a capability change set it
-//!   too), and `commit_creds` (`kernel/cred.c`) clears it
-//!   independently on an actual credential change. But on this
-//!   policy the unconditional SID-transition clear is the
-//!   mechanism that fires on every confined exec — including the
-//!   ones where `noatsecure` is granted. A *same-domain* exec
-//!   (unconfined) changes no SID and none of these fire, so the
-//!   pre-exec belt survives — which is why the run pipeline
-//!   builds the shim only in confined mode (the `xwayland`
-//!   satellite builds it unconditionally: its exec transitions to
-//!   `xserver_t` in confined mode and the re-arm is idempotent in
-//!   the other). (The shim was also field-verified necessary on
-//!   the decision-#37-era kernel, LESSONS #19–20; it covers any
-//!   kernel or exec that clears the belt.)
+//! * `fork(2)` **resets** the value to 0 — it is *not* inherited, so every
+//!   link in a cascade must arm it itself, after its own fork.
+//! * `execve` **clears** it on any SID-changing exec — every *confined* exec
+//!   does (`apse_t` → `apse_app_t` / `xserver_t`), so a process that execs
+//!   across the transition loses the belt; a same-domain (unconfined) exec
+//!   changes no SID and keeps it.
+//! * `PR_GET_PDEATHSIG` writes the value to the pointer in `arg2` and returns
+//!   0 (the ≤6.x convention of returning the value is gone).
 //!
-//!   **The `.so`'s label:** in confined mode `ensure_shim`
-//!   relabels the compiled `.so` to the module's dedicated
-//!   `apse_shim_t` type (setxattr — on this kernel `filecon`
-//!   does not label created inodes). A confined consumer maps it
-//!   with `PROT_EXEC`, which on 7.2 needs `file:execute`
-//!   (`file_map_prot_to_av`) — granted on `apse_shim_t` by the
-//!   two consumer types only, and on no base-policy type an
-//!   app can read from the instance runtime dir. A failed
-//!   relabel degrades like a failed build (a warning; the
-//!   confined consumer cannot map a mislabeled `.so`). And the
-//!   on-demand compile itself runs with the current context
-//!   *pinned* into the cred's one-shot exec context (written to
-//!   `/proc/self/attr/exec` before the vfork of `cc`, cleared
-//!   after): the vforked child shares this cred, and the explicit
-//!   context keeps the compiler in `apse_t` instead of the
-//!   module's `typetransition` dragging it into `apse_app_t`
-//!   (`apse_t + bin_t:process`), which lacks the `tmp_t`
-//!   grants for its temp files.
-//! * `PR_GET_PDEATHSIG` **writes the value to the pointer in
-//!   `arg2`** and returns 0 (or -EFAULT) — the ≤ 6.x convention of
-//!   returning the value is gone (`kernel/sys.c`).
+//! ## The belt is two layers for an execing process
 //!
-//! The belt is two layers for an execing process:
+//! * **pre-exec**: set the signal after the fork, before the exec (the fork
+//!   reset makes this the only way to arm it);
+//! * **post-exec (the shim)**: a small on-demand-compiled `LD_PRELOAD` `.so`
+//!   whose constructor re-arms the signal after the transition. `prctl(2)` is
+//!   not trapped by the sandbox's seccomp-notify filter, so the constructor is
+//!   safe under it; the loader's `openat` of the `.so` *is* trapped but
+//!   permitted (the file sits in the app's own writable runtime dir). In
+//!   confined mode the `.so` is relabelled to the module's `apse_shim_t` and
+//!   the on-demand `cc` runs under a pinned exec context — see
+//!   `selinux/README.md` (LESSONS #41–43).
 //!
-//! * **pre-exec**: set the signal after the fork, before the exec
-//!   (the `fork` reset makes this the only way to arm it);
-//! * **post-exec (the shim)**: a small `LD_PRELOAD` `.so` whose
-//!   constructor re-arms the signal after the transition.
-//!   `prctl(2)` is not trapped by the sandbox's seccomp-notify
-//!   filter, so the constructor is safe to run under it; the
-//!   loader's `openat` of the `.so` *is* trapped but permitted —
-//!   the file sits in the app's own writable runtime dir.
-//!
-//! A failed shim build (no `cc` on the host) degrades to the
-//! pre-exec belt alone: the protected process then runs without
-//! the post-exec backstop, and a supervisor that dies with a
-//! cleared belt leaves it behind until something else kills it
-//! (the same degradation decision #37 documents for the `Xwayland`
-//! satellite).
+//! A failed shim build (no `cc` on the host) degrades to the pre-exec belt
+//! alone: the protected process then runs without the post-exec backstop, and
+//! a supervisor that dies with a cleared belt leaves it behind until something
+//! else kills it (the same degradation decision #37 documents for the
+//! `Xwayland` satellite).
 
 use std::path::PathBuf;
 
