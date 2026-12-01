@@ -6,25 +6,21 @@
 //!
 //! Two rules, both fail-closed:
 //!
-//! * **No stealing.** A path a *live* process serves is never
-//!   touched. The liveness probe is a `connect(2)`: success means
-//!   the path is actively served — including a previous hung apse
-//!   that is still alive, or a name collision with a socket owned
-//!   by another service (e.g. the compositor's own wayland-1) — and
-//!   unlinking the file would break that owner (the live listener's
-//!   fd outlives the file, but every new connection by path dies).
-//!   A *stale* socket — connect refused, no process holds it — is
-//!   removed instead (a `bind(2)` onto an existing socket path is
-//!   `EADDRINUSE`). The probe itself creates one pending connection
-//!   on a live listener, which is closed immediately. (Decision
-//!   #40's probe, decision #50 for X.)
-//! * **Owner-only from birth.** A listener apse binds is tightened
-//!   to `0600` as part of the bind, and a failed tightening is a
-//!   bind failure: these sockets carry per-app security identity
-//!   (the tagged socket) or per-instance control channels (the arm
-//!   socket, the broker's), so the umask fallback the old
-//!   hand-rolled versions tolerated (a world-connectable file) is
-//!   refused.
+//! * **No stealing.** A path a *live* process serves is refused: the
+//!   liveness probe is a `connect(2)` (the one pending connection it
+//!   creates is closed immediately), and unlinking would break that
+//!   owner. A *stale* socket (connect refused, no process holds it)
+//!   is removed instead — `bind(2)` onto an existing socket path is
+//!   `EADDRINUSE`. (Decision #40's probe, decision #50 for X.)
+//! * **Owner-only from birth.** A listener is tightened to `0600` as
+//!   part of the bind, and a failed tightening is a bind failure:
+//!   these sockets carry per-app security identity (the tagged
+//!   socket) or per-instance control channels (the arm socket, the
+//!   broker's) — never a world-connectable file.
+//!
+//! The *why* (why a live path is refused rather than stolen, and
+//! why the old umask fallback was unsafe) lives in `PLAN.md`
+//! (decisions #40, #50) and `README.md` (Threat model).
 
 use std::fs;
 use std::io;

@@ -1,31 +1,23 @@
 //! `--focus` resolution for `apse arm` (PLAN 6.5.8): map the
 //! keyboard-focused window to the apse instance it belongs to.
 //!
-//! The chain, per the design:
-//!
-//! 1. ask the compositor for its window tree over the i3-IPC socket
-//!    (the same framed request `swaymsg -t get_tree` sends; no
-//!    subprocess, no new dependency). The dialect is version-dependent
-//!    (sway 1.12 vs. classic i3) and is detected by the *response*
-//!    magic — the wrong one is rejected with a reset;
-//! 2. take the `focused` node's **pid** — never its `app_id`, which
-//!    is the app's *self-reported* Wayland identity (foot: `foot`,
-//!    firefox: `org.mozilla.firefox`), not the security context's
-//!    (`app`), and indistinguishable between same-app instances;
-//! 3. resolve that pid to (app, instance): the in-sandbox env forces
-//!    `XDG_RUNTIME_DIR` to the instance dir, so `/proc/<pid>/environ`
-//!    parses straight; with `--proxy` the direct peer is the relay
-//!    (whose env carries the *host* runtime dir), so the fallback
-//!    matches the relay's bound instance listener in `/proc/net/unix`
-//!    (inode from the fd table's `socket:[N]` links; the socket file
-//!    itself is never *opened* — this kernel answers that with ENXIO);
-//! 4. the instance dir name is `<app>-<inst>` and the split is
-//!    ambiguous (both fields may contain `-`), so a candidate is only
-//!    adopted when the process's `apse` ancestor's cmdline names the
-//!    same pair (the run pipeline / relay always carry `--app-id`
-//!    and `--instance-id`). Anything else is a refuse-to-guess error:
-//!    a wrong guess is exactly the cross-instance leak the arm's
-//!    prompt exists to close.
+//! The chain: a dual-dialect i3-IPC `GET_TREE` from the compositor
+//! (sway 1.12 vs. classic; the dialect is detected by the *response*
+//! magic) yields the `focused` node's **pid** (never its `app_id`,
+//! which is the app's self-reported Wayland identity, not the
+//! security context's). The pid maps to (app, instance) via the
+//! in-sandbox `XDG_RUNTIME_DIR` in `/proc/<pid>/environ`, or — for
+//! the relay, whose env carries the host runtime dir — via its bound
+//! instance listener's inode (the fd table's `socket:[N]` links) in
+//! `/proc/net/unix` (the socket file itself is never opened; this
+//! kernel answers that with ENXIO). The dir name `<app>-<inst>`
+//! splits ambiguously, so a candidate is adopted only when an
+//! `apse` process (the pid itself or an ancestor) names the same
+//! pair via `--app-id`/`--instance-id`; anything else is a
+//! refuse-to-guess error. The *why* (a wrong guess is the
+//! cross-instance leak the arm's prompt closes) and the reply
+//! framing live in `PLAN.md` (decision #53) and `LESSONS.md` #94 —
+//! keep this module doc a map, not a re-statement.
 
 use anyhow::{Result, anyhow, bail};
 use serde_json::Value;

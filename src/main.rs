@@ -1,15 +1,16 @@
-//! apse — run a command in an in-process namespaced sandbox
-//! (`run`), tag a Wayland socket with an attached security context
-//! (`wayland`, the original single-purpose mode) and optionally relay
-//! sandboxed clients through a transparent proxy (`wayland --proxy`),
-//! run the clipboard prompt broker (`broker`), or list/resolve the
-//! broker's pending prompts (`decide`).
+//! apse — the subcommand CLI: logging, CLI parse (`src/cli.rs`),
+//! and dispatch to the subcommands (`run`, `wayland`, `broker`,
+//! `decide`, `arm`, `dbus-proxy`, `xwayland`).
 //!
-//! The rework (PLAN.md) makes this a subcommand-based CLI: the
-//! in-process sandbox (namespaces, private rootfs, landlock+seccomp
-//! via `nono`) is created by this binary itself, no containers. The
-//! transparent proxy and the prompt broker live in the library
-//! (`src/lib.rs`) and are driven by the subcommands below.
+//! SIGHUP is mode-dependent (PLAN.md decision #33): `run` terminates
+//! the app and exits 129 (no in-place rebuild of a live sandbox);
+//! the `wayland` modes treat it as a rebuild ([`sighup_reexec`]:
+//! in-place re-exec in `--listen` mode, a clean exit for a
+//! systemd restart when socket-activated).
+//!
+//! What each subcommand does and the threat model: `README.md`
+//! (The `apse` binary, The Wayland side, The transparent relay,
+//! The prompt broker and the decider); the decision log: `PLAN.md`.
 
 mod cli;
 mod focus;

@@ -1,15 +1,14 @@
 //! Shared test utilities: environment-mutating helpers and temporary
 //! directories, used across the crate's test modules.
 //!
-//! **These helpers are only safe because the test binary is run
-//! single-threaded** (`cargo test -- --test-threads=1`; see the CI
-//! workflow and LESSONS.md). `std::env::set_var`/`remove_var` are the
-//! C `setenv`/`unsetenv` and are undefined behaviour when *any* other
-//! thread touches the environment concurrently — not just other
-//! `with_env` callers, but plain readers like `temp_dir`, xdg, and
-//! clap `getenv`. `ENV_LOCK` serialises the `with_env` callers
-//! against each other; the single-threaded run is what keeps
-//! arbitrary readers out of the env at the same time.
+//! **These helpers are only safe with the test binary run
+//! single-threaded** (`cargo test -- --test-threads=1`): env
+//! mutation is undefined behaviour while *any* other thread touches
+//! the environment, so the single-threaded run is what keeps
+//! arbitrary readers (xdg, clap, `temp_dir`) out of it, and
+//! `ENV_LOCK` serialises the `with_env` callers against each other.
+//! The full lesson (the env UB, the fork deadlock) lives in
+//! `LESSONS.md` #15/#16.
 #![cfg(test)]
 
 use std::fs;

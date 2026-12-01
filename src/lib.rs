@@ -13,11 +13,10 @@
 //!   notification;
 //! * [`broker`] — the host-side consent broker (`broker` / `decide`):
 //!   answers the relay's `clipboard-read` prompts and fires the
-//!   `clipboard-write` notifications.
-//! * [`mcs`] — per-instance MCS categories (phase 8.2): each app
-//!   instance runs in its own SELinux category, so its processes are
-//!   unreachable from other instances (confined mode only; object
-//!   separation is the namespaced rootfs's job).
+//!   `clipboard-write` notifications;
+//! * [`mcs`] — per-instance MCS categories: each app instance runs in
+//!   its own SELinux category (confined mode only; what the category
+//!   actually isolates: `selinux/README.md`, PLAN.md decision #38).
 
 pub mod broker;
 pub mod dbus_proxy;

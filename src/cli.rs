@@ -1,11 +1,12 @@
-//! Command-line interface.
+//! The clap subcommand tree (`run`, `wayland`, `broker`, `decide`,
+//! `arm`, `dbus-proxy`, `xwayland`) and the cross-field validation
+//! clap cannot express ([`Cli::validate`]).
 //!
-//! A subcommand tree (PLAN.md §5): `run` is the sandboxed-execution
-//! path (ad-hoc for now; profile-driven in later phases); `wayland`
-//! is the original single-mode behaviour (a tagged Wayland socket),
-//! optionally relayed through the transparent proxy (`--proxy`);
-//! `broker` runs the clipboard prompt broker (a host user service);
-//! and `decide` lists or resolves the broker's pending prompts.
+//! The flag reference lives in `README.md` (The `apse` binary) and
+//! the design rationale in `PLAN.md` (§5 and the decision log); the
+//! per-struct field docs are the flag contract itself, so keep them
+//! accurate and complete — and this module doc a map, not a
+//! re-statement of them.
 
 use clap::builder::TypedValueParser;
 use clap::{Args, Parser, Subcommand};

@@ -14,11 +14,10 @@ use nix::sys::signalfd::{SfdFlags, SignalFd};
 /// default disposition.
 ///
 /// Built from `SigSet::all()` (sigfillset, all 64 bits) minus the
-/// seven fatal faults — **not** by iterating `Signal` values: the
-/// enum stops at 31, which would silently leave the real-time range
-/// (34-64) at its default-terminate disposition, letting a same-uid
-/// process (in in-sandbox mode, the sandboxed app itself) kill
-/// apse with `kill -34` and bypass the clean-shutdown path.
+/// seven fatal faults — **not** by iterating the `Signal` enum,
+/// which stops at 31 and would leave the real-time range (34-64) at
+/// its default-terminate disposition (a same-uid `kill -34` would
+/// then bypass the clean-shutdown path; see AGENTS.md, Facts).
 pub fn signal_mask() -> SigSet {
     let fatal = [SIGFPE, SIGILL, SIGSEGV, SIGBUS, SIGABRT, SIGTRAP, SIGSYS];
     let mut mask = SigSet::all();
