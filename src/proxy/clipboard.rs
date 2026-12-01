@@ -865,7 +865,6 @@ pub(crate) fn fd_class(fd: &OwnedFd) -> Option<FdKind> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::fd::{FromRawFd, IntoRawFd};
     use wayland_client::protocol::__interfaces::{
         WL_DATA_DEVICE_INTERFACE, WL_DATA_DEVICE_MANAGER_INTERFACE, WL_DATA_OFFER_INTERFACE,
         WL_DATA_SOURCE_INTERFACE,
@@ -1286,23 +1285,23 @@ mod tests {
         assert_eq!(fd_kind(&memfd()).unwrap(), FdKind::Memfd);
 
         let (pipe_read, _pipe_write) = std::io::pipe().unwrap();
-        let pipe_fd = unsafe { OwnedFd::from_raw_fd(pipe_read.into_raw_fd()) };
+        let pipe_fd = OwnedFd::from(pipe_read);
         assert_eq!(fd_kind(&pipe_fd).unwrap(), FdKind::Pipe);
         drop(pipe_fd);
 
         let (a, _b) = std::os::unix::net::UnixStream::pair().unwrap();
-        let socket_fd = unsafe { OwnedFd::from_raw_fd(a.into_raw_fd()) };
+        let socket_fd = OwnedFd::from(a);
         assert_eq!(fd_kind(&socket_fd).unwrap(), FdKind::Socket);
         drop(socket_fd);
 
         // A regular file must not pass (this is the whole point).
-        // Move the File out (into_raw_fd) so the OwnedFd below is
-        // the sole owner of the fd — a second owner would
-        // double-close on drop and abort the test process with an
-        // IO safety violation.
+        // `OwnedFd::from` moves the File, so the OwnedFd is the sole
+        // owner of the fd — a second owner would double-close on
+        // drop and abort the test process with an IO safety
+        // violation.
         let path = std::env::temp_dir().join(format!("apse-fdtest-{}", std::process::id()));
         let file = std::fs::File::create(&path).unwrap();
-        let file_fd = unsafe { OwnedFd::from_raw_fd(file.into_raw_fd()) };
+        let file_fd = OwnedFd::from(file);
         let err = fd_kind(&file_fd).unwrap_err();
         assert!(err.contains("not an in-memory channel"), "{err}");
         drop(file_fd);
@@ -1360,22 +1359,23 @@ mod tests {
         assert_eq!(fd_class(&memfd()), Some(FdKind::Memfd));
 
         let (pipe_read, _pipe_write) = std::io::pipe().unwrap();
-        let pipe_fd = unsafe { OwnedFd::from_raw_fd(pipe_read.into_raw_fd()) };
+        let pipe_fd = OwnedFd::from(pipe_read);
         assert_eq!(fd_class(&pipe_fd), Some(FdKind::Pipe));
         drop(pipe_fd);
 
         let (a, _b) = std::os::unix::net::UnixStream::pair().unwrap();
-        let socket_fd = unsafe { OwnedFd::from_raw_fd(a.into_raw_fd()) };
+        let socket_fd = OwnedFd::from(a);
         assert_eq!(fd_class(&socket_fd), Some(FdKind::Socket));
         drop(socket_fd);
 
         // A regular file is not an in-memory channel: `None`.
-        // Move the File out (into_raw_fd) so the OwnedFd below is the
-        // sole owner of the fd — a second owner would double-close on
-        // drop and abort the test process with an IO safety violation.
+        // `OwnedFd::from` moves the File, so the OwnedFd is the sole
+        // owner of the fd — a second owner would double-close on
+        // drop and abort the test process with an IO safety
+        // violation.
         let path = std::env::temp_dir().join(format!("apse-fdtest-{}", std::process::id()));
         let file = std::fs::File::create(&path).unwrap();
-        let file_fd = unsafe { OwnedFd::from_raw_fd(file.into_raw_fd()) };
+        let file_fd = OwnedFd::from(file);
         assert_eq!(fd_class(&file_fd), None, "a path must not be classified");
         drop(file_fd);
         let _ = std::fs::remove_file(&path);

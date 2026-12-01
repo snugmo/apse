@@ -140,7 +140,7 @@ mod wlr_tables;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, IoSlice, IoSliceMut};
 use std::mem::MaybeUninit;
-use std::os::fd::{AsFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -195,10 +195,9 @@ struct ProxySocket {
 
 impl ProxySocket {
     fn new(stream: UnixStream) -> Self {
-        // `OwnedFd::from_raw_fd` is a `FromRawFd` trait method in this
-        // toolchain; `UnixStream` exposes its fd via `IntoRawFd`.
-        let raw = stream.into_raw_fd();
-        let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+        // The stable `From<UnixStream>` moves the fd over — no
+        // `from_raw_fd` (and no `unsafe`) needed.
+        let fd = OwnedFd::from(stream);
         // Protocol sockets must not leak into child processes.
         if let Err(e) = rustix::io::fcntl_setfd(&fd, rustix::io::FdFlags::CLOEXEC) {
             warn!("could not set CLOEXEC on the protocol socket: {e}");
