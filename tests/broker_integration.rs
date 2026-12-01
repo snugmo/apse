@@ -1,23 +1,25 @@
 //! End-to-end tests of the broker's session decision socket: the
-//! real `apse broker` subcommand (interactive mode) bound by a
-//! subprocess. These drive the *daemon's* side of the protocol with
-//! raw N-D-JSON decider sessions (the `decide` subcommand is a thin
-//! wrapper over the same lines) and the *proxy's* side with held
-//! open `clipboard-read` connections, so they cover what the
-//! per-thread, poll-driven run loop promises:
+//! real `apse broker` (interactive mode) as a subprocess, with the
+//! daemon's side driven by raw N-D-JSON decider sessions (the
+//! `decide` subcommand wraps the same lines) and the proxy's side
+//! by held open `clipboard-read` connections — covering the
+//! per-thread, poll-driven run loop:
 //!
-//! 1. several prompts can be pending at once (the old serial loop
-//!    parked on the first consent and could not even accept the
-//!    next request);
-//! 2. the pending prompts are listed, oldest first, with their ids;
-//! 3. a prompt is resolved by id (or the oldest, untargeted), and
-//!    the waiting proxy receives the answer;
-//! 4. a prompt no one answers expires: the proxy gets a
-//!    `deny/timeout` and the prompt leaves the queue;
-//! 5. decides with nothing to resolve are refused with a reason;
-//! 6. a `clipboard-arm` pre-authorizes one matching read (the
-//!    one-shot arm map: replace-on-re-arm, mismatch/expiry neither
-//!    consume nor cover, `--auto-decide` refuses).
+//! 1. several prompts can be pending at once;
+//! 2. they are listed, oldest first, with their ids;
+//! 3. a prompt is resolved by id (or oldest, untargeted) and the
+//!    waiting proxy receives the answer;
+//! 4. an unanswered prompt expires: `deny/timeout` to the proxy,
+//!    the prompt leaves the queue;
+//! 5. a decide with nothing to resolve is refused with a reason;
+//! 6. a `clipboard-arm` pre-authorizes one matching read
+//!    (one-shot: re-arm replaces, mismatch/expiry neither consume
+//!    nor cover, `--auto-decide` refuses).
+//!
+//! The *why* (the daemon's protocol, the decision socket, the
+//! one-shot arm) lives in README.md (The prompt broker and the
+//! decider) and PLAN.md (6.5.8 / decision #53); keep this header a
+//! map, not a re-statement.
 
 use std::io::Write as _;
 use std::os::unix::fs::PermissionsExt as _;

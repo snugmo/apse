@@ -1,33 +1,30 @@
-//! Phase 8.4 — the in-process sandbox, integration-tested end to
-//! end through the real `apse run` subcommand (the built binary,
-//! spawned as a subprocess) with a small python3 probe as the app.
-//! The probe prints structured `KEY=VALUE` lines from inside the
-//! sandbox; the tests assert on them:
+//! The in-process sandbox, integration-tested end to end through
+//! the real `apse run` subcommand (the built binary, spawned as a
+//! subprocess) with a small python3 probe as the app. The probe
+//! prints structured `KEY=VALUE` lines from inside the sandbox; the
+//! tests assert on them:
 //!
 //! * **identity** — non-root uid (locked: `setuid(0)` fails), the
 //!   single-extent `uid_map`, PID 1 of its own pid namespace, the
-//!   cgroup-namespace root `0::/`, the `apse-<app>-<instance>`
-//!   hostname;
-//! * **the rebuilt rootfs** — fresh `/dev` (only the standard
-//!   nodes), fresh `/sys` (`/sys/fs` empty), fresh `/run` (only the
+//!   cgroup-namespace root `0::/`, the `apse-<app>-<instance>` hostname;
+//! * **the rebuilt rootfs** — fresh `/dev` (only the standard nodes),
+//!   fresh `/sys` (`/sys/fs` empty), fresh `/run` (only the
 //!   per-instance tree), fresh `/tmp`, a namespaced `/proc`; the
 //!   app's `$HOME` is a private per-app tree disconnected from the
 //!   real home (decision #43);
 //! * **the Landlock floor** — writes denied outside the granted
-//!   subtrees (the user-owned but ungranted `/run/user/<uid>`
-//!   root) and allowed inside them (the instance dir, `/tmp`, the
-//!   private per-app `$HOME`, decision #43), read-granted paths
-//!   unwritable; the seccomp filter active (`PR_GET_SECCOMP`
-//!   reports the filter mode);
+//!   subtrees (the ungranted `/run/user/<uid>` root) and allowed
+//!   inside them (the instance dir, `/tmp`, the private `$HOME`,
+//!   decision #43); read-granted paths unwritable; the seccomp
+//!   filter active (`PR_GET_SECCOMP` reports the filter mode);
 //! * **the network** — `shared` keeps the host netns (a host-side
 //!   listener is reachable through loopback); `--network=none`
 //!   denies `bind`/`connect` (even on loopback) and its netns
 //!   holds only loopback;
 //! * **the per-instance `/etc` (task 8.10)** — the generated
 //!   `hosts`/`hostname` (bound over the self-bind `/etc`) carry the
-//!   sandbox's own name: `/etc/hostname` matches the UTS hostname,
-//!   the name resolves to loopback from the generated `hosts` line,
-//!   and the files are read-only;
+//!   sandbox's own name (`/etc/hostname` matches the UTS hostname,
+//!   the name resolves to loopback from the `hosts` line), read-only;
 //! * **the tagged Wayland socket** — the app sees only the tagged
 //!   socket (`WAYLAND_DISPLAY` points at it; the only other entry
 //!   in the instance dir is the `etc` dir, task 8.10) and
@@ -40,13 +37,21 @@
 //!
 //! Everything runs as a regular user (unprivileged user + mount +
 //! pid + cgroup + ipc + uts + net namespaces, the single-extent
-//! map, the Landlock floor, the seccomp-notify filter). An
-//! environment that will not grant an unprivileged user namespace
-//! skips the suite: the run fails before the fork, with a
-//! diagnostic naming either the refused `unshare` or the setgroups
-//! write the kernel/LSM denied (Ubuntu 24.04+'s AppArmor
-//! restriction denies the write *after* a successful `unshare`); an
-//! environment without `/usr/bin/python3` skips it too.
+//! map, the Landlock floor, the seccomp-notify filter). The suite
+//! skips cleanly when `/usr/bin/python3` is absent, when the
+//! session `XDG_RUNTIME_DIR` is not the systemd-standard
+//! `/run/user/<uid>` (LESSONS.md #22), or when the environment
+//! will not grant an unprivileged user namespace — the run then
+//! fails before the fork, with a diagnostic naming the refused
+//! `unshare` or the setgroups write it denied (Ubuntu's AppArmor
+//! case; see `.github/workflows/ci.yml`).
+//!
+//! The *why* — the S→A→B pipeline, the rebuilt rootfs, the
+//! Landlock + seccomp floor, the signal/lifecycle behaviour —
+//! lives in `README.md` (Architecture, What the sandboxed app
+//! sees, Threat model) and the decision log in `PLAN.md` (Phase
+//! 8.4 describes this suite; decisions #28, #43); keep this header
+//! a map, not a re-statement.
 
 use std::io::{Read as _, Write as _};
 use std::net::TcpListener;

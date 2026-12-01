@@ -1,17 +1,15 @@
-//! Phase 0 of the proxy plan: verify assumptions A1 and A2 against the
-//! pinned wayland-client / wayland-protocols crates.
+//! Checks that the relay's protocol tables match the protocol XML in
+//! `protocols/`: the generated `wayland-client` `__interfaces` statics
+//! (A1) carry the name, version, per-message `signature`, and
+//! `child_interface` the XML describes, and `wl_registry.bind`'s
+//! untyped `new_id` (A2) expands on the wire to (interface, version,
+//! id) as the table says. The live-compositor assumptions (A3-A5:
+//! tagged-socket connect, `receive`/`send` fd forwarding, xwayland-
+//! satellite eagerness) are verified on a real system, not here.
 //!
-//! A1: `Proxy::interface()` / the generated `__interfaces` statics give a
-//!     `&'static Interface` (wayland-client's re-export of
-//!     `wayland_backend::protocol::Interface`) whose `requests` / `events`
-//!     `MessageDesc`s carry the wire `signature` and `child_interface`,
-//!     usable as a runtime signature table.
-//! A2: the untyped `new_id` of `wl_registry.bind` is expanded on the wire
-//!     to the interface string + version, like the table describes.
-//!
-//! A3-A5 (tagged-socket connect, `receive`/`send` fd forwarding,
-//! xwayland-satellite eagerness) require a live wlroots compositor and are
-//! verified on a real system, not here.
+//! Why the relay re-parses from these tables (rather than byte-relaying)
+//! and how the generated tables stay in sync with the XML: `README.md`
+//! (The transparent relay) and `PLAN.md` (6.5.6 Protocol-table CI).
 
 use wayland_client::backend::protocol::{AllowNull, ArgumentType, Interface};
 use wayland_client::protocol::__interfaces::{

@@ -1,69 +1,51 @@
-//! End-to-end tests of the transparent proxy: a fake compositor
-//! (`wayland-server`) behind the tagged socket, a real `wayland-client`
-//! in front of the public socket, with the apse relay between them.
+//! End-to-end tests of the transparent proxy relay (`apse wayland
+//! --proxy`): a fake compositor (`wayland-server`) behind the tagged
+//! socket, a real `wayland-client` in front of the public socket, the
+//! relay between them. The groups and their outcomes (the per-test
+//! docs spell each one out):
 //!
-//! The pass-through test verifies, in order, that the relay passes
-//! through:
-//! 1. the registry handshake (server -> client `wl_registry.global`),
-//! 2. bound globals (client -> server `wl_registry.bind`),
-//! 3. a request whose reply is an event (client `wl_display.sync` ->
-//!    server `wl_callback.done`),
-//! 4. an out-of-band fd argument (client `wl_shm.create_pool` ->
-//!    server, written back through by the fake compositor),
-//! 5. a second app session after the first one has gone (per-
-//!    connection isolation).
+//! 1. **pass-through** — the registry handshake, bound globals, a
+//!    reply-as-event (`wl_display.sync` → `wl_callback.done`), an
+//!    out-of-band fd argument (`wl_shm.create_pool`, written back
+//!    through), and a second session after the first has gone
+//!    (per-connection isolation);
+//! 2. **the global allowlist** — only allowlisted globals
+//!    announced, the allowed path working end to end, a hidden
+//!    global's `global_remove` never reaching the client, a `bind`
+//!    of a hidden name a fatal `invalid_object` that tears the relay
+//!    down;
+//! 3. **the selection receive-gate** — on `wl_data_device` and on
+//!    `wp_primary_selection_unstable_v1` (the gate covers both
+//!    protocols' `receive`): an app's own `set_selection` read-back
+//!    flows under every policy (its memfd gets the data); a foreign
+//!    read is consumed under `ClipboardPolicy::Deny` (empty memfd,
+//!    the compositor never sees it) and flows under `Allow`; the
+//!    selection audit records one size-only line per
+//!    `set`/`read`/`serve`/`clear` in each session;
+//! 4. **broker consent** — an auto-allow broker makes the foreign
+//!    read flow end to end, a counting stand-in that answers `deny`
+//!    proves the gate asked before dropping, and a stand-in that
+//!    answers after the proxy's deadline proves every failure path
+//!    fails closed (session intact, empty clipboard);
+//! 5. **the paste arm (6.5.8)** — a one-shot `clipboard-arm`
+//!    pre-sent through the real `BrokerCore` before the session: the
+//!    dropped foreign read is consumed by the arm, allowed without a
+//!    prompt, audited `gate=armed` (not `approved`), the data
+//!    flowing end to end;
+//! 6. **the copy-out gate (6.5.9)** — the opposite direction: the
+//!    app's `set_selection` (the *publication* of a selection — the
+//!    data would move out of the sandbox on a later `receive`) is
+//!    held until released on the per-instance arm socket (`apse arm
+//!    --out`) or expired (the app destroys its source; the TTL leg
+//!    is a unit test). The hold never reaches the compositor; the
+//!    release forwards the stored request and the app's read-back of
+//!    the echo flows end to end.
 //!
-//! The allowlist test runs the proxy with an active global allowlist
-//! (`wl_compositor` only) and verifies:
-//! 1. only the allowlisted globals are announced to the client,
-//! 2. the allowlisted path still works end to end (bind, sync),
-//! 3. a `global_remove` of a hidden global never reaches the client,
-//! 4. a `bind` of a hidden global name is rejected with a fatal
-//!    `wl_display.error` (`invalid_object`) that tears the relay down.
-//!
-//! The clipboard tests run the proxy with the Phase 3 receive-gate:
-//! a fake compositor that speaks the `wl_data_device` protocol, and
-//! an app that (1) puts its own data on the clipboard and reads it
-//! back, then (2) reads the selection after the compositor has
-//! switched it to a foreign (host-owned) source. Under
-//! `ClipboardPolicy::Deny` the gate must forward only the read-back
-//! of the app's own offer (the app's memfd gets the data) and
-//! consume the read of the foreign offer (the app's memfd stays
-//! empty, the compositor never sees the request); under
-//! `ClipboardPolicy::Allow` both reads reach the compositor and
-//! both memfds are filled.
-//!
-//! The primary-selection tests (Phase 5) run the same scenario on
-//! the `wp_primary_selection_unstable_v1` protocol: a fake
-//! compositor that speaks the zwp_* interfaces, and an app that
-//! copies and reads back its own primary selection, then reads the
-//! selection after the compositor switches it to a foreign (host
-//! desktop) source. The gate covers both protocols' `receive`
-//! requests, so the per-policy outcomes are identical to the
-//! clipboard tests'.
-//!
-//! The broker tests wire the deny gate to a broker (the Phase 4
-//! prompt broker): an auto-allow daemon makes the foreign read flow
-//! end to end, a counting stand-in that answers `deny` proves the
-//! gate consulted the broker before dropping, and a stand-in that
-//! answers after the proxy's deadline proves every failure path
-//! fails closed (read dropped, session intact, empty clipboard).
-//!
-//! The arm test (Phase 6.5.8) pre-sends a one-shot `clipboard-arm`
-//! for the instance through the real `BrokerCore` before the
-//! session; the dropped foreign read is then consumed by the arm,
-//! allowed without a prompt, and audited as `armed` (not `approved`)
-//! while the data flows end to end.
-//!
-//! The copy-out-gate tests (Phase 6.5.9) run the opposite
-//! direction: the proxy's copy-out gate holds the app's
-//! `set_selection` (the *publication* of a selection — the data
-//! would move out of the sandbox on a later `receive`) until it is
-//! released on the per-instance arm socket (`apse arm --out` pokes
-//! the holding relay) or expired (the app destroys its source, or
-//! the TTL elapses — the unit test covers the TTL). The hold never
-//! reaches the compositor; the release forwards the stored request
-//! and the app's own read-back of the echo flows end to end.
+//! The *why* — the relay's design, the receive-gate and audit-log
+//! rationale, the 6.5.8/6.5.9 arm flows — lives in `README.md` (The
+//! transparent relay, The prompt broker and the decider) and the
+//! decision log in `PLAN.md` (6.5.5, 6.5.8 / decision #53, 6.5.9);
+//! keep this header a map, not a re-statement.
 
 use std::io::{Read as _, Seek, SeekFrom, Write as _};
 use std::os::fd::{AsFd, OwnedFd};
@@ -1613,43 +1595,41 @@ fn clipboard_deny_is_audited_with_a_drop() {
 }
 
 // ------------------------------------------------------------------------
-// Phase 6.5.9: the copy-out gate (hold-and-release)
+// The copy-out gate (6.5.9): hold-and-release of the app's publication
 // ------------------------------------------------------------------------
 //
-// The gate is the opposite direction of the Phase 3/5 receive-gate:
-// the app's `set_selection` — the *publication* of a selection, the
-// one request that moves data *out* of the sandbox — is **held** by
-// the relay: the compositor never sees it, the host selection stays
-// what it was, and the data never leaves the sandbox. The hold is
-// released by an `apse arm --out` on the relay's per-instance arm
-// socket (the event loop pokes the holding relay's release
-// socketpair; the relay forwards the stored request bytes and
-// answers a frame) or expired (the app destroys its source, or the
-// 30 s TTL elapses — the TTL is covered by the unit test
-// `relay_expire_held_audits_and_clears_on_ttl`, the destroy by
-// [`gate_destroy_expires_hold`]).
+// The gate is the opposite direction of the receive-gate: the app's
+// `set_selection` — the *publication* of a selection, the one
+// request that moves data *out* of the sandbox — is **held** by the
+// relay: the compositor never sees it, the host selection stays what
+// it was, the data never leaves the sandbox. The hold is released by
+// an `apse arm --out` on the relay's per-instance arm socket (the
+// event loop pokes the holding relay; it forwards the stored
+// request and answers a frame) or expired (the app destroys its
+// source, or the 30 s TTL elapses — the TTL leg is the unit test
+// `relay_expire_held_audits_and_clears_on_ttl`).
 //
 // All six tests run under `ClipboardPolicy::Deny` with the gate on,
-// against the same data-device fake compositor as the clipboard
-// tests:
+// against the data-device fake compositor:
 //
-//   - [`gate_hold_keeps_selection_on_compositor`] — the hold: one
-//     `gate=held` audit line, and the compositor's `received` log
-//     stays empty (the set never crossed);
+//   - [`gate_hold_keeps_selection_on_compositor`] — the hold:
+//     `gate=held` audited, the compositor's log stays empty;
 //   - [`gate_release_forwards_and_echoes`] — the release: the ack,
-//     the compositor's echo, and the app's own read-back of the
-//     echo flowing end to end through the unchanged serve path;
+//     the compositor's echo, the app's read-back of it end to end;
 //   - [`gate_destroy_expires_hold`] — a `destroy` of the held
 //     source expires the hold (`gate=expired`); a later arm has
 //     nothing to release;
-//   - [`gate_arm_nothing_pending`] — an arm request with no relay
-//     at all: `released: false`, no audit;
+//   - [`gate_arm_nothing_pending`] — an arm with no relay:
+//     `released: false`, no audit;
 //   - [`gate_replace_keeps_latest`] — a second copy replaces the
-//     pending one; the release forwards only the latest;
+//     pending one; only the latest is forwarded;
 //   - [`gate_two_instances_isolated`] — two relays, one hold: the
-//     release map is keyed by selection, so exactly one `gate=held`
-//     and one `gate=released` line are produced (the audit identity
-//     is per-proxy, so the assertion is on the counts).
+//     selection-keyed release map isolates them (one `gate=held`,
+//     one `gate=released`).
+//
+// The *why* (why the arm socket is at the parent level, the release
+// map, the audit values) lives in `README.md` (The transparent
+// relay) and `PLAN.md` (6.5.9).
 
 /// The world of one gate test: a scratch dir with the public,
 /// tagged, and per-instance arm sockets; the gate proxy
@@ -2353,22 +2333,23 @@ fn gate_two_instances_isolated() {
 }
 
 // ------------------------------------------------------------------------
-// Phase 9 (the 6.5.5 serve-label refinement): the drag
+// The drag: serve records on the active drag source are labeled `drag`
 // ------------------------------------------------------------------------
 //
-// A `wl_data_source` is shared by the clipboard and the drag, and the
-// wire does not say which. The relay tracks the client's active drag
-// source (a `start_drag` that has not yet finished or been destroyed),
-// so the `send` (serve) records on that source are labeled
-// `selection=drag` rather than the shared `clipboard` label. This
-// exercises that through the full three-party path: a fake compositor
-// that completes a drag (enter → receive → send, then
-// dnd_drop_performed + dnd_finished), a real `wayland-client` app that
-// starts the drag and serves its own data, and the audit assertion
-// that the serve record carries `selection=drag` while the
+// A `wl_data_source` is shared by the clipboard and the drag, and
+// the wire does not say which, so the relay tracks the client's
+// active drag source (a `start_drag` that has not ended) and labels
+// its `send` (serve) records `selection=drag` (the 6.5.5
+// refinement). This drives it through the full three-party path — a
+// fake compositor that completes a drag (enter → receive → send,
+// then dnd_drop_performed + dnd_finished) and a real
+// `wayland-client` app that starts the drag and serves its own data
+// — and asserts the serve record carries `selection=drag` while the
 // (stable-protocol) read record next to it still carries
-// `selection=clipboard` — the exact contrast the refinement exists to
-// make.
+// `selection=clipboard`.
+//
+// The *why* of the refinement and the audit fields: `PLAN.md`
+// (6.5.5) and `README.md` (The transparent relay).
 
 /// The drag fake compositor. Like [`Srv2`], it answers everything the
 /// app asks for, but speaks the drag path: on `start_drag` it creates
@@ -2931,25 +2912,23 @@ fn drag_serve_is_audited_as_drag() {
 // Two fd-bearing messages in one datagram
 // ------------------------------------------------------------------------
 //
-// Regression test for the Phase 1 fd-misrouting defect in
-// `Relay::forward()`. A wayland client (or compositor) batches every
-// buffered message *and* every buffered fd into a single `sendmsg` on
-// flush; a multi-mime paste is therefore two `receive` requests with
-// two fds in one datagram, and `forward()` must hand the i-th message
-// of the batch the i-th fd in arrival order (it once peeled the
-// *tail* of the queue while the parse consumed the *front* — two fds,
-// a full swap).
+// Regression for the fd-misrouting defect in `Relay::forward()`
+// (the write-up: `docs/postmortems/fd-swap-fix-plan.md`, LESSONS.md
+// #1–#3): a client batches every buffered message *and* fd into one
+// `sendmsg` on flush, so a multi-mime paste is two `receive`
+// requests with two fds in one datagram, and `forward()` must hand
+// the i-th message the i-th fd in arrival order (it once peeled the
+// *tail* of the queue while the parse consumed the *front* — a full
+// swap).
 //
-// This drives the real three-party path: a fake compositor (`Srv4`)
-// announces two `wl_data_offer` objects — one per mime, each with its
-// own sentinel payload — and a real `wayland-client` app issues the
-// two `receive` requests back to back, inside one dispatch pass and
-// with no flush in between, so wayland-client's next flush carries
-// both requests and both fds in one `sendmsg`. The fake writes its
-// own sentinel into whichever fd each `receive` is handed; the
-// assertion is per-fd content — each app memfd must hold the payload
-// of the offer *it* asked about. Under the tail-slice defect the
-// two sentinels come back swapped.
+// Driven through the real three-party path: the fake compositor
+// (`Srv4`) announces two `wl_data_offer`s, one per mime, each with
+// its own sentinel payload, and the app issues the two `receive`s
+// back to back in one dispatch pass (no flush in between), so the
+// next flush carries both requests and both fds in one `sendmsg`.
+// The fake writes its sentinel into whichever fd each `receive` is
+// handed; the assertion is per-fd content — under the tail-slice
+// defect the two sentinels come back swapped.
 
 /// One sentinel per offer, distinct (even in length), so a
 /// cross-wired pairing is unambiguous.
@@ -3975,33 +3954,30 @@ fn primary_selection_deny_allows_own_readback_and_drops_foreign() {
     run_primary_session(apse::proxy::ClipboardPolicy::Deny);
 }
 
-/// Phase 4: the same three-party clipboard session, but with the
-/// proxy wired to a broker for the reads the gate drops. The gate
-/// is `Deny` in every case below, so the outcome differs from the
-/// Phase 3 deny test only through what the broker answers:
+/// The three-party clipboard session with the gate wired to a
+/// broker for the reads it drops. The gate is `Deny` in every case,
+/// so the outcome differs only through what the broker answers:
 ///
 /// * `AutoAllow`: the *real* broker daemon's per-connection path
-///   (`apse::broker::handle_connection` with `AutoDecide::Allow`)
-///   on its own socket. The foreign read must flow end to end: the
-///   gate drops it, the proxy asks, the allow opens the intent
-///   window, the read is forwarded, the compositor serves it, and
-///   the app's memfd gets the host data. Only an allow could do
-///   that under a deny gate.
-/// * `AutoDeny`: a stand-in broker that counts the proxy's asks and
-///   answers `deny`. The session must come out exactly like the
-///   Phase 3 deny test — and the counter proves the gate *asked*
-///   the broker rather than merely dropping in silence.
-/// * `Timeout`: a stand-in that answers only after the proxy's own
+///   (`apse::broker::handle_connection` with `AutoDecide::Allow`) on
+///   its own socket. The foreign read must flow end to end — only
+///   an allow could do that under a deny gate.
+/// * `AutoDeny`: a stand-in that counts the proxy's asks and
+///   answers `deny`: the session comes out exactly like a plain
+///   deny — the counter proves the gate *asked* before dropping.
+/// * `Timeout`: a stand-in that answers only after the proxy's
 ///   (short) deadline. Fail-closed: the read is dropped, the
-///   session completes, and the app sees an empty clipboard.
-/// * `Armed` (Phase 6.5.8): the test first sends a one-shot arm
-///   request for the instance over the broker socket (served by the
-///   *real* `BrokerCore::arm`), so when the gate later drops the
-///   foreign read the stand-in consumes the arm and answers
-///   `allow` with `via=armed`. The read must flow end to end exactly
-///   like the auto-allow case, but with no prompt ever involved —
-///   the difference shows up in the audit record (`armed`, not
-///   `approved`).
+///   session completes, the app sees an empty clipboard.
+/// * `Armed`: the test first sends a one-shot `clipboard-arm` for
+///   the instance over the broker socket (served by the *real*
+///   `BrokerCore::arm`); the dropped foreign read is consumed by the
+///   arm and answered `allow` with `via=armed` — end to end like the
+///   auto-allow case, no prompt ever involved; the difference shows
+///   up in the audit record (`armed`, not `approved`).
+///
+/// The arm's protocol and security model: `PLAN.md` (decision #53);
+/// the broker's protocol: `README.md` (The prompt broker and the
+/// decider).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum BrokerOutcome {
     AutoAllow,
