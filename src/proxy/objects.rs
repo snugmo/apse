@@ -189,53 +189,84 @@ impl ObjectTables {
         let limit = self.server_limit();
 
         // `wl_display.delete_id`: the server's confirmation that it has
-        // destroyed a client-range object. Both implementations send it
-        // only for IDs below the server-ID boundary, never for the
-        // display; anything else is a violation.
         if dir == Dir::ServerToClient && sender.name == "wl_display" && desc.name == "delete_id" {
-            let id = match &msg.args.first() {
-                Some(Argument::Uint(id)) => *id,
-                _ => return Err(BookkeepingError("malformed delete_id".into())),
-            };
-            if Some(id) == self.display {
-                return Err(BookkeepingError(format!(
-                    "delete_id on the wl_display object ({id})"
-                )));
-            }
-            if id == 0 {
-                return Err(BookkeepingError(
-                    "delete_id for object 0 (never allocated in this connection's convention)"
-                        .to_string(),
-                ));
-            }
-            if id >= limit {
-                return Err(BookkeepingError(format!(
-                    "delete_id for server-range object {id} (IDs at or above {limit:#x} are server-allocated; delete_id only confirms client objects)"
-                )));
-            }
-            match self.client.get_mut(&id) {
-                Some(e) => {
-                    e.server_destroyed = true;
-                    // The ID frees on the client when this confirmation
-                    // is processed and the client half is already done
-                    // (zombie removal in C, flag-gated removal in Rust).
-                    if e.client_destroyed {
-                        self.client.remove(&id);
-                    }
-                }
-                None => {
-                    return Err(BookkeepingError(format!(
-                        "delete_id for object {id} the proxy never saw"
-                    )));
-                }
-            }
+            self.apply_delete_id(msg, limit)?;
             return Ok(());
         }
 
         // A request on an object the client has already destroyed: both
-        // client implementations refuse to send one (Rust rejects in
-        // send_request; C marks the proxy destroyed), and the server
-        // would kill the connection for it. Fail closed.
+        self.apply_destroyed_request(dir, msg, desc, limit)?;
+
+        // A destructor request: the client half of the object's
+        self.apply_destructor_request(dir, msg, desc, limit)?;
+
+        // A destructor event: the object is one-shot — the server has
+        self.apply_destructor_event(dir, msg, desc, limit)?;
+
+        // NewId argument(s): create the object. Protocol rule: a request
+        self.apply_new_ids(dir, msg, desc, limit)?;
+        Ok(())
+    }
+
+    // `wl_display.delete_id`: the server's confirmation that it has
+    // destroyed a client-range object. Both implementations send it
+    // only for IDs below the server-ID boundary, never for the
+    // display; anything else is a violation.
+    fn apply_delete_id(
+        &mut self,
+        msg: &Message<u32, OwnedFd>,
+        limit: u32,
+    ) -> Result<(), BookkeepingError> {
+        let id = match &msg.args.first() {
+            Some(Argument::Uint(id)) => *id,
+            _ => return Err(BookkeepingError("malformed delete_id".into())),
+        };
+        if Some(id) == self.display {
+            return Err(BookkeepingError(format!(
+                "delete_id on the wl_display object ({id})"
+            )));
+        }
+        if id == 0 {
+            return Err(BookkeepingError(
+                "delete_id for object 0 (never allocated in this connection's convention)"
+                    .to_string(),
+            ));
+        }
+        if id >= limit {
+            return Err(BookkeepingError(format!(
+                "delete_id for server-range object {id} (IDs at or above {limit:#x} are server-allocated; delete_id only confirms client objects)"
+            )));
+        }
+        match self.client.get_mut(&id) {
+            Some(e) => {
+                e.server_destroyed = true;
+                // The ID frees on the client when this confirmation
+                // is processed and the client half is already done
+                // (zombie removal in C, flag-gated removal in Rust).
+                if e.client_destroyed {
+                    self.client.remove(&id);
+                }
+            }
+            None => {
+                return Err(BookkeepingError(format!(
+                    "delete_id for object {id} the proxy never saw"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    // A request on an object the client has already destroyed: both
+    // client implementations refuse to send one (Rust rejects in
+    // send_request; C marks the proxy destroyed), and the server
+    // would kill the connection for it. Fail closed.
+    fn apply_destroyed_request(
+        &mut self,
+        dir: Dir,
+        msg: &Message<u32, OwnedFd>,
+        desc: &MessageDesc,
+        limit: u32,
+    ) -> Result<(), BookkeepingError> {
         if dir == Dir::ClientToServer && Some(msg.sender_id) != self.display {
             let table = if msg.sender_id < limit {
                 &self.client
@@ -252,9 +283,18 @@ impl ObjectTables {
                 )));
             }
         }
+        Ok(())
+    }
 
-        // A destructor request: the client half of the object's
-        // lifetime is over.
+    // A destructor request: the client half of the object's
+    // lifetime is over.
+    fn apply_destructor_request(
+        &mut self,
+        dir: Dir,
+        msg: &Message<u32, OwnedFd>,
+        desc: &MessageDesc,
+        limit: u32,
+    ) -> Result<(), BookkeepingError> {
         if dir == Dir::ClientToServer && desc.is_destructor && Some(msg.sender_id) != self.display {
             let table = if msg.sender_id < limit {
                 &mut self.client
@@ -274,13 +314,22 @@ impl ObjectTables {
             }
             // If the object was unknown, sender_interface() already failed.
         }
+        Ok(())
+    }
 
-        // A destructor event: the object is one-shot — the server has
-        // destroyed it (no further confirmation for these) and the
-        // client consumes it on dispatch. Both implementations treat it
-        // as ending both halves. Client-range entries stay allocated
-        // until the delete_id confirmation frees them; server-range
-        // entries are removed (nothing else will ever free them).
+    // A destructor event: the object is one-shot — the server has
+    // destroyed it (no further confirmation for these) and the
+    // client consumes it on dispatch. Both implementations treat it
+    // as ending both halves. Client-range entries stay allocated
+    // until the delete_id confirmation frees them; server-range
+    // entries are removed (nothing else will ever free them).
+    fn apply_destructor_event(
+        &mut self,
+        dir: Dir,
+        msg: &Message<u32, OwnedFd>,
+        desc: &MessageDesc,
+        limit: u32,
+    ) -> Result<(), BookkeepingError> {
         if dir == Dir::ServerToClient && desc.is_destructor && Some(msg.sender_id) != self.display {
             let table = if msg.sender_id < limit {
                 &mut self.client
@@ -295,9 +344,18 @@ impl ObjectTables {
                 }
             }
         }
+        Ok(())
+    }
 
-        // NewId argument(s): create the object. Protocol rule: a request
-        // creates a client-owned object, an event a server-owned one.
+    // NewId argument(s): create the object. Protocol rule: a request
+    // creates a client-owned object, an event a server-owned one.
+    fn apply_new_ids(
+        &mut self,
+        dir: Dir,
+        msg: &Message<u32, OwnedFd>,
+        desc: &MessageDesc,
+        limit: u32,
+    ) -> Result<(), BookkeepingError> {
         for arg in &msg.args {
             let Argument::NewId(id) = arg else {
                 continue;
