@@ -1,45 +1,33 @@
 //! User namespace creation and the credential sequence (PLAN.md §3.1,
 //! decisions #9 and #10).
 //!
-//! Kernel rules (verified against the v7.2.11 source —
-//! `kernel/user_namespace.c` — and empirically on this machine):
+//! [`enter_userns`] claims the namespace and writes the maps;
+//! [`verify_locked`] asserts the resulting identity before the exec.
 //!
-//! * `uid_map`/`gid_map` accept **exactly one successful write**
-//!   (decision #9); after that the file is read-only for the life of
-//!   the process.
+//! Invariants this sequence must hold:
+//!
+//! * `setgroups` is written **before** the maps (and exactly once).
+//! * The maps accept **exactly one successful write** (decision #9);
+//!   after that they are read-only for the life of the process.
 //! * An unprivileged creator may write **only a single extent of
-//!   count 1 whose in-ns id equals its own uid/gid**
-//!   (`new_idmap_permitted()`; `create_user_ns()` sets the ns owner
-//!   to the creator's euid, so the "owner == euid" gate passes).
-//!   Multi-extent maps are unreachable for us: `mappings_overlap()`
-//!   forbids two extents sharing a parent id, and an unprivileged
-//!   creator can only map its own id — so the old two-entry
-//!   `0 → uid; uid → uid` map is EINVAL on modern kernels
-//!   (decision #10). bwrap works around this with the setuid
-//!   `newuidmap` helper; we deliberately don't.
-//! * `setgroups` must be written **before** the maps; while
-//!   setgroups is not allowed, the gid self-map is permitted
-//!   unprivileged as well.
+//!   count 1 whose in-ns id equals its own uid/gid** (decision #10),
+//!   so the map is `<real uid> <real uid> 1` (and the same for gid)
+//!   and in-ns `0` is unmapped. The identity therefore cannot move:
+//!   a second write is impossible (write-once) and `setresuid(0)` is
+//!   EINVAL.
+//! * The full ns capability set is held at exec — safe *by
+//!   construction of the map*: every ns-local capability (dac, kill,
+//!   ptrace, mount, …) acts only on the single mapped identity. The
+//!   hard privilege boundary is nono's landlock + seccomp filter
+//!   (Phase 4).
 //!
-//! So the map is the single extent `<real uid> → <real uid>` (and
-//! `<real gid> → <real gid>`). The process's in-ns id is the real
-//! uid **from the start** — its parent-ns id re-read through the map
-//! — and in-ns `0` is simply not in the map. The app can never be
-//! `0`, never another user, and can never move: a second map write
-//! is impossible (write-once), and `setresuid(0)` is EINVAL because
-//! `0` is unmapped.
-//!
-//! `set_cred_user_ns()` grants the creator **CAP_FULL_SET in the new
-//! ns**, and nothing in this sequence clears it — the capability
-//! set stays full at exec time. That is safe *by construction of the
-//! map*: every ns-local capability (dac, kill, ptrace, mount, …)
-//! acts only on the single mapped identity — our own uid/gid — and
-//! the mounts we make (phase 3) happen in our private mount ns. The
-//! hard privilege boundary is nono's landlock + seccomp filter
-//! (phase 4).
-//!
-//! Mapping a subuid range (for file ownership) needs a second extent
-//! and hence a setuid helper; deferred (decision #10).
+//! The kernel-source verification behind these rules (the write-once
+//! rule, `new_idmap_permitted`, why the old two-entry map is EINVAL,
+//! CAP_FULL_SET at exec) lives in `PLAN.md` §3.1 and decisions
+//! #9/#10; the identity's effect is summarized in `README.md`
+//! ("The sandbox: S → A → B"). A subuid range for file ownership
+//! would need a second extent and hence a setuid helper — deferred
+//! (decision #10).
 
 use std::io::{self, Write};
 

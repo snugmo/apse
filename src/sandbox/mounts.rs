@@ -1,45 +1,40 @@
 //! Private rootfs construction (PLAN.md §3.3) — the mount phase of
 //! the double fork, run in process A as ns-root of the fresh mount
-//! namespace.
+//! namespace. The order matters:
 //!
-//! The order matters:
-//!
-//! 1. **Before** `/` becomes read-only, copy out what must survive
-//!    it: the standard `/dev` node files, the `/sys` subpaths we
-//!    keep, and the per-instance runtime dir itself, bound into a
-//!    scratch dir on `/var/tmp` (outside every masked tree).
-//! 2. The one-shot recursive self-bind of `/` (`MS_BIND|MS_REC` —
-//!    verified unprivileged on 7.2.11). Everything below layers over
-//!    it. The `MS_RDONLY` that the §3.3 table once called for is
-//!    **not applicable**: on 7.2.11 it is silently dropped on a bind
-//!    of a foreign superblock, and the two-step
-//!    bind→`MS_REMOUNT|MS_RDONLY` is EPERM (the sb is owned by the
-//!    init user ns — probed; decision #21). Read-only semantics for
-//!    the host tree come from the app's real uid plus the nono
-//!    policy (Phase 4).
-//! 3. The volatile trees are rebuilt: `/dev` (fresh tmpfs + node
-//!    binds + a fresh devpts instance), `/sys` (fresh tmpfs + binds
-//!    of `devices/` and `class/` — the sysfs *mount root* cannot be
-//!    bound unprivileged, decision #18; the binds are not ro, #21),
-//!    `/run` (fresh tmpfs carrying **only** the per-instance dir),
-//!    `/tmp` (fresh tmpfs sized by the profile).
-//! 4. The app's **home and XDG dirs** (decision #43): the
-//!    per-app state tree (carried into the scratch in step 1) is
-//!    bound over `$HOME` and the XDG locations — the app's home is
-//!    a private dir, persistent across runs and disconnected from
-//!    the real home and the host desktop. A single plain
-//!    `MS_BIND` on a path under the self-bound `/` makes it
-//!    writable again (verified on 7.2.11; the textbook
-//!    bind+`MS_REMOUNT` two-step is EPERM for mounts we do not own
-//!    — and unnecessary).
+//! 1. **Before** the self-bind of `/`, copy out what must survive
+//!    it (the `/dev` node files, the `/sys` subpaths, the
+//!    per-instance runtime dir) into a scratch on `/var/tmp`
+//!    (decision #28).
+//! 2. The one-shot recursive self-bind of `/` (`MS_BIND|MS_REC`);
+//!    the `ro` flag is **not** set — it is silently dropped on a
+//!    bind of a foreign superblock and the two-step
+//!    bind→`MS_REMOUNT|MS_RDONLY` is EPERM (decision #21) — so
+//!    read-only semantics for the host tree come from the app's
+//!    real uid plus the nono policy (Phase 4).
+//! 3. The volatile trees are rebuilt as fresh tmpfs + binds (never
+//!    `mknod` — decision #19; mount roots cannot be bound
+//!    unprivileged — #18): `/dev` (+ a fresh devpts instance),
+//!    `/sys` (`devices/` + `class/`), `/run` (carrying **only** the
+//!    per-instance dir), `/tmp` (sized by the profile).
+//! 4. The app's **home and XDG dirs** (decision #43): the per-app
+//!    state tree (carried into the scratch in step 1) is bound over
+//!    `$HOME` and the XDG locations — one plain `MS_BIND` makes it
+//!    writable again (the `MS_REMOUNT` two-step is EPERM and
+//!    unnecessary, #21).
 //! 5. Masks: an empty tmpfs over the paths the app must not see.
 //! 6. `chroot("/")` into the assembled root.
 //!
 //! Everything happens **before** nono (Phase 4) is applied, so the
 //! app's seccomp filter never needs to permit `mount`/`mknod`.
+//! NUL-termination rule (decision #17): every path that crosses
+//! into a C interface goes through [cstr].
 //!
-//! NUL-termination rule (decision #17): every path that crosses into
-//! a C interface goes through [cstr].
+//! The step-by-step view of the assembled root (incl. the
+//! per-instance `/etc` files, step 7.5) lives in `README.md`
+//! ("What the sandboxed app sees") and `PLAN.md` §3.3 (decisions
+//! #17–#21, #28, #43/#44); keep this module doc a map, not a
+//! re-statement of them.
 
 use std::io;
 use std::os::unix::fs::{PermissionsExt, symlink};
@@ -154,23 +149,18 @@ pub(crate) fn prepare_app_state(cfg: &SandboxConfig) -> Result<()> {
 }
 
 /// Relabel the whole per-app state tree (`$XDG_STATE_HOME/apse` —
-/// *all* app trees, not just the current one) to the module's own
+/// *all* app trees, not just the current one) to the module's
 /// `apse_state_t`, replacing the `gconf_home_t` the gnome module's
-/// overly-broad `~/.local(/.*)?` filecon gave it. Two roles: the
-/// one-time migration of a pre-module tree (its inodes were born
-/// `gconf_home_t` before the named filetrans existed) and
-/// self-healing of any straggler (a child created before the
-/// filetrans was installed, or a custom `XDG_STATE_HOME` whose
-/// `apse` dir the filetrans never saw). Confined mode only — a
-/// no-op otherwise (the unconfined baseline has no module).
+/// overly-broad `~/.local(/.*)?` filecon gave it: a one-time
+/// migration of pre-module trees and self-healing of stragglers
+/// (children created before the filetrans was installed, or a
+/// custom `XDG_STATE_HOME` it never saw). Confined mode only — a
+/// no-op otherwise.
 ///
-/// Same mechanism as the `apse_shim_t` relabel in `pdeathsig`
-/// (the on-7.2 relabel path checks ownership, `relabelfrom`
-/// subject→old label, `relabelto` subject→new label, the class
-/// `validatetrans` constraint, and `filesystem:associate` new
-/// label→mount; the pre-check `getxattr` carries no MAC check), all
-/// granted to `apse_t` by the module. Best-effort: a failure is a
-/// warning, since the straggler simply keeps the label it has.
+/// Same mechanism as the `apse_shim_t` relabel in `pdeathsig` (the
+/// on-7.2 relabel path and its required grants: `selinux/README.md`);
+/// best-effort — a failure is a warning, the straggler simply keeps
+/// the label it has.
 fn relabel_state_tree(root: &Path) {
     if !apse::mcs::is_confined() {
         return;
@@ -453,44 +443,29 @@ pub(crate) fn etc_hosts_content(hostname: &str) -> String {
 }
 
 /// The per-instance `/etc` files (task 8.10): the instance's own
-/// UTS name must resolve on loopback. The host's `/etc/hosts` is
-/// carried by the `/` self-bind, but it knows nothing about the
-/// instance name, so `gethostbyname(gethostname())` would fall
-/// through to DNS with a nonexistent name — a real timeout in a
-/// shared netns, and a known misbehaviour trigger for apps that
-/// probe their own name. `hosts` and `hostname` are generated in
-/// the per-instance runtime dir (step 1) and step 7.5 binds them
-/// over the self-bind-layer `/etc`.
+/// UTS name must resolve on loopback (the host's `/etc/hosts`
+/// knows nothing about it — a lookup would fall through to DNS and
+/// time out). Generated in the per-instance runtime dir (step 1);
+/// step 7.5 binds them over the self-bind-layer `/etc`.
 ///
 /// The files are **static for the instance's lifetime**: written
 /// once, never refreshed (an in-sandbox `hostname <new>` changes
 /// the UTS name without touching them — a known limitation).
-/// Read-only for the app: the files are owned by the real uid —
-/// the app's — so DAC is no barrier (the 0644 mode keeps group/
-/// other out, but the owner bit is the app's); the read-only
-/// guarantee is the two floors, both of which grant no write
-/// (the Landlock file grants are `Read`; in confined mode the
-/// module's `apse_etc_t` rule is read-only).
-/// Write one /etc file, self-healing a pre-existing version this
-/// process cannot write (decision #52).
+/// Read-only for the app: the files are owned by the app's own uid,
+/// so DAC is no barrier — the read-only guarantee is the two
+/// floors (the Landlock file grants are `Read`; in confined mode
+/// `apse_etc_t` is read-only).
 ///
-/// The module's named filetrans labels these files by their *name*
-/// in the *creator's* mode (`apse_t` → `apse_etc_t`, unconfined
-/// → the parent's `user_tmp_t`); the label sticks to the inode
-/// across modes. A confined run (the relabeled installed binary)
-/// leaves the files `apse_etc_t`; a later run against the same
-/// instance in unconfined mode (a dev build, the test suite) then
-/// opens them as `unconfined_t`, which the module grants only
-/// `getattr`/`unlink` on `apse_etc_t` (the deliberate "an
-/// unconfined run may clean confined residue" grant — no `write`),
-/// so the truncate fails with EACCES and the whole run dies in
-/// setup (the 2026-11-19 `the_rootfs_matches_the_reference`
-/// failure: the file was written by a live confined instance, the
-/// unconfined test run could not rewrite it). Recreating the file
-/// is always safe: a fresh inode takes the filetrans result for
-/// whichever mode creates it, and a concurrent reader (the
-/// sandbox binds the file by inode at step 7.5) keeps the old
-/// inode regardless.
+/// Write one /etc file, self-healing a pre-existing version this
+/// process cannot write (decision #52): the module's named filetrans
+/// labels these files by their *name* in the *creator's* mode, and
+/// the label sticks to the inode across modes — so a confined
+/// write can later meet an unconfined run that the module grants
+/// no `write` on `apse_etc_t`, and the truncate fails EACCES
+/// (LESSONS #91). Recreating the file is always safe: a fresh
+/// inode takes the filetrans result for whichever mode creates it,
+/// and a concurrent reader (the sandbox binds the file by inode at
+/// step 7.5) keeps the old inode regardless.
 fn write_etc_file(path: &str, content: &str) -> Result<()> {
     match std::fs::write(path, content) {
         Ok(()) => Ok(()),

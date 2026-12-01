@@ -2,13 +2,15 @@
 //! (user → mount → pid → ipc → uts → cgroup → net), the private
 //! rootfs, and the landlock + seccomp policy applied via `nono`.
 //!
-//! Phase 1: the user namespace and the credential model ([userns] —
-//! the single-extent map, decision #10). Phase 2: the remaining
-//! namespaces ([namespaces]) and the double-fork in [run_sandboxed]
-//! that makes the app PID 1 of a fresh pid namespace. Phase 3: the
-//! private rootfs ([mounts]) and the per-app profiles
-//! (`crate::profile`). Phase 4: the Landlock floor and the
-//! supervisor-meditated seccomp-notify filter ([policy], [supervise]).
+//! The pipeline is the S → A → B triple-fork in [`run_sandboxed`]:
+//! [userns] is the credential model, [namespaces] the remaining
+//! namespaces, [mounts] the private rootfs (per-app profiles:
+//! `crate::profile`), [policy] the nono floor, and [supervise] the
+//! supervisor that mediates B's trapped syscalls. The design
+//! rationale — the S→A→B split, the handoff and verdict flow, the
+//! teardown — lives in `README.md` ("The sandbox: S → A → B") and
+//! `PLAN.md`; keep this module doc a map, not a re-statement of
+//! them.
 
 pub(crate) mod mounts;
 pub(crate) mod namespaces;
@@ -118,15 +120,14 @@ struct RunState<'a> {
 /// pdeathsig←S(`SIGUSR1`) and kills B, and B carries
 /// pdeathsig←A — re-armed across its confined exec by the
 /// `LD_PRELOAD` shim (`apse::pdeathsig`) — so no member of the
-/// lineage is left behind unsupervised.
+/// lineage is left unsupervised.
 ///
-/// `S` (us) never enters a namespace, so the app remains a normal,
-/// reappable child for signalling and `waitpid`. When `B` (PID 1)
-/// dies the kernel's pidns teardown does *not* kill `A` on this
-/// kernel (decision #14) — `A` reaps `B` and exits with `B`'s status
-/// by choice, so there are no orphans, and the exit code (or
-/// 128+signal) propagates to us through both forks (probed: reliable
-/// for exit codes and signals).
+/// `S` never enters a namespace, so the app remains a normal,
+/// reappable child. When `B` (PID 1) dies the kernel's pidns
+/// teardown does *not* kill `A` on this kernel (decision #14) —
+/// `A` reaps `B` and exits with `B`'s status by choice, so there
+/// are no orphans, and the exit code (or 128+signal) propagates
+/// through both forks.
 ///
 /// Setup failures inside a child are reported on stderr and exit
 /// with 126 (the shell convention for "cannot execute").
@@ -156,21 +157,16 @@ fn build_run_state<'a>(command: &'a [OsString], config: &'a SandboxConfig) -> Re
 
     // 5.4, amended in Phase 6: block the forwardable signals
     // (TERM/INT/HUP) on this thread before the session-bus scope
-    // call below. That call is driven on a tokio runtime built in
-    // `src/systemd.rs` — a *current-thread* one: a fresh local
-    // runtime per call (never a process-global one), and
-    // current-thread rather than multi-thread so that no background
-    // workers outlive the drop and linger across the fork that
-    // follows (`src/systemd.rs::with_local_runtime`). It therefore
-    // runs on *this* thread, which is why the block must be in place
-    // here: while `S` is blocked inside the D-Bus `block_on`, an
+    // call below: that call is driven on a current-thread tokio
+    // runtime (`src/systemd.rs::with_local_runtime`), so it runs on
+    // *this* thread — while `S` is inside the D-Bus `block_on`, an
     // unblocked default-action SIGTERM would take the whole process
     // down before the forwarder could service it. Blocked here, the
-    // three signals stay pending on every thread of the process; the
-    // forwarder (S branch, below) routes each to the app (decision
-    // #33). A keeps the block (it must survive a group-wide signal
-    // until it has reaped B); B unblocks before exec, so the app
-    // keeps its historical (unblocked) behavior.
+    // three signals stay pending on every thread (the block is
+    // inherited across the forks): the forwarder (S branch, below)
+    // routes each to the app (decision #33), A keeps the block until
+    // it has reaped B, and B unblocks before exec, so the app keeps
+    // its historical (unblocked) behavior.
     let mut fwd_mask = nix::sys::signal::SigSet::empty();
     for sig in [
         nix::sys::signal::Signal::SIGTERM,
@@ -584,18 +580,16 @@ fn a_branch(state: RunState) -> ! {
                 log::debug!("A: no supervisor (handoff failed; B will not exec)");
             }
             // Reap B and exit with B's status: exit codes and
-            // 128+signal propagate reliably through this fork
-            // (probed in Phase 2). The kernel does not kill us
-            // when B (the pid namespace's PID 1) dies
-            // (decision #14) — we exit by choice, so no
-            // orphans.
+            // 128+signal propagate reliably through this fork.
+            // The kernel does not kill us when B (the pid
+            // namespace's PID 1) dies (decision #14) — we exit
+            // by choice, so no orphans.
             // `EINTR` is retried, never fatal (decision #41):
             // A inherits S's narrow signal block (the three
             // forwarded signals only), so any other signal
             // that reaches it interrupts this wait — and a
-            // fatal `EINTR` here used to exit 126 *without*
-            // reaping B, leaving B (reparented to the host
-            // init) running on forever, unsupervised.
+            // fatal `EINTR` here would orphan B (reparented to
+            // the host init, unsupervised).
             // decision #42: if the pdeathsig was delivered
             // while A was in one of its fast (non-blocking)
             // operations, tear down before entering the
@@ -757,22 +751,13 @@ fn b_branch(state: RunState) -> ! {
     // is an arming, not a re-arm (the belt). In
     // confined mode the shim (the bridle) re-arms
     // it *after* the transition: the confined exec
-    // (`apse_t` → `apse_app_t`) changes the
-    // process's SID, and `selinux_bprm_committing_creds`
-    // (`security/selinux/hooks.c:2545`, commit
-    // `4ac212ad4e8f`) *unconditionally* zeros
-    // `pdeath_signal` on any SID change — no
-    // permission (not even the granted `noatsecure`)
-    // can prevent it. (The legacy `secureexec`
-    // clear in `fs/exec.c` — set on a *denied*
-    // `noatsecure` check, setuid, or a capability
-    // change — and `commit_creds`'s independent
-    // clear on an actual credential change are
-    // secondary: this policy grants `noatsecure` on
-    // this transition, and the uid/caps are
-    // unchanged.) In unconfined mode the exec
-    // changes no SID, the belt survives as is, and
-    // no shim is built (above) or loaded.
+    // changes the process's SID, and the kernel
+    // *unconditionally* zeros `pdeath_signal` on any
+    // SID change — no permission can prevent it
+    // (source-level detail: `apse::pdeathsig`). In
+    // unconfined mode the exec changes no SID, the
+    // belt survives as is, and no shim is built
+    // (above) or loaded.
     // `prctl` is not trapped by the filter
     // installed above, so the constructor is safe
     // to run under it; the loader's `openat` of the
@@ -1054,16 +1039,9 @@ pub(crate) fn run_sandboxed(command: &[OsString], config: &SandboxConfig) -> Res
 ///
 /// The pre-existing-dir arm is the same protection the *pre-fork*
 /// failure path got in decision #49, extended to the *post-run*
-/// path: a run that found the dir already there (a duplicate of a
-/// live instance, a `--wayland`-less run sharing an instance with a
-/// sidecar) must not sweep it at teardown. The 2026-11-19 incident
-/// is the evidence: a test run against a live instance's dir died
-/// in setup, and this teardown destroyed the live instance's
-/// `etc/` carry (the socket survived on the liveness probe alone,
-/// the plain files did not).
-///
-/// All steps are best-effort: a failure here only loses hygiene,
-/// never the run's result.
+/// path — a run that found the dir already there must never sweep
+/// it. All steps are best-effort: a failure here only loses
+/// hygiene, never the run's result.
 fn teardown_runtime_dir(dir: &str, own_tagged: Option<&str>, preexisting: bool) {
     if !preexisting {
         remove_runtime_dir(dir, own_tagged);
@@ -1083,17 +1061,12 @@ fn teardown_runtime_dir(dir: &str, own_tagged: Option<&str>, preexisting: bool) 
 }
 
 /// Best-effort removal of the per-instance runtime dir that spares
-/// the **live** sockets of the sidecars sharing it (decision #40).
-///
-/// The `--proxy` relay, the `dbus-proxy` sidecar, and the `xwayland`
-/// satellite all bind their public socket inside the same
-/// per-instance runtime dir the `run` pipeline creates. A blind
-/// `remove_dir_all` (the historical behaviour) destroyed a running
-/// sidecar's socket file: its listener fd survives the unlink, but
-/// the path is gone, so the next `run`'s carry handed the sandbox an
-/// empty dir and the app found no compositor ("no compositor
-/// running?"). The sidecar's own `--listen` path therefore outlives
-/// every `run`:
+/// the **live** sockets of the sidecars sharing it (decision #40)
+/// — the `--proxy` relay, the `dbus-proxy` sidecar, and the
+/// `xwayland` satellite all bind their public socket inside the same
+/// dir the `run` pipeline creates, and a running sidecar's
+/// `--listen` path outlives every `run` (a blind `remove_dir_all`
+/// would leave the app finding no compositor):
 ///
 /// * every **socket** file in the dir is liveness-probed with
 ///   `connect(2)` — the same test
@@ -1101,15 +1074,15 @@ fn teardown_runtime_dir(dir: &str, own_tagged: Option<&str>, preexisting: bool) 
 ///   to steal a socket — and kept while a live process serves it
 ///   (a successful connect; the probe connection is dropped
 ///   straight away). A refused connect is a stale socket of a dead
-///   server and is removed, exactly as `remove_dir_all` used to.
-///   A probe that fails for any other reason keeps the file: never
-///   destroy what cannot be identified.
+///   server and is removed. A probe that fails for any other
+///   reason keeps the file: never destroy what cannot be
+///   identified.
 /// * S's **own** tagged socket (`own_tagged`; it is served by the
 ///   compositor's dup, not by this process, and the compositor's
 ///   now-dying dup could still accept a probe) is unlinked by path
-///   without probing, as before.
+///   without probing.
 /// * everything else — the app's per-run state, dead sidecars'
-///   leftovers, subdirectories — is removed recursively, as before.
+///   leftovers, subdirectories — is removed recursively.
 /// * finally the dir itself is `rmdir`'d: it survives (logged)
 ///   while a kept socket remains in it, and is removed the first
 ///   time a run tears down with nothing live left — the cleanup is
@@ -1440,21 +1413,17 @@ fn a_tear_down(b_host_pid: i32) -> ! {
     std::process::exit(137);
 }
 
-/// A `waitpid` that retries `EINTR` (decision #41).
-///
-/// Both reapers live to block in `waitpid` and on nothing else: S
-/// blocks only the three signals it forwards (the signalfd thread
-/// is their sole consumer), and A inherits that block. Any *other*
-/// signal that reaches either of them — a terminal session's
-/// `SIGTSTP`/`SIGTTIN`/`SIGTTOU`/`SIGCHLD`, even a plain
-/// `SIGSTOP`→`SIGCONT` cycle (a signal sent without `SA_RESTART`
-/// is not restarted) — interrupts the blocking wait, and the old
-/// code treated the resulting `EINTR` as fatal in both places (S's
-/// `?`, A's `126` exit). Either death orphans B: a dead A reaps
-/// nothing, and a dead S takes the forwarder thread — and with it
-/// the 2 s KILL escalation — with it. Retrying turns the
-/// interrupt into a non-event; the [`AppKillGuard`] is the
-/// backstop for whatever still goes wrong.
+/// A `waitpid` that retries `EINTR` (decision #41): a reaper that
+/// must live must never die on an interrupted wait. Both reapers
+/// block only the three forwarded signals (S blocks them before
+/// spawning anyone, A inherits the block), so any *other* signal —
+/// a terminal session's `SIGTSTP`/`SIGTTIN`/`SIGTTOU`/`SIGCHLD`,
+/// even a `SIGSTOP`→`SIGCONT` cycle — interrupts the blocking
+/// wait, and either death orphans B: a dead A reaps nothing, and a
+/// dead S takes the forwarder thread — and with it the 2 s KILL
+/// escalation — with it. Retrying turns the interrupt into a
+/// non-event; the [`AppKillGuard`] is the backstop for whatever
+/// still goes wrong.
 ///
 /// `interrupted` (decision #42): when `Some` and set by the time
 /// an `EINTR` arrives, the retry loop stops and reports the
@@ -1485,22 +1454,20 @@ fn waitpid_retry(pid: Pid, what: &str, interrupted: Option<&AtomicI32>) -> Resul
 /// B is the sandbox's pid namespace's PID 1: while it lives, the
 /// app (and its descendants) live, and no signal from outside the
 /// namespace can default-kill it (decision #13) — a reparented B is
-/// immortal in practice. The supervision that keeps B finite (the
-/// forwarder thread's TERM→KILL escalation) runs inside S, so *any*
-/// exit of S with the app still alive (an error `?`, a panic) used
-/// to orphan the whole app forever.
+/// immortal in practice, and the supervision that keeps B finite
+/// (the forwarder thread's TERM→KILL escalation) runs inside S, so
+/// *any* exit of S with the app still alive (an error `?`, a
+/// panic) orphans the whole app.
 ///
-/// The guard is armed the moment the handoff completes and dropped
-/// at the end of S's run. Its sweep kills every process still in
-/// the instance sub-cgroup (`cgroup.procs` is recursive: B and all
-/// of its descendants — B entered the sub-cgroup with A, decision
-/// #20). The kernel's own zap of a dying pidns init is *not* relied
-/// on (decision #14: on 7.2.11 the SIGKILL to surviving members was
-/// empirically a no-op — strays reparent and survive). On the
-/// normal path the sweep is an empty no-op (B and its lineage have
-/// already been reaped, and the sub-cgroup has been removed); it
-/// fires — loudly, with a warning — only when a live process is
-/// found, i.e. exactly the incident it exists to end.
+/// Armed the moment the handoff completes, dropped at the end of
+/// S's run: its sweep kills every process still in the instance
+/// sub-cgroup (`cgroup.procs` is recursive: B and all of its
+/// descendants, decision #20); the kernel's own zap of a dying
+/// pidns init is *not* relied on (decision #14: the SIGKILL to
+/// surviving members is a no-op on this kernel). On the normal
+/// path the sweep is an empty no-op; it fires — loudly, with a
+/// warning — only when a live process is found, i.e. exactly the
+/// incident it exists to end.
 struct AppKillGuard {
     /// `None` until the handoff completes (no armed guard, no app).
     sub_cgroup: Option<String>,
@@ -1890,24 +1857,23 @@ mod tests {
         }
     }
 
-    /// Phase 5.1/5.2/5.3, end to end against the running compositor:
-    /// the tagged Wayland socket is created by S *ahead of the fork*
-    /// (5.1), carried into the sandbox by the rootfs build, and the
-    /// app's `WAYLAND_DISPLAY`/`XDG_RUNTIME_DIR` point at it (5.3),
-    /// so the app reaches only the tagged socket; the app's
-    /// `connect(2)` succeeds (the compositor holds the listener, the
-    /// supervisor mediates the allow). When the run ends, S's
-    /// listener copy and the reference pipe close with the process
-    /// (5.2) — the compositor untags on the pipe's EOF — and the
-    /// run's cleanup unlinks the socket file and removes the
-    /// per-instance runtime dir (5.4; decision #40 spares only
-    /// *foreign* live sockets, and there is no sidecar in this
-    /// test, so the dir goes).
+    /// End to end against the running compositor: the tagged
+    /// Wayland socket is created by S *ahead of the fork*, carried
+    /// into the sandbox by the rootfs build, and the app's
+    /// `WAYLAND_DISPLAY`/`XDG_RUNTIME_DIR` point at it, so the app
+    /// reaches only the tagged socket; the app's `connect(2)`
+    /// succeeds (the compositor holds the listener, the supervisor
+    /// mediates the allow). When the run ends, S's listener copy
+    /// and the reference pipe close with the process — the
+    /// compositor untags on the pipe's EOF — and the run's cleanup
+    /// unlinks the socket file and removes the per-instance runtime
+    /// dir (decision #40 spares only *foreign* live sockets, and
+    /// there is no sidecar in this test, so the dir goes).
     ///
     /// Needs a running wlroots compositor providing
-    /// `wp_security_context_v1` (this project's target desktop,
-    /// sway) for the pre-fork tag exchange: without one the test
-    /// skips (the three-check mirror of the integration suite's
+    /// `wp_security_context_v1` (the target desktop, sway) for the
+    /// pre-fork tag exchange: without one the test skips (the
+    /// three-check mirror of the integration suite's
     /// `wayland_tagged_socket_is_the_only_socket`) — CI runners are
     /// headless; with a compositor present, a failing tagged run is
     /// an honest failure.

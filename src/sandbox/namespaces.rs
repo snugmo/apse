@@ -4,50 +4,36 @@
 //!   A (the intermediate child):  mount → pid
 //!   B (the app, PID 1):          ipc → uts → cgroup → net (per mode)
 //!
-//! All findings below verified on 7.2.11-300.fc45 (Phase 2 probes):
+//! Requirements per namespace:
 //!
-//! * **mount**: `unshare(CLONE_NEWNS)` then
-//!   `mount(NULL, "/", NULL, MS_REC|MS_PRIVATE, NULL)` makes our view
-//!   private so host mount events don't propagate in (and Phase 3
-//!   mounts don't propagate out). Works with the ns-local CAP_SYS_ADMIN
-//!   from decision #10.
-//! * **pid**: `unshare(CLONE_NEWPID)` in `A`; the *next fork* (`B`) is
-//!   PID 1 of the new pidns. Teardown (decision #14): when `B` dies the
-//!   kernel's `zap_pid_ns_processes()` *does* run — it disables PID
-//!   allocation in the ns (a post-death `fork` fails with ENOMEM) — but
-//!   the SIGKILL it sends to the remaining members is **not
-//!   delivered** on this kernel (probed: strays and non-init members
-//!   keep running; strays get reparented across the namespace
-//!   boundary). There are therefore no orphans *by our design*: `A`
-//!   reaps `B` and exits with `B`'s status immediately (verified: exit
-//!   codes and 128+signal propagate reliably through the double fork),
-//!   and the kernel frees the ns object when the last member exits.
+//! * **mount**: make our view private (`MS_REC|MS_PRIVATE`) so host
+//!   mount events don't propagate in and the Phase-3 mounts don't
+//!   propagate out (ns-local CAP_SYS_ADMIN, decision #10).
+//! * **pid**: unshared in `A`; the *next fork* (`B`) is PID 1 of the
+//!   new pidns. Teardown (decision #14): the kernel's
+//!   `zap_pid_ns_processes()` disables PID allocation but its
+//!   SIGKILL is **not delivered** on this kernel, so there are no
+//!   orphans *by design*: `A` reaps `B` and exits with `B`'s status
+//!   immediately (exit codes and 128+signal propagate reliably
+//!   through the double fork).
 //! * **ipc / uts**: plain unshares; UTS sets the hostname
-//!   `apse-<app>-<instance>` (kernel limit 64 bytes; 65 is EINVAL —
-//!   probed).
-//! * **cgroup** (decision #12): the cgroup2 *filesystem* is **not**
-//!   re-rooted by the cgroup namespace on this kernel — the full tree
-//!   stays reachable by full path from inside the ns; only
-//!   `/proc/*/cgroup` is namespaced (the view is relative to the ns
-//!   root). So the dance is: **capture the full cgroup path before
-//!   unsharing** (afterwards `/proc/self/cgroup` reads `0::/`),
-//!   unshare (view root = the session cgroup), `mkdir` the sub-cgroup
-//!   at the full path, and move into it; the view then reads
-//!   `0::/<name>`. Creating a cgroup *directly under the cgroup2 root*
-//!   is EPERM for us (that needs init-userns CAP_SYS_ADMIN) — we never
-//!   do that; the sub-cgroup always sits under the session scope.
-//!   `rmdir` of the (then empty) sub-cgroup is done by the supervisor
-//!   after the instance dies (best effort).
-//! * **net**: per mode (PLAN §5). `shared` (default): no unshare — the
-//!   app keeps the host netns; nono filters it in Phase 4.
-//!   `none`: bare new netns with loopback brought up.
+//!   `apse-<app>-<instance>` (kernel limit 64 bytes — 65 is EINVAL).
+//! * **cgroup**: the per-instance sub-cgroup is created and entered
+//!   *before* `unshare(CLONE_NEWCGROUP)` so the app sees a clean
+//!   `0::/` (decisions #12/#20); the supervisor rmdirs it after the
+//!   instance dies (best effort).
+//! * **net**: `shared` (default) — no unshare, the app keeps the host
+//!   netns; `none` — a bare netns with loopback brought up.
 //!
-//! **Pidns-init signal immunity** (affects Phase 5.4, not this file):
-//! a pidns init carries `SIGNAL_UNKILLABLE`, so it *ignores* any
-//! default-disposition signal other than `SIGKILL`/`SIGSTOP`
-//! (`sig_task_ignored()` + `get_signal()` in kernel/signal.c). Signals
-//! it installs handlers for are delivered normally. Shutdown must
-//! therefore be TERM (the app handles it) with a KILL fallback.
+//! **Pidns-init signal immunity** (decision #13): a pidns init
+//! ignores any default-disposition signal other than `SIGKILL`/
+//! `SIGSTOP`, so shutdown must be TERM (the app handles it) with a
+//! KILL fallback.
+//!
+//! The verified kernel findings behind each of these (the 7.2.11
+//! teardown probe, the cgroup2 filesystem not being re-rooted, the
+//! sethostname limit) live in `PLAN.md` §3.2 and decisions
+//! #12–#14/#20.
 
 use std::io::{self, Write};
 

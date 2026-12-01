@@ -1,34 +1,23 @@
-//! The supervisor and the notify-listener handoff (PLAN.md Phase 4,
-//! decisions #22–#25).
+//! The supervisor loop and the notify-listener handoff (PLAN.md
+//! Phase 4, decisions #22–#27).
 //!
-//! B (the app) installs the *combined* seccomp-notify filter plus the
-//! Landlock floor ([`crate::sandbox::policy::apply`]), which yields a
-//! single notify-listener fd. That fd must be serviced by S (the
-//! supervisor, `apse` itself) so B's trapped syscalls get a verdict,
-//! but the fd is born inside B and B's `sendmsg` is itself trapped —
-//! so B can `SCM_RIGHTS` it to no one. The handoff therefore crosses
-//! the two process boundaries without any send from B (#23):
-//!
-//! ```text
-//! B  writes the listener's *fd number* to a pre-made B→A pipe.
-//! A  (B's direct parent — the only process Yama `ptrace_scope=1`
-//!    lets `pidfd_getfd` B) opens B by pidfd, `pidfd_getfd`s that
-//!    number into its own fd table, and `SCM_RIGHTS`es it to S over a
-//!    pre-made S↔A socketpair.
-//! S  receives the listener and runs the supervisor loop.
-//! ```
+//! B's combined seccomp-notify filter + Landlock floor
+//! ([`crate::sandbox::policy::apply`]) yields a single notify-listener
+//! fd that S must service. B's `sendmsg` is itself trapped, so B
+//! cannot `SCM_RIGHTS` it to anyone: B writes the listener's *fd
+//! number* to a pre-made B→A pipe; A (B's direct parent — the only
+//! process Yama `ptrace_scope=1` lets `pidfd_getfd` B) extracts it
+//! into its own fd table and `SCM_RIGHTS`es it to S over a pre-made
+//! S↔A socketpair; S then runs the supervisor loop (the full flow:
+//! `PLAN.md`, decision #23).
 //!
 //! The supervisor's role is *mediation and logging, never expansion*
-//! (#25): for `openat`/`openat2` it resolves the path and confirms it
-//! is inside the granted subtrees (the same `CapabilitySet` that built
-//! the Landlock floor, so they cannot disagree), then either lets the
-//! syscall run (Landlock re-asserts the floor) or answers `EACCES` and
-//! logs it; for the socket syscalls it mediates AF_UNIX only — a
-//! pathname socket must be one the capability set granted, and
-//! abstract/unnamed sockets are denied; every non-UNIX address family
-//! passes through (the network mode governs it). It never opens a path
-//! on the app's behalf or injects an fd, so it can never widen what
-//! the floor already allows.
+//! (#25): `openat`/`openat2` are checked against the same
+//! `CapabilitySet` that built the Landlock floor (so the two cannot
+//! disagree), and the socket syscalls are mediated for AF_UNIX only;
+//! it never opens a path on the app's behalf or injects an fd, so it
+//! can never widen what the floor already allows (and a failed
+//! verdict answers EPERM rather than hanging the app — #32).
 
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::Arc;

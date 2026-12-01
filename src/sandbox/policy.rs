@@ -46,15 +46,14 @@ pub(crate) fn capability_set(config: &SandboxConfig, instance_dir: &Path) -> Res
     // The per-instance /etc files (task 8.10): `hosts`/`hostname`
     // are generated in A and bound over the self-bind-layer /etc.
     // Landlock matches **inodes**, and a single-file bind is not
-    // *beneath* `/etc` in the dentry tree, so the `/etc` directory
-    // grant above does not reach them — the rules must be on the
-    // file inodes (`allow_file`, not `allow_path`). The same pure
-    // function runs in S (where `/etc/hosts` is still the host's
-    // real file — redundant but consistent) and in B, after the
-    // build (where it is the scratch inode — the one the floor
-    // enforces). Read-only: the app must not be able to mutate its
-    // own identity (the confined-mode mirror is the module's
-    // read-only `apse_etc_t` rule).
+    // *beneath* `/etc` in the dentry tree, so the `/etc` grant
+    // above does not reach them — the rules must be on the file
+    // inodes (`allow_file`, not `allow_path`). The same pure
+    // function runs in S (where the path is the host's real file)
+    // and in B, after the build (the scratch inode the floor
+    // enforces). Read-only: the app must not mutate its own
+    // identity (confined-mode mirror: the module's `apse_etc_t`
+    // rule — `selinux/README.md`).
     for f in ["/etc/hosts", "/etc/hostname"] {
         caps = caps
             .allow_file(f, AccessMode::Read)
@@ -188,20 +187,17 @@ compile_error!("the ptrace-deny filter needs the native audit arch + ptrace nr")
 ///  9: ret ERRNO | EPERM              ; ptrace(2)
 /// ```
 ///
-/// Installed as a **second** seccomp filter, *after* nono's
-/// seccomp-notify filter (so it is evaluated **first** — seccomp
-/// filters run newest-first; a `SECCOMP_RET_ALLOW` passes the
-/// syscall on to the next, older filter, while the only terminal
-/// verdict this program issues is its own `ERRNO`). `ALLOW` lets
-/// everything but `ptrace` fall through to nono's filter, whose
-/// openat notify and AF_UNIX trap still apply unchanged. No
-/// `SECCOMP_FILTER_FLAG_NEW_LISTENER` here: only one filter per
-/// process may own a listener fd (nono's already does) — this
-/// plain filter needs none.
+/// Installed as a **second** filter, *after* nono's notify filter:
+/// seccomp filters run newest-first, so this is evaluated first,
+/// and `ALLOW` passes everything but `ptrace` on to nono's (whose
+/// openat notify and AF_UNIX traps still apply; the only terminal
+/// verdict this program issues is its own `ERRNO`). No
+/// `SECCOMP_FILTER_FLAG_NEW_LISTENER` — one filter per process may
+/// own a listener fd (nono's does).
 ///
 /// The architecture guard returns `EPERM` on a mismatch, exactly
-/// like nono's main filter: compat-ABI processes are already dead
-/// under that guard, so this changes nothing for them.
+/// like nono's main filter (compat-ABI processes are already dead
+/// under that guard).
 ///
 /// The X32 check loads the **syscall number**, not the arch field:
 /// `syscall_get_arch()` never reports the X32 marker on x86 — it
