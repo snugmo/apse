@@ -393,6 +393,20 @@ it before non-trivial changes (the full write-ups live in
   real-time range (34-64) at its default-terminate disposition, letting
   a same-uid process kill apse with `kill -34` (see
   `proxy::proxy_signal_mask`).
+- **`unsafe` hygiene convention:** every `unsafe` block whose
+  safety rests on something this code does — an fd/file
+  ownership handoff (`from_raw_fd`/`borrow_raw`, a close whose
+  pairing must be known, a CLOEXEC flag), a fork/exec step, a
+  pointer derived from a Rust value, or a state invariant (a
+  set mask, a held lock, a probed path) — carries a `// SAFETY:`
+  note stating that invariant; `src/fds.rs`, `src/pdeathsig.rs`
+  and the handoff sites in `proxy/` and the satellites are the
+  model. Thin wrappers around syscalls that only pass values
+  through, where the call's own contract is the safety argument
+  (`close`, `kill`, `umask`, `unshare`, `getres*`, …), are
+  exempt — a note there would be noise, while a missing one at
+  an ownership site hides a real invariant. When in doubt, write
+  the note.
 - The supervisor services **every** trapped notification on the
   listener: `handle_notif` dispatches by syscall number with no pid
   filter, so children of the app that inherit the seccomp filter are
