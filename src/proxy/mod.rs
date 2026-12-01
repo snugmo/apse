@@ -1451,6 +1451,9 @@ impl<'a> RelayContext<'a> {
     // crashing. An error here (a `receive` fd that is not an
     // in-memory channel, in either policy) fails the connection
     // closed.
+    /// The interceptors (Phase 2+3+5+6+9): the selection read gate,
+    /// the serve audit (the copy-out), and the global allowlist.
+    /// Everything not matched is forwarded.
     fn intercept(
         &mut self,
         down: &ProxySocket,
@@ -1459,116 +1462,14 @@ impl<'a> RelayContext<'a> {
         sender: &Interface,
         msg: &Message<u32, OwnedFd>,
     ) -> Result<ForwardAction, RelayEnd> {
-        let action = if dir == Dir::ClientToServer
+        if dir == Dir::ClientToServer
             && desc.name == "receive"
             && matches!(
                 sender.name,
                 "wl_data_offer" | "zwp_primary_selection_offer_v1"
-            ) {
-            // Which selection the read is about (for the broker
-            // prompt and the audit; both protocols read identically
-            // from here).
-            let primary = sender.name == "zwp_primary_selection_offer_v1";
-            let selection = if primary { "primary" } else { "clipboard" };
-            // The request is `receive(mime, fd)`: the mime names the
-            // data, the fd is the app's in-memory channel the
-            // selection owner will fill.
-            let mime = first_str_arg(msg).unwrap_or_default();
-            let recv_fd = first_fd_arg(msg);
-
-            let decision = self
-                .clipboard
-                .on_receive(msg, primary)
-                .map_err(RelayEnd::Protocol)?;
-
-            // The gate's decision as the audit spells it. A forward
-            // is either the policy's own allow (`forward`) or a
-            // broker approval (`approved`); a drop is a policy deny,
-            // a broker deny, a timeout, or an unreachable broker
-            // (`dropped` — fail closed).
-            let (final_action, gate) = match (decision.action, self.broker) {
-                (ForwardAction::Forward, _) => (ForwardAction::Forward, "forward"),
-                // The gate dropped a read of a foreign selection (the
-                // `deny` policy with no active consent window). If a
-                // prompt broker is configured, ask the user before
-                // consuming the fd: an allow opens the gate's intent
-                // window (this read, and the burst that comes with
-                // it, go through) and the read is forwarded; a deny,
-                // a timeout, or an unreachable broker keeps the drop
-                // (fail closed).
-                (ForwardAction::Drop, Some(broker)) => match broker.ask(selection, &mime) {
-                    Ok(AskOutcome::Allow { via }) => {
-                        self.clipboard.unlock(Instant::now() + broker.window);
-                        // Phase 6.5.8: an allow from a consumed arm
-                        // is audited `armed`, not `approved` (the
-                        // user's gesture was the arm, not a
-                        // per-prompt answer); the intent window and
-                        // the forward are the same either way.
-                        let (gate, how) = match via {
-                            Some(v) => {
-                                ("armed", format!("a consumed arm ({v}) authorized the read"))
-                            }
-                            None => ("approved", "the user approved the read".to_string()),
-                        };
-                        info!(
-                            "{selection} gate: {how}; the intent window ({} ms) opens foreign reads",
-                            broker.window.as_millis()
-                        );
-                        (ForwardAction::Forward, gate)
-                    }
-                    Ok(AskOutcome::Deny) => (ForwardAction::Drop, "dropped"),
-                    Err(e) => {
-                        warn!(
-                            "{selection} gate: the broker is unreachable ({e}); dropping the read"
-                        );
-                        (ForwardAction::Drop, "dropped")
-                    }
-                },
-                (ForwardAction::Drop, None) => (ForwardAction::Drop, "dropped"),
-            };
-
-            // Phase 9: audit the read, and arrange to measure the
-            // payload. The size is only known after the (possibly
-            // never) write: a dropped read's fd stays empty (0
-            // bytes, emitted now); a forwarded/approved read's fd is
-            // filled out-of-band by the selection owner — a memfd is
-            // probed for its size, a stream (pipe/socket) reports
-            // none (the field is then omitted).
-            let mut record = AuditRecord {
-                selection,
-                action: "read",
-                origin: Some(decision.origin.as_str()),
-                mime: Some(mime),
-                gate: Some(gate),
-                fd_kind: Some(decision.fd_kind.as_str()),
-                payload_bytes: None,
-            };
-            if final_action == ForwardAction::Drop {
-                // The fd was never handed to the compositor: it
-                // stayed empty, which is the truth the record keeps.
-                record.payload_bytes = Some(0);
-                self.audit.audit(&record);
-            } else {
-                let measurable = decision.fd_kind == FdKind::Memfd;
-                if let (true, Some(fd)) = (measurable, recv_fd) {
-                    match SizeProbe::new(fd, record.clone()) {
-                        Ok(p) => self.probes.push(p),
-                        Err(e) => {
-                            // A dup failure does not break the relay
-                            // (the read still goes through); the
-                            // record is emitted without a size.
-                            warn!(
-                                "read audit: dup of the receive fd failed ({e}); emitting without a size"
-                            );
-                            self.audit.audit(&record);
-                        }
-                    }
-                } else {
-                    self.audit.audit(&record);
-                }
-            }
-
-            final_action
+            )
+        {
+            self.intercept_selection_read(sender, msg)
         } else if dir == Dir::ServerToClient
             && desc.name == "send"
             && matches!(
@@ -1576,50 +1477,113 @@ impl<'a> RelayContext<'a> {
                 "wl_data_source" | "zwp_primary_selection_source_v1"
             )
         {
-            // Phase 9: audit the serve. A `send(mime, fd)` on the
-            // app's source object is the compositor telling the app
-            // to write its own data for a requester's read — the
-            // per-mime byte flow behind a `set`/`start_drag`. The
-            // data is the app's (a copy-out), so the origin is `own`
-            // and there is no gate; we record the mime, the fd's
-            // class, and (when measurable) the size the app writes.
-            // The event is always forwarded (the app is entitled to
-            // it; no interceptor drops a `send`).
-            let selection = if sender.name == "zwp_primary_selection_source_v1" {
-                "primary"
-            } else {
-                // A `wl_data_source` is shared by the clipboard and
-                // the drag, and the wire does not say which: this
-                // one is the client's active drag source (a
-                // `start_drag` that has not yet finished or been
-                // destroyed — the 6.5.5 refinement), so its serves
-                // are labeled `drag`; every other source's stays
-                // `clipboard`.
-                if self.clipboard.active_drag_source() == Some(msg.sender_id) {
-                    "drag"
-                } else {
-                    "clipboard"
+            self.intercept_selection_serve(sender, msg)
+        } else if sender.name == "wl_registry" {
+            self.intercept_registry(down, dir, desc, msg)
+        } else {
+            Ok(ForwardAction::Forward)
+        }
+    }
+
+    /// A selection *read* (`data_offer.receive` on the stable clipboard
+    /// or the primary protocol): the gate's decision, the broker
+    /// consent prompt (when the gate dropped a foreign read), the audit
+    /// record, and the size probe.
+    fn intercept_selection_read(
+        &mut self,
+        sender: &Interface,
+        msg: &Message<u32, OwnedFd>,
+    ) -> Result<ForwardAction, RelayEnd> {
+        // Which selection the read is about (for the broker
+        // prompt and the audit; both protocols read identically
+        // from here).
+        let primary = sender.name == "zwp_primary_selection_offer_v1";
+        let selection = if primary { "primary" } else { "clipboard" };
+        // The request is `receive(mime, fd)`: the mime names the
+        // data, the fd is the app's in-memory channel the
+        // selection owner will fill.
+        let mime = first_str_arg(msg).unwrap_or_default();
+        let recv_fd = first_fd_arg(msg);
+
+        let decision = self
+            .clipboard
+            .on_receive(msg, primary)
+            .map_err(RelayEnd::Protocol)?;
+
+        // The gate's decision as the audit spells it. A forward
+        // is either the policy's own allow (`forward`) or a
+        // broker approval (`approved`); a drop is a policy deny,
+        // a broker deny, a timeout, or an unreachable broker
+        // (`dropped` — fail closed).
+        let (final_action, gate) = match (decision.action, self.broker) {
+            (ForwardAction::Forward, _) => (ForwardAction::Forward, "forward"),
+            // The gate dropped a read of a foreign selection (the
+            // `deny` policy with no active consent window). If a
+            // prompt broker is configured, ask the user before
+            // consuming the fd: an allow opens the gate's intent
+            // window (this read, and the burst that comes with
+            // it, go through) and the read is forwarded; a deny,
+            // a timeout, or an unreachable broker keeps the drop
+            // (fail closed).
+            (ForwardAction::Drop, Some(broker)) => match broker.ask(selection, &mime) {
+                Ok(AskOutcome::Allow { via }) => {
+                    self.clipboard.unlock(Instant::now() + broker.window);
+                    // Phase 6.5.8: an allow from a consumed arm
+                    // is audited `armed`, not `approved` (the
+                    // user's gesture was the arm, not a
+                    // per-prompt answer); the intent window and
+                    // the forward are the same either way.
+                    let (gate, how) = match via {
+                        Some(v) => ("armed", format!("a consumed arm ({v}) authorized the read")),
+                        None => ("approved", "the user approved the read".to_string()),
+                    };
+                    info!(
+                        "{selection} gate: {how}; the intent window ({} ms) opens foreign reads",
+                        broker.window.as_millis()
+                    );
+                    (ForwardAction::Forward, gate)
                 }
-            };
-            let mime = first_str_arg(msg).unwrap_or_default();
-            let send_fd = first_fd_arg(msg);
-            let fd_kind: Option<FdKind> = send_fd.and_then(fd_class);
-            let record = AuditRecord {
-                selection,
-                action: "serve",
-                origin: Some("own"),
-                mime: Some(mime),
-                gate: None,
-                fd_kind: fd_kind.map(|k| k.as_str()),
-                payload_bytes: None,
-            };
-            let measurable = matches!(fd_kind, Some(FdKind::Memfd));
-            if let (true, Some(fd)) = (measurable, send_fd) {
+                Ok(AskOutcome::Deny) => (ForwardAction::Drop, "dropped"),
+                Err(e) => {
+                    warn!("{selection} gate: the broker is unreachable ({e}); dropping the read");
+                    (ForwardAction::Drop, "dropped")
+                }
+            },
+            (ForwardAction::Drop, None) => (ForwardAction::Drop, "dropped"),
+        };
+
+        // Phase 9: audit the read, and arrange to measure the
+        // payload. The size is only known after the (possibly
+        // never) write: a dropped read's fd stays empty (0
+        // bytes, emitted now); a forwarded/approved read's fd is
+        // filled out-of-band by the selection owner — a memfd is
+        // probed for its size, a stream (pipe/socket) reports
+        // none (the field is then omitted).
+        let mut record = AuditRecord {
+            selection,
+            action: "read",
+            origin: Some(decision.origin.as_str()),
+            mime: Some(mime),
+            gate: Some(gate),
+            fd_kind: Some(decision.fd_kind.as_str()),
+            payload_bytes: None,
+        };
+        if final_action == ForwardAction::Drop {
+            // The fd was never handed to the compositor: it
+            // stayed empty, which is the truth the record keeps.
+            record.payload_bytes = Some(0);
+            self.audit.audit(&record);
+        } else {
+            let measurable = decision.fd_kind == FdKind::Memfd;
+            if let (true, Some(fd)) = (measurable, recv_fd) {
                 match SizeProbe::new(fd, record.clone()) {
                     Ok(p) => self.probes.push(p),
                     Err(e) => {
+                        // A dup failure does not break the relay
+                        // (the read still goes through); the
+                        // record is emitted without a size.
                         warn!(
-                            "serve audit: dup of the send fd failed ({e}); emitting without a size"
+                            "read audit: dup of the receive fd failed ({e}); emitting without a size"
                         );
                         self.audit.audit(&record);
                     }
@@ -1627,85 +1591,155 @@ impl<'a> RelayContext<'a> {
             } else {
                 self.audit.audit(&record);
             }
-            ForwardAction::Forward
-        } else if sender.name == "wl_registry" {
-            match (dir, desc.name) {
-                (Dir::ServerToClient, "global") => {
-                    let (name, iface) = match (&msg.args[0], &msg.args[1]) {
-                        (Argument::Uint(n), Argument::Str(Some(s))) => {
-                            (*n, s.to_string_lossy().into_owned())
-                        }
-                        _ => {
-                            return Err(RelayEnd::Protocol(
-                                "malformed wl_registry.global event".into(),
-                            ));
-                        }
-                    };
-                    if self.globals.policy.allows(&iface) {
-                        self.globals.shown.insert(name);
-                        ForwardAction::Forward
-                    } else {
-                        self.globals.hidden.insert(name);
-                        debug!("hiding global {name} ({iface}) per the allowlist");
-                        ForwardAction::Drop
-                    }
+        }
+
+        Ok(final_action)
+    }
+
+    /// A selection *serve* (`data_source.send`): the compositor telling
+    /// the app to write its own data for a requester's read. The data
+    /// is the app's (a copy-out), so there is no gate — only the audit
+    /// record and the size probe.
+    fn intercept_selection_serve(
+        &mut self,
+        sender: &Interface,
+        msg: &Message<u32, OwnedFd>,
+    ) -> Result<ForwardAction, RelayEnd> {
+        // Phase 9: audit the serve. A `send(mime, fd)` on the
+        // app's source object is the compositor telling the app
+        // to write its own data for a requester's read — the
+        // per-mime byte flow behind a `set`/`start_drag`. The
+        // data is the app's (a copy-out), so the origin is `own`
+        // and there is no gate; we record the mime, the fd's
+        // class, and (when measurable) the size the app writes.
+        // The event is always forwarded (the app is entitled to
+        // it; no interceptor drops a `send`).
+        let selection = if sender.name == "zwp_primary_selection_source_v1" {
+            "primary"
+        } else {
+            // A `wl_data_source` is shared by the clipboard and
+            // the drag, and the wire does not say which: this
+            // one is the client's active drag source (a
+            // `start_drag` that has not yet finished or been
+            // destroyed — the 6.5.5 refinement), so its serves
+            // are labeled `drag`; every other source's stays
+            // `clipboard`.
+            if self.clipboard.active_drag_source() == Some(msg.sender_id) {
+                "drag"
+            } else {
+                "clipboard"
+            }
+        };
+        let mime = first_str_arg(msg).unwrap_or_default();
+        let send_fd = first_fd_arg(msg);
+        let fd_kind: Option<FdKind> = send_fd.and_then(fd_class);
+        let record = AuditRecord {
+            selection,
+            action: "serve",
+            origin: Some("own"),
+            mime: Some(mime),
+            gate: None,
+            fd_kind: fd_kind.map(|k| k.as_str()),
+            payload_bytes: None,
+        };
+        let measurable = matches!(fd_kind, Some(FdKind::Memfd));
+        if let (true, Some(fd)) = (measurable, send_fd) {
+            match SizeProbe::new(fd, record.clone()) {
+                Ok(p) => self.probes.push(p),
+                Err(e) => {
+                    warn!("serve audit: dup of the send fd failed ({e}); emitting without a size");
+                    self.audit.audit(&record);
                 }
-                (Dir::ServerToClient, "global_remove") => {
-                    let name = match &msg.args[0] {
-                        Argument::Uint(n) => *n,
-                        _ => {
-                            return Err(RelayEnd::Protocol(
-                                "malformed wl_registry.global_remove event".into(),
-                            ));
-                        }
-                    };
-                    if self.globals.hidden.remove(&name) {
-                        // We hid it, so the client never saw the
-                        // announcement: the removal is unneeded.
-                        debug!("dropping global_remove {name} (the global was hidden)");
-                        ForwardAction::Drop
-                    } else {
-                        // Shown (the client must be told to drop its binding)
-                        // or a stray removal the client will ignore.
-                        self.globals.shown.remove(&name);
-                        ForwardAction::Forward
-                    }
-                }
-                (Dir::ClientToServer, "bind") => {
-                    let name = match &msg.args[0] {
-                        Argument::Uint(n) => *n,
-                        _ => {
-                            return Err(RelayEnd::Protocol(
-                                "malformed wl_registry.bind request".into(),
-                            ));
-                        }
-                    };
-                    if self.globals.shown.contains(&name) {
-                        ForwardAction::Forward
-                    } else {
-                        let what = format!(
-                            "apse: bind of global {name} is blocked by the global allowlist"
-                        );
-                        let err =
-                            Relay::display_error(self.tables, 0 /* invalid_object */, &what)?;
-                        let n = down.send(&err, &[]).map_err(RelayEnd::Io)?;
-                        if n != err.len() {
-                            return Err(RelayEnd::Protocol(
-                                "partial send of the injected wl_display.error".into(),
-                            ));
-                        }
-                        warn!("{what}");
-                        // The error is fatal: the app exits on it and the
-                        // relay tears down both ends.
-                        return Err(RelayEnd::Protocol(format!(
-                            "rejected the app's bind of non-allowlisted global {name}"
-                        )));
-                    }
-                }
-                _ => ForwardAction::Forward,
             }
         } else {
-            ForwardAction::Forward
+            self.audit.audit(&record);
+        }
+        Ok(ForwardAction::Forward)
+    }
+
+    /// The global allowlist on `wl_registry`: hidden globals are
+    /// dropped (and their removals with them); a bind of a hidden
+    /// global is answered with a fatal `wl_display.error`.
+    fn intercept_registry(
+        &mut self,
+        down: &ProxySocket,
+        dir: Dir,
+        desc: &MessageDesc,
+        msg: &Message<u32, OwnedFd>,
+    ) -> Result<ForwardAction, RelayEnd> {
+        let action = match (dir, desc.name) {
+            (Dir::ServerToClient, "global") => {
+                let (name, iface) = match (&msg.args[0], &msg.args[1]) {
+                    (Argument::Uint(n), Argument::Str(Some(s))) => {
+                        (*n, s.to_string_lossy().into_owned())
+                    }
+                    _ => {
+                        return Err(RelayEnd::Protocol(
+                            "malformed wl_registry.global event".into(),
+                        ));
+                    }
+                };
+                if self.globals.policy.allows(&iface) {
+                    self.globals.shown.insert(name);
+                    ForwardAction::Forward
+                } else {
+                    self.globals.hidden.insert(name);
+                    debug!("hiding global {name} ({iface}) per the allowlist");
+                    ForwardAction::Drop
+                }
+            }
+            (Dir::ServerToClient, "global_remove") => {
+                let name = match &msg.args[0] {
+                    Argument::Uint(n) => *n,
+                    _ => {
+                        return Err(RelayEnd::Protocol(
+                            "malformed wl_registry.global_remove event".into(),
+                        ));
+                    }
+                };
+                if self.globals.hidden.remove(&name) {
+                    // We hid it, so the client never saw the
+                    // announcement: the removal is unneeded.
+                    debug!("dropping global_remove {name} (the global was hidden)");
+                    ForwardAction::Drop
+                } else {
+                    // Shown (the client must be told to drop its binding)
+                    // or a stray removal the client will ignore.
+                    self.globals.shown.remove(&name);
+                    ForwardAction::Forward
+                }
+            }
+            (Dir::ClientToServer, "bind") => {
+                let name = match &msg.args[0] {
+                    Argument::Uint(n) => *n,
+                    _ => {
+                        return Err(RelayEnd::Protocol(
+                            "malformed wl_registry.bind request".into(),
+                        ));
+                    }
+                };
+                if self.globals.shown.contains(&name) {
+                    ForwardAction::Forward
+                } else {
+                    let what =
+                        format!("apse: bind of global {name} is blocked by the global allowlist");
+                    let err =
+                        Relay::display_error(self.tables, 0 /* invalid_object */, &what)?;
+                    let n = down.send(&err, &[]).map_err(RelayEnd::Io)?;
+                    if n != err.len() {
+                        return Err(RelayEnd::Protocol(
+                            "partial send of the injected wl_display.error".into(),
+                        ));
+                    }
+                    warn!("{what}");
+                    // The error is fatal: the app exits on it and the
+                    // relay tears down both ends.
+                    return Err(RelayEnd::Protocol(format!(
+                        "rejected the app's bind of non-allowlisted global {name}"
+                    )));
+                }
+            }
+            _ => ForwardAction::Forward,
         };
         Ok(action)
     }
