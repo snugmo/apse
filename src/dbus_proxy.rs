@@ -1,46 +1,42 @@
-//! The D-Bus session-bus sidecar (Phase 7.2).
-//!
-//! `apse dbus-proxy` runs a host-side [`xdg-dbus-proxy`] (the
-//! standalone tool the flatpak project broke out) that bridges a
-//! *public* unix socket — placed in the per-instance runtime dir, so
-//! the sandboxed app points at it with
+//! The D-Bus session-bus sidecar (Phase 7.2, decision #36): a
+//! host-side [`xdg-dbus-proxy`] (the standalone tool the flatpak
+//! project broke out) bridging a *public* unix socket in the
+//! per-instance runtime dir — the app points at it with
 //! `DBUS_SESSION_BUS_ADDRESS=unix:path=…/bus.sock` — to the session
-//! bus (`ADDRESS`). The sidecar owns the child: it blocks the proxy
-//! signal mask, spawns the proxy, and parks on a `poll(2)` loop that
-//! watches a signalfd and the child's pidfd. SIGTERM/SIGINT/SIGHUP
-//! terminate the child and exit — there is no in-place rebuild of a
-//! D-Bus proxy (the sidecar is a documented manual run, like
-//! `wayland --proxy`, not a systemd unit) — and a child that dies on
-//! its own is reaped and the sidecar exits with its status.
+//! bus. The sidecar owns the child: block the proxy signal mask,
+//! spawn, and park on a `poll(2)` loop over the signalfd and the
+//! child's pidfd; SIGTERM/SIGINT/SIGHUP stop the child (TERM, then
+//! KILL after 2 s) and exit with its status; a child that dies on
+//! its own is reaped and the sidecar exits with its status. No
+//! in-place rebuild (a documented manual run, not a systemd unit).
 //!
-//! Lifetime is by fd: the sidecar hands the proxy one end of a
-//! private socketpair as `--fd=3` (non-CLOEXEC — the inverse of the
-//! reflex, since `execve(2)` *closes* CLOEXEC descriptors) and keeps
-//! the other end open for the sidecar's life; the proxy exits when
-//! that fd sees the peer close (G_IO_HUP), so even a sidecar killed
-//! with SIGKILL tears the proxy down. A socketpair, not a pipe:
-//! `xdg-dbus-proxy` 0.1.9's `g_io_add_watch(G_IO_ERR|G_IO_HUP)` does
-//! not fire on *pipe* EOF with the installed GLib, but does on a
-//! socket peer close — which is also what flatpak passes. (GLib 2.90
-//! masks exactly those bits out of the `ppoll(2)` events — an old
-//! IRIX workaround — so the watch polls with *zero* requested
-//! events and fires anyway only because the kernel reports `POLLHUP`
-//! in `revents` unrequested; verified with an `LD_PRELOAD` ppoll
-//! tracer.) The proxy
-//! writes a single `x` byte to the fd on startup; the sidecar reads
-//! it as a readiness gate. The fd is deliberately non-CLOEXEC in the
-//! child: `xdg-dbus-proxy` does not fork, so it cannot leak into
-//! grandchildren.
+//! Invariants the code must hold:
 //!
-//! The sidecar sets `umask(0077)` before creating anything: the
-//! instance dir (if new) and the socket the proxy creates are
-//! owner-only from birth, and the socket is `chmod 0600`ed once it
-//! exists, matching the wayland listener's tightening.
+//! - **Lifetime is by fd**: the sidecar hands the proxy one end of a
+//!   private socketpair as `--fd=3` — *non*-CLOEXEC (the inverse of
+//!   the reflex: `execve(2)` *closes* CLOEXEC descriptors) — and
+//!   keeps the other end open for its own life; the proxy exits when
+//!   that fd sees the peer close (G_IO_HUP), so even a SIGKILL'd
+//!   sidecar tears the proxy down. A socketpair, not a pipe: the
+//!   installed GLib fires that watch on a socket peer close (what
+//!   flatpak passes) but not on pipe EOF — the full quirk is
+//!   decision #36.
+//! - **Readiness gate**: the proxy writes a single `x` byte to fd 3
+//!   on startup; the sidecar reads it (EOF with nothing = bail). The
+//!   fd is deliberately non-CLOEXEC in the child: `xdg-dbus-proxy`
+//!   does not fork, so it cannot leak into grandchildren.
+//! - **`umask(0077)`** before creating anything: the instance dir (if
+//!   new) and the socket the proxy creates are owner-only from birth;
+//!   the socket is `chmod 0600`ed once it exists.
+//! - **Policy**: pass-through unless given `--see` / `--talk` /
+//!   `--own` / `--call` / `--broadcast` rules (forwarded verbatim);
+//!   once a rule is present the proxy fails closed on anything not
+//!   explicitly allowed.
 //!
-//! Policy: the proxy is pass-through unless the sidecar is given
-//! `--see` / `--talk` / `--own` / `--call` / `--broadcast` rules,
-//! which it forwards verbatim to the proxy; once a rule is present
-//! the proxy fails closed on anything not explicitly allowed.
+//! The *why* (the fd-lifetime contract, the GLib 2.90 POLLHUP quirk,
+//! the Phase-7.2 fd-misrouting incident) lives in `PLAN.md` (decision
+//! #36) and `docs/postmortems/`; keep this module doc a map, not a
+//! re-statement.
 //!
 //! [`xdg-dbus-proxy`]: https://github.com/flatpak/xdg-dbus-proxy
 

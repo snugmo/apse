@@ -1,91 +1,56 @@
-//! The Xwayland satellite (Phase 7.3, decision #37).
-//!
-//! `apse xwayland` runs a per-instance [`Xwayland`] on the *host* —
-//! an ordinary Wayland client of the desktop compositor — and shares
-//! only its X socket into the sandbox through the per-instance
-//! runtime dir. The sandboxed app points at it with
-//! `DISPLAY=unix:…/x/xwayland.sock` and `XAUTHORITY=…/x/xwayland-auth`
-//! (the *in-sandbox* paths, decisions #28/#47).
-//!
-//! Why host-side (not in-sandbox): the X server is the least-trusted
-//! component of the X stack — it reads every client's pixels and can
-//! inject input. Inside the sandbox it would hold the app's full
-//! capability set (network, home rw); as a host satellite it sits at
-//! the same documented trust tier as the `dbus-proxy` sidecar and the
-//! relay. It also avoids dragging the whole X/GL stack into the
-//! private rootfs.
+//! The Xwayland satellite (Phase 7.3, decision #37): a per-instance
+//! rootless X server run on the *host* as an ordinary Wayland client
+//! of the compositor; `apse xwayland` owns it from spawn to child exit
+//! and shares only its X socket into the sandbox through the instance
+//! dir (the app points at it with `DISPLAY=unix:…/x/xwayland.sock`,
+//! `XAUTHORITY=…/x/xwayland-auth` — the *in-sandbox* paths, decisions
+//! #28/#47).
 //!
 //! The sidecar owns the child exactly like the `dbus-proxy` sidecar:
-//! it blocks the proxy signal mask, spawns Xwayland, and parks on a
-//! `poll(2)` loop watching a signalfd and the child's pidfd.
-//! SIGTERM/SIGINT/SIGHUP terminate the child (TERM, then KILL after
-//! 2 s) and exit with its status; a child that dies on its own is
-//! reaped and the sidecar exits with its status. There is no
-//! in-place rebuild (a manual run, like `dbus-proxy`).
+//! block the proxy signal mask, spawn, and park on a `poll(2)` loop
+//! over the signalfd and the child's pidfd. SIGTERM/SIGINT/SIGHUP stop
+//! the child (TERM, then KILL after 2 s) and exit with its status; a
+//! child that dies on its own is reaped and the sidecar exits with
+//! its status. No in-place rebuild (a manual run, like `dbus-proxy`).
 //!
-//! Two fds are handed over in `pre_exec`, both made *non*-CLOEXEC
-//! (`execve(2)` closes CLOEXEC descriptors — the decision-#36 fd
-//! contract):
+//! Invariants the code must hold:
 //!
-//! - **fd 4, `-listenfd`**: the X socket the *sidecar* created,
-//!   bound, and **listened** (`<instance-dir>/x/xwayland.sock`,
-//!   owner-only from birth). The sidecar must call `listen(2)` before
-//!   the handoff: Xwayland's `-listenfd` path (libXtrans
-//!   `SocketReopen`) adopts the fd *as-is* and never calls `listen`
-//!   itself — a socket handed over unlistened makes the server's
-//!   `accept(2)` fail `EINVAL` on every readiness wake, a 100%-CPU
-//!   hot spin (sway's spawn, which listens first, is the model).
-//! - **fd 5, `-displayfd`**: one end of a private socketpair. Xwayland
-//!   writes the display number in use when it is ready to take
-//!   clients and closes it; the sidecar reads it as the readiness
-//!   gate and cross-checks it against the requested `--display` — a
-//!   mismatch is a hard error (the app's profile must name a stable
-//!   display, so a silent renumbering would be worse than a failure).
+//! - **fd 4, `-listenfd`**: the X socket the *sidecar* creates, binds
+//!   and **listens** (`<instance-dir>/x/xwayland.sock`, owner-only).
+//!   The `listen(2)` is ours: Xwayland's `-listenfd` path (libXtrans
+//!   `SocketReopen`) adopts the fd *as-is* and never listens — an
+//!   unlistened fd makes its `accept(2)` fail `EINVAL` on every
+//!   readiness wake (a 100%-CPU hot spin; sway's spawn listens first).
+//! - **fd 5, `-displayfd`**: one end of a private socketpair; Xwayland
+//!   writes the display number in use when ready to take clients and
+//!   closes it — the readiness gate, cross-checked against
+//!   `--display` (a mismatch is a hard error: the profile must name a
+//!   stable display). Both fds are handed over *non*-CLOEXEC —
+//!   `execve(2)` closes CLOEXEC descriptors (the decision-#36 fd
+//!   contract).
+//! - **Lifetime backstop**: `PR_SET_PDEATHSIG` SIGTERM set in
+//!   `pre_exec` and re-armed inside the child by the `LD_PRELOAD` shim
+//!   (`crate::pdeathsig::ensure_shim`) for the SID-changing
+//!   `xserver_t` exec. Xwayland has no lifetime fd of its own, so
+//!   without this a SIGKILL'd satellite would leave an idle X server
+//!   holding the instance socket (decision #37; the full mechanism is
+//!   decision #42, LESSONS #19-#20).
+//! - **`x/` subdir** (decision #47): the socket and MIT auth file
+//!   live in a dedicated `x/` of the instance dir; in confined mode
+//!   the module gives that dir its own `apse_xsocket_t` type (a named
+//!   filetrans) and the satellite relabels it to the instance's MCS
+//!   category (decision #48), so the auth file Xwayland creates
+//!   beneath it is a per-instance `cN` file.
+//! - **`umask(0077)`** before creating anything: the instance dir (if
+//!   new), the socket and the auth file are owner-only from birth
+//!   (the auth file is tightened once it exists).
 //!
-//! Other arguments: `-auth <instance-dir>/x/xwayland-auth` (Xwayland
-//! writes its MIT cookie there; the app's `XAUTHORITY` points at the
-//! in-sandbox copy), `-nolisten tcp` (never a TCP listener), and
-//! `-rootless` by default (the window integrates with the desktop;
-//! `--no-rootless` for the framed window). As a lifetime backstop
-//! the sidecar sets `PR_SET_PDEATHSIG` to SIGTERM in `pre_exec`,
-//! and re-arms it inside the child with a small `LD_PRELOAD` shim
-//! (`crate::pdeathsig::ensure_shim`) for the exec that clears it
-//! (the `xserver_t` transition changes the SID, and 7.2's
-//! `security/selinux/hooks.c` sets `bprm->secureexec` on a denied
-//! `noatsecure` between the old and new SIDs, so the exec clears
-//! the belt; decision #37 field-verified exactly that on the
-//! then-current kernel — the shim re-arms it either way, which is
-//! the point of it): Xwayland has no lifetime fd
-//! (unlike `xdg-dbus-proxy`), so without this a SIGKILL'd satellite
-//! would leave an idle X server holding the instance socket; with
-//! it, Xwayland gets SIGTERM whenever the satellite dies — however
-//! it dies — and shuts down cleanly.
-//!
-//! The sidecar sets `umask(0077)` before creating anything: the
-//! instance dir (if new) and the socket it binds are owner-only from
-//! birth, and the auth file Xwayland creates is tightened once it
-//! exists (the wayland listener's pattern).
-//!
-//! The instance socket is the *only* host-visible X path: Xwayland
-//! given `-listenfd` does not create the conventional
-//! `/tmp/.X11-unix/X<N>` socket (verified against the Fedora
-//! 24.1.13 build — a `:97` satellite produced no such file, while a
-//! `/tmp/.X11-unix/X0` that looked like sway's live bind was in fact
-//! a stale leftover of a dead instance). The 0600 instance socket is
-//! therefore the sole reachability surface, owner-gated.
-//!
-//! The socket and auth file live in a dedicated `x/` subdir of the
-//! instance dir (decision #47): in confined mode the SELinux module
-//! gives a dir named exactly `x` under the instance dir its own
-//! `apse_xsocket_t` type by a named filetrans, so the `xserver_t`
-//! grants on the auth file are module→module instead of the
-//! `xserver_t → user_tmp_t` base→base rules the old layout forced.
-//! `ensure_xdir` removes and recreates a stale `x/` a
-//! pre-filetrans satellite left behind (the mixed-version upgrade
-//! window), liveness-probed, so a live X socket is never
-//! disturbed, and — in confined mode — relabels the dir to the
-//! instance's MCS category (decision #48), so the MIT auth file
-//! Xwayland creates beneath it is a per-instance `cN` file.
+//! The *why* (host-side vs in-sandbox trust tier, the `-once`
+//! rejection, the absent `/tmp/.X11-unix` socket, kernel-source
+//! detail, field verification) lives in `PLAN.md` (decisions #36,
+//! #37, #40, #42, #47, #50), `selinux/README.md` ("Per-instance MCS")
+//! and `LESSONS.md` (#19-#20, #45-#46); keep this module doc a map,
+//! not a re-statement.
 //!
 //! [`Xwayland`]: https://www.x.org/archive/commission/xace/docs/xwayland/
 
@@ -630,29 +595,25 @@ pub fn run(cfg: Config) -> Result<()> {
     }
 }
 
-/// Ensure the `x/` subdir (the X socket + MIT auth file's home,
-/// decision #47) exists and — in confined mode — carries the
-/// module's `apse_xsocket_t` label at the instance's MCS category
-/// (decision #48). A fresh dir gets the *type* at birth (the
-/// module's named filetrans: a dir named `x` that `apse_t`
-/// creates under the `user_tmp_t` instance dir) but the
-/// parent's low level (`s0`), so the common path is create +
-/// chmod + the decision-#48 level relabel — a *level* is not
-/// recoverable by remove+recreate (the fresh dir is born `s0`
-/// again), only a setxattr is. The one case where birth does not
-/// help the *type*: a stale dir left by a satellite that ran
-/// *before* the filetrans was installed (the mixed-version
-/// upgrade window — new binary, old module). That dir is
-/// `user_tmp_t`-labeled and the filetrans will never see it, so
-/// we remove and recreate (the fresh inode takes the filetrans
-/// label; a remove+recreate needs only the grants `apse_t`
-/// already holds on `user_tmp_t`, LESSONS #86). Under the *old*
-/// module the follow-on level relabel is denied and we warn and
-/// continue at `s0` (the historical baseline). A dir a *live* X
-/// socket serves is never touched (decision #40: the liveness
-/// probe) — its label is consistent with the module the serving
-/// satellite ran under, and unlinking its socket would break
-/// that server.
+/// Ensure the `x/` subdir (socket + auth home, decision #47) exists
+/// and — in confined mode — carries `apse_xsocket_t` at the
+/// instance's MCS category (decision #48).
+///
+/// Type vs level: a fresh dir is born the *type* (the module's named
+/// filetrans: a dir named `x` that `apse_t` creates under the
+/// `user_tmp_t` instance dir) but only the parent's low level `s0`;
+/// the *level* is not recoverable by remove+recreate (a fresh dir is
+/// born `s0` again) — only a `setxattr` is (the relabel below). The
+/// one case where birth does not fix the *type* is a stale dir left
+/// by a pre-filetrans satellite (mixed-version window, `user_tmp_t`):
+/// that one is removed and recreated (the fresh inode takes the
+/// filetrans label, needing only the `apse_t` → `user_tmp_t` grants —
+/// LESSONS #86). Under the old module the follow-on level relabel is
+/// denied — we warn and continue at `s0` (the historical baseline). A
+/// dir a *live* X socket serves is never touched (the decision-#40
+/// liveness probe) — its label matches the module the serving
+/// satellite ran under, and unlinking its socket would break that
+/// server.
 fn ensure_xdir(xdir: &str, cfg: &Config) -> Result<()> {
     let path = std::path::Path::new(xdir);
     if path.exists()
@@ -690,19 +651,16 @@ fn ensure_xdir(xdir: &str, cfg: &Config) -> Result<()> {
     Ok(())
 }
 
-/// Decision #48: relabel the `x/` dir from the parent's low level
-/// (`s0`) to the instance's MCS category (confined mode only,
-/// best-effort). The MIT auth file Xwayland creates beneath it
-/// inherits the dir's level (the target-low path: no filetrans of
-/// its own, so the level is the parent's low — for a single-level
-/// parent, its own level), so the cookie becomes a `cN` file —
-/// readable by the same `cN`, by `s0` and full-range subjects, and
-/// by no other instance's `cM` (the stock
-/// `mlsconstrain file { read … } ( h1 dom h2 )` binds the
-/// `mcs_constrained` apse types; a different category is
-/// incomparable). A failed relabel (the mixed-version window: new
-/// binary, old module without the `relabelto` grant) only warns —
-/// the degradation is the status quo (`s0`).
+/// Decision #48: best-effort relabel of the `x/` dir to the
+/// instance's MCS category (confined mode only). The MIT auth file
+/// Xwayland creates beneath it inherits the dir's level (target-low:
+/// no filetrans of its own, so the level is the parent's low), making
+/// the cookie a per-instance `cN` file — readable by the same `cN`,
+/// by `s0` and full-range subjects, and by no other instance's `cM`
+/// (incomparable categories). A failed relabel (mixed-version window:
+/// old module without the `relabelto` grant) only warns — the
+/// degradation is the status quo (`s0`). See `selinux/README.md`
+/// ("Per-instance MCS") and decision #48 for the mechanics.
 fn relabel_xdir(path: &std::path::Path, xdir: &str, cfg: &Config) {
     if !crate::mcs::is_confined() {
         return;

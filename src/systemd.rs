@@ -1,68 +1,49 @@
-//! Transient systemd scope attachment (phase 6, decision #35).
+//! Transient systemd scope attachment (phase 6, decision #35): before
+//! the first fork, `S` asks *user* systemd over the session bus
+//! (`Manager.StartTransientUnit`) for a transient scope containing
+//! itself — `PIDs=[self]` (`au`, element type `u`) plus
+//! `Description` — so both `S`'s sub-cgroup path and A's pre-unshare
+//! cgroup capture (decision #20) root under the scope, and systemd
+//! removes the scope and its children recursively when the last
+//! member (the supervisor, which exits last) leaves.
 //!
-//! Before the first fork, `S` asks the *user* systemd over the
-//! session bus (`org.freedesktop.systemd1.Manager.StartTransientUnit`)
-//! for a transient scope containing itself: `PIDs=[self]` (type
-//! `au`, property name `PIDs` — that spelling since scopes exist,
-//! v252) plus `Description`. Then both `S`'s own sub-cgroup path and A's pre-unshare cgroup capture (decision #20) root under the
-//! scope, and systemd removes the scope **and its children**
-//! recursively when the last member (the supervisor, which exits
-//! last) leaves.
+//! Invariants the code must hold:
 //!
-//! Deliberately no other properties: `StopWhenUnneeded` is actively
-//! harmful on v261 scopes (it stops any active jobless scope at once
-//! — the empty-cgroup auto-stop already gives the lifecycle we want),
-//! and `Delegate=` is unnecessary because the entire user-session
-//! cgroup subtree is already user-owned (verified on the Fedora 45
-//! target; #35).
+//! - **Best-effort, never an abort**: no session bus, no user systemd,
+//!   or any call failure degrades to the raw-cgroup tier (proceed with
+//!   wherever `S` currently is) — a logged degradation, never a
+//!   failure of the run.
+//! - **Asynchronous, so polled**: `StartTransientUnit` returns when
+//!   the start *job* is queued, before the pid move lands, so the
+//!   attempt ends in a short poll of `/proc/self/cgroup` (the next
+//!   pipeline step reads it, decision #20) until the scope is the
+//!   process's own cgroup — that poll is the arbiter of success.
+//! - **Adopt, never stop a busy scope**: `StartTransientUnit` refuses
+//!   a unit that is merely *loaded* (`UnitExists` — v261 does not
+//!   distinguish active from inactive). If we are already a member,
+//!   nothing to do; if the scope is empty (a stale leftover) it is
+//!   stopped, its stored `PIDs` refreshed to us, and started again
+//!   (`StartUnit`, also asynchronous — hence a short settle after the
+//!   stop); if it is *not* empty (a live foreign process set) it is
+//!   left alone and the run degrades, because `StopUnit` on a scope
+//!   **kills its members** (decision #35).
+//! - **No other properties**: no `StopWhenUnneeded` (actively harmful
+//!   on v261 scopes) and no `Delegate=` (the user-session cgroup
+//!   subtree is already user-owned) — the empty-cgroup auto-stop
+//!   already gives the lifecycle we want (decision #35).
 //!
-//! Best-effort by design: no session bus, no user systemd, or any
-//! call failure degrades to the raw-cgroup tier (proceed with
-//! wherever `S` currently is) — a logged, documented degradation,
-//! never an abort of the run.
+//! The call is one one-shot method, made in the single-threaded
+//! pre-fork part of the supervisor, on a **fresh, local,
+//! current-thread** tokio runtime via zbus's async API — never a
+//! process-global runtime and never `zbus::blocking` (both are dead
+//! or unsafe in a process that has `fork(2)`-ed); see
+//! [`with_local_runtime`] for why. (zbus 6 removed the blocking API,
+//! so the async API used here is the only one left.)
 //!
-//! The call itself is asynchronous twice over: the method returns as
-//! soon as the start *job* is queued, before the pid move lands. And
-//! `StartTransientUnit` refuses a unit that is merely *loaded*
-//! (`UnitExists` — v261 does not distinguish active from inactive
-//! here): a stale unit left by a crashed previous run, or a live
-//! scope we are already a member of. In that case the unit is
-//! *adopted*: if we are already a member there is nothing to do; if
-//! the scope is empty (no tasks) it is stopped, its stored `PIDs`
-//! refreshed to point at us, and it is started again (`StartUnit` —
-//! also asynchronous, hence a short settle after the stop before the
-//! property write). If the scope is *not* empty, some other live
-//! process set lives in it, and it is left alone (the run degrades):
-//! `StopUnit` on a scope **kills its members** (`scope_enter_dead` →
-//! `unit_kill_context`), so a busy foreign scope is never touched.
-//! Since the very next step in the pipeline captures
-//! `/proc/self/cgroup` (decision #20), the whole thing ends in a
-//! short poll of `/proc/self/cgroup` until the scope is the process's
-//! own cgroup (or a few seconds pass, in which case the run degrades
-//! to the raw-cgroup tier). That poll is the arbiter of success.
-//!
-//! The whole interaction is one one-shot method call, made in the
-//! single-threaded pre-fork part of the supervisor. It is driven on a
-//! **fresh, local** tokio runtime via zbus's *async* API,
-//! deliberately **never** on `zbus::blocking` (zbus 5): the blocking
-//! wrapper hides a *process-global* tokio runtime in an
-//! `OnceLock`, and that global is **poisoned** in a process that was
-//! `fork(2)`-ed after it was built — `fork` clones only the calling
-//! thread, so the runtime's worker threads vanish in the child while
-//! the `OnceLock` still reports the runtime as built, and `block_on`
-//! on it hangs forever (the worker pool it submits to no longer
-//! exists). The test harness forks this very code path
-//! (`run_in_child` → `run_sandboxed` → `attach_scope`), and the
-//! harness process may already have built the global (the systemd
-//! test itself, run in parallel), so the implementation must not
-//! depend on any process-global runtime at all. The runtime is built
-//! *here* and, crucially, is a **current-thread** runtime — see
-//! [`with_local_runtime`] for why a multi-thread one would be unsafe:
-//! `attach_scope` runs in `S` before the supervisor forks `A`, and a
-//! multi-thread runtime's un-joined worker threads would linger across
-//! that fork and hand the child a locked global. (zbus 6 removed the
-//! blocking API entirely, so the constraint is now structural: the
-//! async API used here is the only one left.)
+//! The *why* (the D-Bus-vs-varlink tier decision, the property
+//! rationale, the adoption rules) lives in `PLAN.md` (decision #35)
+//! and the fork-safety rationale in `LESSONS.md` (#15-#16); keep this
+//! module doc a map, not a re-statement.
 
 use std::time::{Duration, Instant};
 
@@ -75,21 +56,16 @@ use zbus::{Array, Connection, OwnedVariant, Proxy, Variant};
 pub(crate) enum ScopeTier {
     /// The supervisor now lives in this transient scope unit.
     Joined { unit: String },
-    /// No scope (reason string for the log); proceed raw-cgroup.
-    ///
-    /// The *sandbox itself* is untouched by this — all namespaces,
-    /// the rootfs, the landlock/seccomp policy, and signal forwarding
-    /// are exactly as in the joined case (phase 6.2). What is lost is
-    /// the transient unit's visibility and accounting: the run does
-    /// not appear under `systemctl --user`, and there is no unit to
-    /// `stop` (the supervisor's own signal handling and teardown are
-    /// unaffected and work the same). What still happens: A's
-    /// pre-unshare cgroup capture (decision #20) creates and enters
-    /// the instance sub-cgroup under `S`'s current cgroup, so the
-    /// app's cgroup isolation remains, and the supervisor removes
-    /// that sub-cgroup when the instance dies (best-effort, as
-    /// before). The degradation is a `warn!` here and a `debug!` at
-    /// the call site — one visible line, never an abort.
+    /// No scope (reason string for the log); proceed raw-cgroup. The
+    /// *sandbox itself* is untouched — namespaces, rootfs,
+    /// landlock/seccomp and signal forwarding are exactly as in the
+    /// joined case; what is lost is only the unit's
+    /// visibility/accounting (the run does not appear under
+    /// `systemctl --user`, and there is no unit to `stop`). A's
+    /// pre-unshare cgroup capture (decision #20) still creates and
+    /// enters the instance sub-cgroup under `S`'s current cgroup, so
+    /// the app's cgroup isolation remains. One visible `warn!`, never
+    /// an abort.
     Unavailable(String),
 }
 
@@ -117,26 +93,19 @@ pub(crate) fn attach_scope(unit: &str, description: &str) -> ScopeTier {
 /// Run `fut` to completion on a **fresh, local, current-thread** tokio
 /// runtime.
 ///
-/// Two constraints shape this, and they pull in the same direction:
+/// Two constraints, pulling the same direction:
 ///
 /// 1. **Never a process-global runtime.** zbus 5's `blocking` wrapper
-///    hid a process-global runtime in an `OnceLock`; that global is
-///    dead in a `fork(2)`-ed child (see the module docs) — and the
-///    wrapper is gone in 6, so this is the only shape left. We build
-///    a runtime here instead.
-///
+///    hid one in an `OnceLock`; that global is dead in a `fork(2)`-ed
+///    child (the worker threads vanish, the `OnceLock` still reports
+///    the runtime as built, and `block_on` hangs) — and the wrapper
+///    is gone in 6, so a local runtime is the only shape left.
 /// 2. **Current-thread, not multi-thread.** `attach_scope` runs in `S`
-///    *before* `run_sandboxed` forks `A`. A `new_multi_thread()` runtime
-///    spawns background worker threads that are **not joined when the
-///    `Runtime` is dropped** — they linger for a few milliseconds after
-///    `block_on` returns. If the fork lands inside that window, the
-///    child inherits those threads' state: `std`'s process-global
-///    `thread_info` mutex (used by the stack-overflow guard on every
-///    thread start) is left held by a thread that no longer exists in
-///    the child, and the first thread the child creates deadlocks on it
-///    forever (the whole test binary then hangs, the forking test's
-///    lock never released). A **current-thread** runtime has no
-///    background workers — all futures run on the calling thread, so
+///    *before* `run_sandboxed` forks `A`. A multi-thread runtime's
+///    un-joined worker threads would linger across that fork and hand
+///    the child a locked `std` process-global `thread_info` mutex
+///    (the child's first thread deadlocks on it — LESSONS #15-#16); a
+///    **current-thread** runtime has no background workers, so
 ///    dropping it is synchronous and leaves nothing for the fork to
 ///    inherit. The D-Bus calls here are sequential awaits, so a
 ///    cooperative single-thread runtime is exactly right.

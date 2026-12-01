@@ -1,51 +1,42 @@
-//! Per-instance MCS categories (confined mode only; phase 8.2).
+//! Per-instance MCS categories (confined mode only; phase 8.2,
+//! decision #38): each app instance gets one category `cN` of the
+//! user's `s0-s0:c0.c1023` range (a stable FNV-1a hash of
+//! app-id + instance-id).
 //!
-//! Each app instance gets one category `cN` of the user's
-//! `s0-s0:c0.c1023` range (a stable hash of app-id + instance-id).
-//! The category isolates the instance's **processes**: a `cN`
-//! subject may only signal/ptrace/transition a same-`cN` process
-//! (a single category is incomparable with any other — *stronger*
-//! than podman's `cNNN,cMMM` model). It does **not** isolate the
-//! instance's **objects**: a `dir`/`file`/`sock_file` created under
-//! the `s0` runtime parent takes the *parent's* low level
-//! (`default_range … target low`), so it is `s0`, not `cN`, and any
-//! category may access it — file-level separation is the work of the
-//! namespaces + landlock rootfs, not SELinux (LESSONS #29).
+//! The category isolates the instance's **processes**, *not* its
+//! **objects**: a `cN` subject may only signal/ptrace/transition a
+//! same-`cN` process (a single category is incomparable with any
+//! other — stronger than podman's `cNNN,cMMM`), but a
+//! `dir`/`file`/`sock_file` created under the `s0` runtime parent
+//! takes the *parent's* low level (target-low), so it is `s0`, not
+//! `cN`, and any category may access it — file-level separation is
+//! the work of the namespaces + landlock rootfs, not SELinux
+//! (LESSONS #29).
 //!
-//! How the category gets there (see `selinux/README.md`):
+//! How the category gets there:
 //!
 //! - **S** (and the standalone proxy/satellites) narrows its *own*
-//!   label from `apse_t:s0` to the instance's category (a low==high
-//!   `s0-s0:cN`, which the kernel reports as the single level
-//!   `s0:cN` — range strings are canonical-form on read) by writing
-//!   its exec context (`/proc/self/attr/exec` — the setexecfilecon
-//!   equivalent; the module allows the `apse_t` self-
-//!   `dyntransition`) and re-execing `/proc/self/exe` once at
-//!   startup (before it binds or creates anything, so the second
-//!   pass starts clean). Every child it forks inherits the range (a
-//!   process takes its creator's full range), so the pipeline and
-//!   satellites all run at `cN`; objects created under the `s0`
-//!   parent stay `s0` (see the header note above).
-//! - **B** writes the exec context `apse_app_t:<current range>`
-//!   before execing the app (module: `apse_t → apse_app_t`
-//!   `dyntransition`).
-//! - The **Xwayland** and **dbus-proxy** satellites do the same for
-//!   their execs (`xserver_t` / `apse_app_t`), so those *processes*
-//!   run at `cN` (the X socket, MIT auth file and bus socket they
-//!   create are `s0` — under the `s0` parent).
-//! - The **broker** (shared by all instances) narrows its range to
-//!   **single-level `s0`** the same way (`self_reexec_to_s0`),
-//!   before it binds or creates anything. This keeps the broker's
-//!   own *subject* range minimal, so a compromised broker cannot act
-//!   as a full-range subject or reach another instance's `cN`
-//!   processes (an `s0` high does not dominate a `cN`). The
-//!   session-level objects it serves (the runtime dir, the decision
-//!   socket) are `s0` by construction (the parent's low level), so
-//!   they stay reachable from every `cN` — no pre-creating needed.
+//!   label to the instance's category (`self_reexec_with_category` —
+//!   an `apse_t` self-`dyntransition` re-exec of `/proc/self/exe`,
+//!   once, before it binds or creates anything). Every child it forks
+//!   inherits the range, so the pipeline and satellites all run at
+//!   `cN`.
+//! - **B** writes the exec context `apse_app_t:<current range>` before
+//!   execing the app (`set_exec_context`); the Xwayland and
+//!   dbus-proxy satellites do the same for their `xserver_t` /
+//!   `apse_app_t` execs, so those *processes* run at `cN`.
+//! - The **broker** (shared by all instances) narrows to
+//!   **single-level `s0`** the same way (`self_reexec_to_s0`) before
+//!   it binds or creates anything, keeping its own subject range
+//!   minimal.
 //!
-//! In unconfined mode (module uninstalled / binary not relabeled —
-//! the current label is not `apse_t`) every function here is a
-//! no-op and the historical behavior stands.
+//! In unconfined mode (the current label is not `apse_t`) every
+//! function here is a no-op and the historical behavior stands.
+//!
+//! The *why* (the process-vs-object model, the MCS mechanics, the
+//! signull gap) lives in `selinux/README.md` ("Per-instance MCS") and
+//! `PLAN.md` (decisions #38, #48); keep this module doc a map, not a
+//! re-statement.
 
 use anyhow::{Context, Result, bail};
 use std::io;
@@ -214,44 +205,28 @@ const STOCK_TYPE: &str = "unconfined_t";
 
 /// Task 8.6 (`--no-selinux` / `APSE_NO_SELINUX`): run *this
 /// invocation* outside the apse SELinux module — a one-time self
-/// re-exec to the binary's **stock** context: `STOCK_TYPE` with
-/// the process's **current** range. The re-exec'd process (and
-/// everything it forks) is then exactly what the unrelabeled
-/// binary would be: no MCS narrowing, no shim, no exec-context
-/// writes, and the app keeps its own file label.
+/// re-exec to the binary's **stock** context (`STOCK_TYPE` with the
+/// process's **current** range). The re-exec'd process (and
+/// everything it forks) is then exactly what the unrelabeled binary
+/// would be: no MCS narrowing, no shim, no exec-context writes, and
+/// the app keeps its own file label.
 ///
 /// Must run *before* the MCS narrowing: the stock context carries
-/// the user's **full** spawn range, and a process may only
-/// *narrow* its range through an exec context — a widening write
-/// is refused, so this has to happen while S still holds the full
-/// range (it is the first thing the `run` pipeline does).
+/// the user's **full** spawn range, and a process may only *narrow*
+/// its range through an exec context (a widening write is refused),
+/// so this has to happen while `S` still holds the full range (it is
+/// the first thing the `run` pipeline does).
 ///
-/// No-op in unconfined mode — and that is also the loop guard:
-/// the re-exec preserves argv (the flag is still present on the
-/// second pass), but the label is now the stock type, not
-/// `apse_t`.
+/// No-op in unconfined mode — and that is also the loop guard: the
+/// re-exec preserves argv (the flag is still present on the second
+/// pass), but the label is now the stock type, not `apse_t`.
 ///
-/// The kernel checks the target context *lazily* (7.2,
-/// `security/selinux/hooks.c`): the write to `/proc/self/attr/exec`
-/// needs only the self `process:setexec` (the module's `apse_t`
-/// self grant), while `selinux_bprm_creds_for_exec` checks, at the
-/// re-exec, `process:transition` from `apse_t` to the stock type
-/// (the module's rule for it) and `file:entrypoint` on the
-/// executed file (`unconfined_t` on `apse_exec_t` — already
-/// granted for the normal `unconfined_t → apse_t` transition) —
-/// plus `noatsecure`/`rlimitinh`/`siginh`, which the kernel checks
-/// on any SID-changing exec (the same trio the MCS self-narrowing
-/// re-exec passes via the `apse_t` self-grant; the module grants
-/// them on this transition too — the target is the same non-setuid
-/// binary and uid, so the exec is deliberately not put into secure
-/// mode). The explicit context does *not* consult the
-/// `type_transition` table — there is no transition rule to add
-/// beyond the permissions.
-///
-/// A failure here (the installed module lacks the transition — an
-/// older version, or a stock-type mismatch) is a **hard error**:
-/// this run was explicitly asked to be *un*confined, so silently
-/// degrading to confined would be the opposite of the request.
+/// A failure here (the installed module lacks the transition, or the
+/// stock type is wrong) is a **hard error**: this run was explicitly
+/// asked to be *un*confined, so silently degrading to confined would
+/// be the opposite of the request. (The kernel checks the target
+/// context lazily — the `noatsecure`/`rlimitinh`/`siginh` trio, no
+/// `type_transition` rule; `selinux/README.md`, "Operating modes".)
 pub fn self_reexec_to_stock() -> Result<()> {
     let Some((user, role, ty, range)) = current_label() else {
         return Ok(());
