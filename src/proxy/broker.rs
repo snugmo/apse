@@ -1,31 +1,33 @@
-//! The proxy side of the prompt broker (Phase 4).
+//! The proxy side of the prompt broker (Phase 4): the client the relay
+//! uses when its clipboard gate ([`super::clipboard::ClipboardGate`])
+//! drops a foreign read under the `deny` policy.
 //!
-//! When the relay's clipboard gate ([`super::clipboard::ClipboardGate`])
-//! drops a foreign read under the `deny` policy, the relay consults a
-//! [`BrokerConfig`] (if one is configured): a fresh Unix connection to
-//! the host broker's socket, one JSON request line, one JSON answer
-//! line. An answer of `allow` makes the relay call
+//! **The consent ask** ([`BrokerConfig::ask`]): a fresh Unix
+//! connection to the host broker, one request line, one answer line
+//! (the wire contract is documented on the daemon side,
+//! [`crate::broker`]). An answer of `allow` makes the relay call
 //! [`ClipboardGate::unlock`](super::clipboard::ClipboardGate::unlock)
-//! with the intent window from the answer (1500 ms by default) and
-//! forward the read; anything else — `deny`, a timeout, an
-//! unreachable broker, a malformed answer — keeps the drop. The
-//! broker is therefore always *optional* and always fails closed: a
-//! host without the broker installed behaves exactly like Phase 3.
+//! with the answer's intent window and forward the read; anything else
+//! — `deny`, a timeout, an unreachable broker, a malformed answer —
+//! keeps the drop. The broker is always *optional* and always fails
+//! **closed** (a host without it behaves as a broker-less relay). The
+//! ask blocks only *this* connection's thread for up to
+//! [`BrokerConfig::timeout`] (the user's think time); other
+//! connections have their own threads, so a slow decision never stalls
+//! the desktop.
 //!
-//! The ask blocks the relay thread for up to [`BrokerConfig::timeout`]
-//! (default 30 s, the user's think time): both ends of *this*
-//! connection sit idle meanwhile, and other connections have their own
-//! threads, so a slow decision never stalls the desktop.
+//! **The copy-out notification** ([`BrokerConfig::notify_write`]): when
+//! `notify_copy_out` is set, the relay also notifies the broker (the
+//! same socket) when the app writes to the clipboard or the primary
+//! selection — rate-limited per selection by the relay (at most one
+//! per second; every write still lands in the audit log). One line,
+//! no reply: fire-and-forget, fails **open** (a missing or busy broker
+//! simply loses the notice; the write is never gated or delayed).
 //!
-//! A second, one-way use (Phase 6): when `notify_copy_out` is set, the
-//! relay also sends a *copy-out* notification (`BrokerConfig::notify_write`)
-//! to the same socket when the app writes to the clipboard or the
-//! primary selection — rate-limited per selection by the relay (at
-//! most one per second: a rapid copier's burst of writes collapses to
-//! one per window, while every write still lands in the audit log).
-//! That line gets a desktop notification and no reply; it is
-//! fire-and-forget and fails open (a missing broker simply loses the
-//! notice, the write is never altered).
+//! The *why* — consent for dropped reads vs. the copy-out tripwire,
+//! the decider, why the broker runs on the host — lives in
+//! `README.md` (The prompt broker and the decider, Threat model) and
+//! the decision log in `PLAN.md`; keep this module doc a map.
 
 use std::io::{self, Write};
 use std::os::unix::net::UnixStream;

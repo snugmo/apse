@@ -1,65 +1,67 @@
 //! The selection receive-gate (Phase 3; extended in Phase 5).
 //!
-//! ## What it protects
-//!
-//! A `wl_data_offer.receive` request (stable protocol) — or its
-//! primary-selection twin, `zwp_primary_selection_offer_v1.receive`
+//! A `receive` request — `wl_data_offer.receive` (stable protocol) or
+//! its primary-selection twin `zwp_primary_selection_offer_v1.receive`
 //! (`wp_primary_selection_unstable_v1`, the protocol wlroots/sway
-//! implements for X-style primary selection) — hands an fd created
-//! by the *app* to the compositor, and the compositor makes the
+//! implements for X-style primary selection) — hands an fd created by
+//! the *app* to the compositor, and the compositor makes the
 //! **current selection owner** write the selection data into that
-//! fd. The owner may be the host desktop or another sandboxed app,
-//! and what they write may include host secrets (passwords, tokens)
-//! — exactly the data the sandbox must not reach. Both protocols
-//! have the same shape (a `*device_manager` that creates `*source`
-//! objects, a per-seat `*device` whose `set_selection` is echoed by
-//! a `data_offer` + `selection` pair, and an `*offer` whose
-//! `receive(mime, fd)` is the only request that hands an app-created
-//! fd to the selection owner), so the gate inspects every
-//! `receive` of both:
+//! fd: the owner may be the host desktop or another sandboxed app,
+//! whose data may include host secrets — exactly what the sandbox
+//! must not reach. Both protocols have the same shape (a
+//! `*device_manager` that creates `*source` objects, a per-seat
+//! `*device` whose `set_selection` is echoed by a `data_offer` +
+//! `selection` pair, and an `*offer` whose `receive(mime, fd)` is
+//! the only request that hands an app-created fd to the selection
+//! owner), so the gate inspects every `receive` of both:
 //!
 //! * [`ClipboardPolicy::Allow`] (the default): pass-through — the
 //!   request is relayed unchanged (subject to the fd sanity check
 //!   below).
 //! * [`ClipboardPolicy::Deny`]: the request is relayed only if the
-//!   data being read is provably the app's own — a read-back of the
-//!   selection the app itself put on the clipboard. The app already
-//!   has that data (it served it to the compositor from its own
-//!   source), so the read-back leaks nothing and keeps the app's
-//!   own copy/paste working. Every other read is **dropped
-//!   silently**: the compositor never serves it, the app's fd stays
-//!   empty (an immediate EOF for the standard memfd), and the app
-//!   sees an empty clipboard read instead of crashing.
+//!   data is provably the app's own — a read-back of the selection
+//!   the app itself put on the clipboard (it already has that data,
+//!   so nothing leaks and its own copy/paste keeps working). Every
+//!   other read is **dropped silently**: the compositor never serves
+//!   it, the app's fd stays empty (an immediate EOF for the standard
+//!   memfd), and the app sees an empty clipboard read instead of
+//!   crashing.
 //!
 //! ## Proving the origin
 //!
 //! Neither protocol has a "who owns this selection" field: the
 //! `selection` event carries an *offer* object — which the
 //! compositor creates separately on *every* client connection — not
-//! the source behind it. The proof is temporal, and it is sound
-//! under the threat model (the attacker is the *sandboxed* app; the
-//! other clients on the desktop are the user's own, trusted
-//! applications):
+//! the source behind it. The proof is therefore temporal:
 //!
-//! * The gate tracks every source this client created —
-//!   `wl_data_device_manager.create_data_source` (stable) and
-//!   `zwp_primary_selection_device_manager_v1.create_source`
-//!   (primary) — such an object can only ever serve the client's
-//!   own data.
+//! * The gate tracks every source this client created
+//!   (`wl_data_device_manager.create_data_source`, stable;
+//!   `zwp_primary_selection_device_manager_v1.create_source`,
+//!   primary): such an object can only ever serve the client's own
+//!   data.
 //! * When the client sends its own source as the new selection
-//!   (`wl_data_device.set_selection`/`start_drag`, or
-//!   `zwp_primary_selection_device_v1.set_selection`), the gate
-//!   marks the *next* offer that protocol announces (`data_offer`)
-//!   as **own**; the compositor echoes selection changes in the
-//!   order they happened, so that next `data_offer` + `selection`
-//!   pair is precisely the app's own change. The two protocols
-//!   echo independently, so their pendings never cross: a stable
+//!   (a `set_selection`/`start_drag` on that protocol's device), the
+//!   gate marks the *next* offer that protocol announces
+//!   (`data_offer`) as **own** — the compositor echoes selection
+//!   changes in the order they happened, and the two protocols echo
+//!   independently, so their pendings never cross (a stable
 //!   `set_selection` cannot attribute a primary `data_offer`, and
-//!   vice versa.
+//!   vice versa).
 //! * Every other offer is **foreign**, including drag-and-drop
 //!   offers (announced before a `wl_data_device.enter` — the
 //!   primary-selection protocol has no drag), so a foreign drag
 //!   cannot feed the sandbox either.
+//!
+//! A compromised app cannot forge the proof: an offer is marked own
+//! only if the compositor actually echoed *that app's*
+//! `set_selection`/`start_drag` as the new selection of that
+//! protocol. (The one inescapable race — a hostile *other* client
+//! winning a selection-change race between the app's request and
+//! the compositor's processing of it — inverts at most one
+//! attribution, and such a client is outside the threat model; for
+//! the primary selection the confirming `selection` goes only to the
+//! keyboard-focused client, so an unfocused app simply cannot read
+//! back what it set.)
 //!
 //! The gate also tracks the client's **active drag** — the source
 //! argument of the last `wl_data_device.start_drag`, until that
@@ -68,22 +70,8 @@
 //! time). A `wl_data_source` is shared by the clipboard and the
 //! drag, and the wire does not say which — so the audit labels the
 //! `send` (serve) records on that source `selection=drag` rather
-//! than the shared `clipboard` label (the 6.5.5 refinement), while
-//! every other source's serves stay `clipboard`.
-//!
-//! A compromised app cannot forge the proof: it can only create its
-//! own sources and observe compositor events, and an offer is marked
-//! own only if the compositor actually echoed *that app's*
-//! `set_selection`/`start_drag` as the new selection of that
-//! protocol. (The one inescapable race — a hostile *other* client
-//! winning a selection-change race in the microseconds between the
-//! app's request and the compositor processing it — inverts at most
-//! one attribution, and such a client is outside the threat model.
-//! For the primary selection the compositor sends the confirming
-//! `selection` only to the keyboard-focused client; if the app is
-//! not focused when it sets its own source the echo goes elsewhere,
-//! the app simply cannot read it back — which is no worse than the
-//! protocol itself providing.)
+//! than the shared `clipboard` label, while every other source's
+//! serves stay `clipboard`.
 //!
 //! ## The fd sanity check (always on, both policies)
 //!
@@ -94,24 +82,26 @@
 //! `memfd:…` (or, on newer kernels, `/memfd:… (deleted)`),
 //! `pipe:[…]`, or `socket:[…]` for those, and a path for anything
 //! else. Anything else — a regular file, a named fifo, a device — is
-//! rejected and the connection is torn down. Compositors
-//! do not inspect the fd they are handed (wlroots passes it straight
-//! to the selection owner to write into), so without this check a
-//! sandboxed app could direct clipboard data into a path in its own
-//! mount space — including the *shared* `downloads` volume every pod
-//! mounts — persisting host data to disk where the host and other
-//! sandboxes can read it, instead of keeping it in memory where it
-//! dies with the app.
+//! rejected and the connection is torn down: compositors do not
+//! inspect the fd they are handed, so without this check an app
+//! could steer selection data into a path in its own mount space
+//! instead of an in-memory channel that dies with it.
 //!
 //! ## The consent window (Phase 4)
 //!
-//! [`ClipboardGate::unlock`] opens the gate for foreign reads —
-//! of *either* protocol — until a given instant. The prompt broker
-//! (Phase 4) calls it with the 1500 ms "intent window" when the
-//! user approves one read by the sandboxed app; the window is
-//! selection-wide on purpose, so an approved paste covers the burst
-//! of follow-on reads (one `receive` per mime type, or retries)
-//! without re-prompting for each of them.
+//! [`ClipboardGate::unlock`] opens the gate for foreign reads — of
+//! *either* protocol — until a given instant. The prompt broker
+//! calls it with the 1500 ms "intent window" when the user approves
+//! one read; the window is selection-wide on purpose, so an approved
+//! paste covers the burst of follow-on reads (one `receive` per mime
+//! type, or retries) without re-prompting for each of them.
+//!
+//! The *why* — why the temporal proof is sound under the threat
+//! model (the attacker is the *sandboxed* app; the other desktop
+//! clients are the user's own), and the copy-out exposure the drops
+//! close — lives in `README.md` (The transparent relay, Threat model)
+//! and the decision log in `PLAN.md`; keep this module doc a map,
+//! not a re-statement.
 
 use std::collections::HashSet;
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};

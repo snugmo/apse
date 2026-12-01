@@ -32,9 +32,7 @@
 //! # Lifetime model
 //!
 //! Each entry tracks the two halves of an object's lifetime, mirroring
-//! what both peer families actually do (verified against
-//! `libwayland`'s client map/zombie machinery and
-//! `wayland-backend`'s `Object` flags):
+//! what both peer families actually do:
 //!
 //! * a **destructor request** (client → server) ends the *client* half
 //!   (`client_destroyed`);
@@ -60,9 +58,8 @@
 //!
 //! Anything else — reallocating a live ID, or one whose deletion is
 //! unconfirmed — is a protocol violation and the connection fails
-//! closed. The proxy is deliberately stricter than the clients (which
-//! merely log or error out on some of these); its job is to fail
-//! closed, not to emulate their allocators exactly.
+//! closed (the proxy is deliberately stricter than the clients; its
+//! job is to fail closed, not to emulate their allocators exactly).
 
 use std::collections::HashMap;
 use std::fmt;

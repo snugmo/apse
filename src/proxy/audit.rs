@@ -1,18 +1,17 @@
 //! The selection audit log (Phase 9).
 //!
 //! The relay is on the path of every selection event a sandboxed app
-//! performs, and it keeps a **persistent, structured record** of them
-//! — the complement of the Phase 6 copy-out *notification* (visible in
-//! the moment, lost if nobody looked): one record per
+//! performs, and this module keeps a **persistent, structured record**
+//! of them — the durable complement of the copy-out *notification*
+//! (visible in the moment, lost if nobody looked). One record per
 //!
 //! * **`set`** — the app placed data on a selection (`set_selection`
 //!   with a non-NULL source, or a `start_drag`, which places the
-//!   drag's data on the drag selection). The copy-*out*: from that
-//!   moment the data is reachable by every client on the desktop.
+//!   drag's data on the drag selection): the copy-*out*.
 //! * **`read`** — the app asked to receive selection data
 //!   (`receive`), with the gate's decision: forwarded, dropped,
-//!   approved through the prompt broker, or armed (Phase 6.5.8: a
-//!   consumed pre-authorization).
+//!   approved through the prompt broker, or armed (a consumed
+//!   pre-authorization).
 //! * **`clear`** — the app cleared a selection (`set_selection` with
 //!   a NULL source).
 //! * **`serve`** — the app is writing its own data into the fd a
@@ -20,22 +19,20 @@
 //!   source objects: the per-mime byte flow behind a `set` (or a
 //!   `start_drag`). The `selection` label is `drag` when the source
 //!   is the client's active drag (a `start_drag` that has not yet
-//!   finished or been destroyed — the 6.5.5 refinement; a
-//!   `wl_data_source` is shared by the clipboard and the drag and
-//!   the wire does not say which), `clipboard` for every other
-//!   stable-protocol source, and `primary` for the zwp protocol.
+//!   finished or been destroyed — a `wl_data_source` is shared by
+//!   the clipboard and the drag, and the wire does not say which),
+//!   `clipboard` for every other stable-protocol source, and
+//!   `primary` for the zwp protocol.
 //!
 //! ## The sink: the host journal
 //!
 //! The default sink writes one line per record under the `audit` log
-//! target. In deployment the relay's stderr reaches the **host**
-//! journal via the unit's `StandardError=journal`, so the record
-//! outlives the relay: `journalctl -u <relay unit>` shows one line per
-//! event, greppable
-//! on the `key=value` fields (the target renders as `audit:` in the
-//! line). The audit is *always on* while the relay runs (one formatted
-//! line per selection event — negligible against the traffic it
-//! guards); a host that does not want the stream sets `RUST_LOG=warn`.
+//! target (it renders as `audit:` in the line). In deployment the
+//! relay's stderr reaches the **host** journal via the unit's
+//! `StandardError=journal`, so the records outlive the relay
+//! (`journalctl -u <relay unit>`, greppable on the `key=value`
+//! fields); `RUST_LOG=warn` silences the stream (the records are then
+//! simply not retained).
 //!
 //! ## What a record contains — and what it never does
 //!
@@ -48,6 +45,10 @@
 //! pipe/socket does not — the record then omits the field), and the
 //! relay never reads or copies the data: it only `fstat`s the fd it
 //! already holds (see the probe in [`super`]).
+//!
+//! The *why* — the audit as the durable half of the copy-out tripwire
+//! — lives in `README.md` (The transparent relay, Threat model) and
+//! `PLAN.md` (6.5.5).
 
 use std::fmt::Write;
 use std::sync::Arc;
