@@ -1157,3 +1157,28 @@ write-up.
     works — instead; a `shutdown(SHUT_WR)` works but corrupts a socket that
     other tests still use as a protocol channel. — *found writing the 6.5.9
     copy-out-gate unit tests; v2.38.*
+
+96. **A GitHub-hosted runner image ships a fully usable rustup toolchain
+    (stable + rustfmt + clippy) — build-and-test workflows need no
+    third-party toolchain action, and the main alternative
+    (`dtolnay/rust-toolchain`) is a branch-based repo (a `stable`/`nightly`
+    branch plus a single `v1` tag, no semver tags) that can't be pinned to a
+    version in the first place.** The image's `install-rust.sh` sets the
+    stable default profile and adds rustfmt/clippy, so the workflow just
+    records the versions in the log and asserts the `rust-version` floor in
+    `Cargo.toml` against the runner's `rustc` (an `awk` extraction, a
+    `sort -V` compare). `rust-version` is a *floor*, not a pin — the Rust
+    analogue of Go's `go` directive: a deterministic minimum on a rolling
+    image, never a lock (both `ubuntu-24.04` and `ubuntu-26.04` shipped
+    1.100.0 at check time, well above the 1.99 floor). — *found adapting
+    flue's release workflow to Rust; `62e270b` (ci) and the release
+    workflow's toolchain step.*
+
+97. **actionlint's built-in runner-label table lags GitHub's image
+    migrations — `ubuntu-26.04` (what `ubuntu-latest` migrated to in
+    stages from 2026-10-19) was rejected as an unknown label by
+    v1.7.12 — and the error hint's `runner-label` key is stale.** The
+    config lives at `.github/actionlint.yaml` (repo root doesn't work) and
+    the key is `self-hosted-runner.labels` (a list); when the hint lies,
+    read the source — it's a small `Config` struct. — *found bumping both
+    workflows to ubuntu-26.04; committed in `e386f2f`.*
