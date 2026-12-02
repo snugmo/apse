@@ -148,10 +148,22 @@ volumes" is gone). Working as the mount namespace's root, `A` assembles:
    read-only).
 8. **Masks** — empty tmpfs over `/root`, `/boot`, `/var`, `/srv`,
    `/media`, `/mnt`, every other user's `/home/*`, and `/opt/*` except
-   the app's own dir, plus the profile's `mask`. A symlinked mask
-   target (e.g. a `/srv` on a `/var` partition) is resolved first and
-   masked at the real directory — the link stays, dangling into the
-   masked ancestor.
+   the app's own dir, plus the profile's `mask`. Every mask path is
+   canonicalized *before* any mounting (`mount(2)` and a bind's source
+   both resolve with `LOOKUP_FOLLOW`, so a symlinked target — the
+   rpm-ostree layout's `/srv` → `/var/srv`, `/root` →
+   `/var/roothome`, … — is masked at the real directory). A mask tree
+   that has a *protected* path beneath it (the app's home, an existing
+   XDG bind target, an existing `rw_bind` — an ostree home sits at
+   `/var/home/<user>`) is *demoted*: its direct children are covered
+   individually, the protected branch recursed (children inside the
+   rebuilt `/dev` `/sys` `/run` `/tmp` trees are never covered).
+   Covers land deepest first, and a target a shallower cover swallows
+   is re-created as an empty dir — a symlinked `/srv` keeps its look
+   (an empty dir behind the link) instead of dangling. In enforcing
+   mode, following these layout links during the build needs the
+   module's `lnk_file` grants (`selinux/README.md`, "Symlinked
+   top-level trees").
 
 On top of the filesystem view, the **nono policy** (built identically in
 `S` and re-run in `B` from one pure function, so the two cannot

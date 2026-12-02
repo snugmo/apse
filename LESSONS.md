@@ -1191,8 +1191,7 @@ write-up.
     mask order has `/var` before `/srv`: the fresh empty tmpfs over
     `/var` hides the link's target, and the next mask fails ENOENT —
     the v0.1.0 field failure on exactly that layout (the other error
-    seen on that system, an EACCES on the `/root` mask, was a separate
-    SELinux failure). Fix in `mask_paths`: canonicalize every mask
+    seen on that system, an EACCES on the `/root` mask, is #99). Fix in `mask_paths`: canonicalize every mask
     path *before* mounting anything, then mask the deepest paths
     first (a later ancestor tmpfs simply *covers* the already-masked
     descendant), and exempt the app's own home by canonical path (the
@@ -1204,3 +1203,50 @@ write-up.
     kernel rejects with EPERM. — *found from the 2026-12-02 v0.1.0
     field failure; reproduced and verified both layouts on the dev
     box.*
+
+99. **On an rpm-ostree (Fedora Atomic) layout the top-level trees are
+    symlinks into `/var`, and the kernel checks `lnk_file` on the
+    link's OWN label when the rootfs build follows them — the check
+    is split and kernel-version-dependent.** `stat`-ing a link
+    (lstat/statx) is a `getattr` on every kernel; *following* a link
+    during a path walk (an `open` through it, or `mount(2)`'s
+    `LOOKUP_FOLLOW` target resolution — a bind's source resolves the
+    same way, `do_loopback`'s `kern_path`) is an enforced `read` on
+    the v0.1.0 field machine's kernel (the avc: `denied { read } …
+    tclass=lnk_file` on each of `/root` `/home` `/opt` `/srv`, then
+    `mount(none, /root, tmpfs): Permission denied`) — but NOT on the
+    7.3.6 dev kernel (probed, Enforcing: readlink/stat/follow all
+    clean with the grant-less module, on a real fs *and* on an
+    overlay mount), and no mainline `fs/namei.c` from v4.18 through
+    7.3.7 contains such a check (the follow path is
+    `may_follow_link` (DAC-only) + `security_inode_follow_link`
+    (SELinux no-op) + `get_link()`), so it is a kernel-specific
+    check; the field machine's `uname -r` would pin the range. The
+    module therefore carries `lnk_file (getattr read)` on the ostree
+    link types (`admin_home_t`, `home_root_t`, `usr_t`, `var_t`) plus
+    `var_run_t` (a demoted `/var` enumerates the `/var/run` → `/run`
+    child): required on a kernel with the follow check, dead weight
+    on one without (and on a non-ostree layout the links are absent).
+    Second half of the same layout: a wholesale `/var` mask hides a
+    bind target under it (the ostree home at `/var/home/<user>`), so
+    the mask plan now *demotes* a mask tree that has a protected path
+    (the app's home, an existing XDG bind target, an existing
+    `rw_bind`) beneath it to a cover of each direct child — the
+    branch holding a protected path recurses (a visited set breaks
+    link loops; children whose canonical lands in the rebuilt `/dev`
+    `/sys` `/run` `/tmp` trees are never covered, or the fresh `/run`
+    would be hidden), covers land deepest-first (hidden mounts keep
+    their `/proc/mounts` lines, which the rootfs test's assertions
+    rely on), and a target a shallower cover swallows is re-created
+    as an empty dir behind its link (a symlinked `/srv` keeps the
+    empty-dir look instead of dangling). The app side needed only
+    `var_t (dir (getattr open read search))` to traverse the
+    unmasked branch of the real `/var`; its own top-level
+    link-follow already worked via the `non_security_file_type`
+    grant. The demotion is also what makes the `read_dir`
+    enumeration of `/home`/`/opt` fail-lout (only `NotFound`
+    skippable — a stale module must not silently drop other users'
+    home masks, the #35 class). — *found from the 2026-12-02 v0.1.0
+    field failure (the avc log of `lnk_file read` denials on the four
+    links); the follow-check kernel range pinned as far as a local
+    kernel source tree allows.*

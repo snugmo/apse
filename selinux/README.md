@@ -637,6 +637,43 @@ and the metadata sweeps (`getfattr -R` over `/sys`/`/etc`/`/usr`; a python3
 readlink sweep over `/usr/share/man` — `man_t:lnk_file:read`). Exploration
 tools, not sandbox use cases.
 
+## Symlinked top-level trees (rpm-ostree layouts)
+
+On rpm-ostree (Fedora Atomic) the root is an **overlay** and the
+top-level trees are *symlinks into `/var`*: `/root` →
+`/var/roothome` (`admin_home_t`), `/home` → `/var/home`
+(`home_root_t`), `/opt` → /usr (`usr_t`), `/srv` → `/var/srv`
+(`var_t`). The rootfs build follows these links — step 8
+canonicalizes every mask path before mounting, and the demotion
+(LESSONS #99) enumerates a demoted `/var`'s children — and the
+kernel checks `lnk_file` **on the link's own label** for that. The
+check is split and kernel-version-dependent:
+
+- `stat`-ing a link (lstat/statx) is a `getattr` on the link on
+  **every** kernel — the pre-0.1.1 module denied exactly this on the
+  dev box (7.3.6, Enforcing).
+- *Following* a link during a path walk (an `open` through it, or
+  `mount(2)`'s `LOOKUP_FOLLOW` target resolution) is an enforced
+  `read` on the v0.1.0 field machine's kernel — the avc
+  `denied { read } … tclass=lnk_file` on each of the four links,
+  ending in `mount(none, /root, tmpfs): Permission denied`. The 7.3.6
+  dev kernel does **not** perform the follow check (probed,
+  Enforcing), and no mainline `fs/namei.c` from v4.18 through 7.3.7
+  contains one (the follow path is `may_follow_link` (DAC-only) +
+  `security_inode_follow_link` (SELinux no-op) + `get_link()`) — so
+  it is a kernel-specific check; the field machine's `uname -r`
+  would pin the range.
+
+The module therefore carries `lnk_file (getattr read)` on
+`admin_home_t`, `home_root_t`, `usr_t`, `var_t` and `var_run_t` (the
+last for the `/var/run` → `/run` child a demoted `/var` enumerates),
+and `apse_app_t` carries `var_t (dir (getattr open read search))` so
+the app can traverse the unmasked branch of the *real* `/var` to
+reach its home at `/var/home/<user>` (the app's own top-level
+link-follow already works via the `non_security_file_type` grant).
+On a non-ostree layout the links are absent and the grants are dead
+weight; on a kernel without the follow check the `read` half is.
+
 ## Install (needs root)
 
 One command for the rules *and* the file context:
