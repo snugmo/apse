@@ -1,19 +1,24 @@
 # Release — build the apse binary when a git tag is pushed and publish
-# it as a GitHub Release (the two architecture binaries plus
-# SHA256SUMS; the release body is the annotated tag's message).
+# it as a GitHub Release (the x86-64 binary for now, plus SHA256SUMS;
+# the release body is the annotated tag's message).
 #
 # Trigger: push a tag like `v1.2.3` (any tag matching `v*`).
 #
-# The build is one job per architecture, each on a NATIVE runner of
-# that architecture — amd64 on ubuntu-24.04, arm64 on
-# ubuntu-24.04-arm64 — so no QEMU and no cross toolchain: the whole
-# build (rustc plus the C that ring and wayland-backend compile) runs
-# natively on each runner. (flue's release.yaml gets the same property
-# for free from Go's self-contained native cross-compilation, which
-# Rust does not have; the second runner is the Rust substitute. The
-# binary does not link any system library — the wayland crates dlopen
-# at runtime — so the runners need no apt packages, only their
-# default C compiler.)
+# The build runs on a NATIVE x86-64 runner (ubuntu-24.04), so no QEMU
+# and no cross toolchain: the whole build (rustc plus the C that ring
+# and wayland-backend compile) runs natively. (flue's release.yaml gets
+# the same property for free from Go's self-contained native
+# cross-compilation, which Rust does not have; a per-arch native
+# runner is the Rust substitute.) The binary does not link any system
+# library — the wayland crates dlopen at runtime — so the runner needs
+# no apt packages, only its default C compiler.
+#
+# The build job is a one-entry matrix (amd64 only) on purpose: arm64
+# was removed for now because ARM64 runner capacity is not guaranteed
+# for every org, and a second `include` entry re-adds it once that is
+# confirmed. Everything downstream (artifact naming, the release job,
+# SHA256SUMS) is already arch-agnostic, so only the matrix and this
+# header change when an arch is (re)added.
 #
 # Runs on pinned runners (not ubuntu-latest): ubuntu-latest migrates
 # (to Ubuntu 26.04 in stages from 2026-10-19), which would turn the
@@ -41,9 +46,9 @@
 # inside a workspace.
 #
 # No signing or attestation yet (no cosign, no SLSA): the release
-# assets are the two stripped binaries and SHA256SUMS. If flue-style
-# Sigstore keyless signing (sign-blob per binary) and SLSA build
-# provenance are wanted, they are a follow-up to this workflow.
+# assets are the stripped binary and SHA256SUMS. If flue-style Sigstore
+# keyless signing (sign-blob per binary) and SLSA build provenance are
+# wanted, they are a follow-up to this workflow.
 
 name: Release
 
@@ -57,14 +62,15 @@ permissions:
 
 jobs:
   build:
+    # One-entry matrix on purpose: x86-64 only for now (arm64 removed
+    # pending ARM64 runner capacity). A second `include` entry
+    # re-adds an arch; nothing downstream changes.
     strategy:
       fail-fast: false
       matrix:
         include:
           - arch: amd64
             runner: ubuntu-24.04
-          - arch: arm64
-            runner: ubuntu-24.04-arm64
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -105,16 +111,15 @@ jobs:
           # Strip like flue's -ldflags="-s -w": the release artifact
           # carries no debug symbols.
           strip "dist/apse_${tag}_linux_${{ matrix.arch }}"
-      - name: Smoke test (the runner is native for this architecture)
+      - name: Smoke test (this runner is native for the binary's arch)
         run: |
           set -euo pipefail
           tag="${GITHUB_REF_NAME#v}"
           bin="dist/apse_${tag}_linux_${{ matrix.arch }}"
           file --brief "$bin"
-          # The binary from this native runner executes here: the
-          # CLI parses, and what it runs as is the ELF arch it
-          # declares. (Only the runner-native leg can run; the
-          # other arch holds by the same native-build symmetry.)
+          # The runner is native for the binary's arch, so it runs
+          # here: the CLI parses, and the ELF arch it declares is the
+          # one that just executed.
           "$bin" --help >/dev/null
       - name: Upload artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -162,8 +167,8 @@ jobs:
       - name: Publish release
         uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3
         with:
-          # apse_* covers both architecture binaries (the sums cover
-          # them too).
+          # apse_* covers the built binaries (one for now; the sums
+          # cover them too).
           files: |
             apse_*
             SHA256SUMS
