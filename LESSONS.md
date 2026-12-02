@@ -1182,3 +1182,25 @@ write-up.
     the key is `self-hosted-runner.labels` (a list); when the hint lies,
     read the source — it's a small `Config` struct. — *found bumping both
     workflows to ubuntu-26.04; committed in `e386f2f`.*
+
+98. **`mount(2)` follows a symlinked target (`LOOKUP_FOLLOW` in
+    `do_mount`), but only while the target is still reachable — so a
+    fresh mount placed through a symlink whose target sits under an
+    already-masked ancestor fails with ENOENT.** Hosts put `/srv` on a
+    `/var` partition by symlinking it (`/srv` → `/var/srv`), and the
+    mask order has `/var` before `/srv`: the fresh empty tmpfs over
+    `/var` hides the link's target, and the next mask fails ENOENT —
+    the v0.1.0 field failure on exactly that layout (the other error
+    seen on that system, an EACCES on the `/root` mask, was a separate
+    SELinux failure). Fix in `mask_paths`: canonicalize every mask
+    path *before* mounting anything, then mask the deepest paths
+    first (a later ancestor tmpfs simply *covers* the already-masked
+    descendant), and exempt the app's own home by canonical path (the
+    home dir may itself be a symlink, and `$HOME` may be either the
+    link or the target). Side finding from the isolation probe:
+    capture uid/gid *before* `unshare(CLONE_NEWUSER)` — in the fresh
+    namespace `getuid()` returns 65534 (the overflow uid) until the
+    map is written, and mapping 65534→65534 is exactly what the
+    kernel rejects with EPERM. — *found from the 2026-12-02 v0.1.0
+    field failure; reproduced and verified both layouts on the dev
+    box.*

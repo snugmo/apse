@@ -23,6 +23,12 @@
 //!    writable again (the `MS_REMOUNT` two-step is EPERM and
 //!    unnecessary, #21).
 //! 5. Masks: an empty tmpfs over the paths the app must not see.
+//!    A symlinked mask path is canonicalized first and masked at
+//!    the directory it points to, deeper paths before their
+//!    ancestors — `mount(2)` follows the link only while the
+//!    target is reachable, and hosts put `/srv` on a `/var`
+//!    partition by symlinking it (and `/var` is masked before
+//!    `/srv`).
 //! 6. `chroot("/")` into the assembled root.
 //!
 //! Everything happens **before** nono (Phase 4) is applied, so the
@@ -38,7 +44,7 @@
 
 use std::io;
 use std::os::unix::fs::{PermissionsExt, symlink};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 
@@ -831,7 +837,7 @@ fn mask_paths(home: &str, prof: &crate::profile::Profile) -> Result<()> {
     //    (§3.3: `/root`, `/home/*` except ours, `/boot`, `/var`,
     //    `/srv`, `/media`, `/mnt`, `/opt/*` except the app's own
     //    dir, plus the profile's).
-    let mut masks: Vec<String> = vec![
+    let mut raw: Vec<String> = vec![
         "/root".into(),
         "/boot".into(),
         "/var".into(),
@@ -843,7 +849,7 @@ fn mask_paths(home: &str, prof: &crate::profile::Profile) -> Result<()> {
         for e in rd.flatten() {
             let p = e.path();
             if p != Path::new(&home) {
-                masks.push(p.to_string_lossy().into_owned());
+                raw.push(p.to_string_lossy().into_owned());
             }
         }
     }
@@ -851,13 +857,48 @@ fn mask_paths(home: &str, prof: &crate::profile::Profile) -> Result<()> {
         for e in rd.flatten() {
             let s = e.path().to_string_lossy().into_owned();
             if !prof.ro_binds.iter().any(|a| a == &s) {
-                masks.push(s);
+                raw.push(s);
             }
         }
     }
-    masks.extend(prof.mask.iter().cloned());
-    for m in &masks {
-        mount("none", m, "tmpfs", 0, "mode=755")?;
+    raw.extend(prof.mask.iter().cloned());
+
+    // Resolve symlinks before mounting anything: `mount(2)` follows
+    // a symlinked target, but only while that target is reachable —
+    // masking an ancestor first (`/var`) hides the target of a
+    // symlinked descendant (`/srv` → `/var/srv`, the layout of hosts
+    // that put `/srv` on a `/var` partition) and the mount fails
+    // with ENOENT. So: canonicalize every mask path now (before any
+    // mask can hide a target), mask the deeper paths first (a later
+    // ancestor tmpfs then simply *covers* the already-masked
+    // descendant), and exempt the app's own home by canonical path
+    // (the home dir may itself be a symlink, and `$HOME` may be
+    // either the link or the target).
+    let home_real = std::fs::canonicalize(home).unwrap_or_else(|_| PathBuf::from(home));
+    let mut resolved: Vec<PathBuf> = Vec::with_capacity(raw.len());
+    for m in &raw {
+        let p = std::fs::canonicalize(m).with_context(|| format!("resolving mask path {m}"))?;
+        if p == home_real {
+            continue;
+        }
+        resolved.push(p);
+    }
+    resolved.sort_by(|a, b| {
+        b.components()
+            .count()
+            .cmp(&a.components().count())
+            .then_with(|| a.cmp(b))
+    });
+    resolved.dedup();
+    for m in &resolved {
+        mount(
+            "none",
+            m.to_str()
+                .ok_or_else(|| anyhow::anyhow!("non-UTF-8 mask path {m:?}"))?,
+            "tmpfs",
+            0,
+            "mode=755",
+        )?;
     }
     Ok(())
 }
@@ -960,8 +1001,22 @@ mod tests {
     /// namespaced views (pid 1, own cgroup, real uid) are right.
     #[test]
     fn the_rootfs_matches_the_reference() {
+        // The default mask targets, canonicalized on the host: a
+        // symlinked mask path (a `/srv` → `/var/srv` layout) is
+        // masked at the directory it points to (see `mask_paths`),
+        // so the expected mount point is the canonical path.
+        let mask_targets: Vec<String> = ["/root", "/boot", "/var", "/srv", "/media", "/mnt"]
+            .iter()
+            .map(|p| {
+                std::fs::canonicalize(p)
+                    .unwrap_or_else(|_| Path::new(p).to_path_buf())
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        let mask_list = mask_targets.join(" ");
         let script = r#"
-            for m in / /dev /dev/pts /proc /sys /sys/devices /sys/class /run /tmp /root /boot /var /srv /media /mnt; do
+            for m in / /dev /dev/pts /proc /sys /sys/devices /sys/class /run /tmp @@MASK_TARGETS@@; do
                 # The topmost mount at each point: /proc/mounts lists
                 # the whole stack (bottom first), so take the last line.
                 echo "MNT $m: $(awk -v m="$m" '$2==m{l=$3" "$4} END{print l}' /proc/mounts)"
@@ -976,8 +1031,9 @@ mod tests {
             echo "PID1: $(cat /proc/1/comm 2>/dev/null)"
             echo "CGROUP: $(cat /proc/self/cgroup)"
             echo "UID: $(id -u)"
-        "#;
-        let (code, out, err) = run_cmd(&["/bin/sh", "-c", script], &cfg("app", "1", false));
+        "#
+        .replace("@@MASK_TARGETS@@", &mask_list);
+        let (code, out, err) = run_cmd(&["/bin/sh", "-c", &script], &cfg("app", "1", false));
         if !expect_ok(code, &out, &err, "rootfs") {
             return;
         }
@@ -998,13 +1054,6 @@ mod tests {
             ("/sys/class", "sysfs".into()),
             ("/run", "tmpfs".into()),
             ("/tmp", "tmpfs".into()),
-            // The masks: empty tmpfs.
-            ("/root", "tmpfs".into()),
-            ("/boot", "tmpfs".into()),
-            ("/var", "tmpfs".into()),
-            ("/srv", "tmpfs".into()),
-            ("/media", "tmpfs".into()),
-            ("/mnt", "tmpfs".into()),
         ];
         for (m, fstype) in &expect {
             let line = get(&format!("MNT {m}"));
@@ -1013,6 +1062,15 @@ mod tests {
                 got_fs,
                 fstype.as_str(),
                 "wrong fstype at {m}: {line} (expected {fstype})\n{out}"
+            );
+        }
+        // The masks: empty tmpfs at the canonical targets.
+        for m in &mask_targets {
+            let line = get(&format!("MNT {m}"));
+            let got_fs = line.split_whitespace().next().unwrap_or_default();
+            assert_eq!(
+                got_fs, "tmpfs",
+                "wrong fstype at masked {m}: {line} (expected tmpfs)\n{out}"
             );
         }
         // NOTE: the host-tree binds are not read-only (decision #21 —

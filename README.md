@@ -148,7 +148,10 @@ volumes" is gone). Working as the mount namespace's root, `A` assembles:
    read-only).
 8. **Masks** — empty tmpfs over `/root`, `/boot`, `/var`, `/srv`,
    `/media`, `/mnt`, every other user's `/home/*`, and `/opt/*` except
-   the app's own dir, plus the profile's `mask`.
+   the app's own dir, plus the profile's `mask`. A symlinked mask
+   target (e.g. a `/srv` on a `/var` partition) is resolved first and
+   masked at the real directory — the link stays, dangling into the
+   masked ancestor.
 
 On top of the filesystem view, the **nono policy** (built identically in
 `S` and re-run in `B` from one pure function, so the two cannot
