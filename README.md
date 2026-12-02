@@ -405,7 +405,27 @@ sandbox in `src/sandbox/`):
 
 ## Install
 
-One binary and (optionally) one user unit:
+**Or from a release.** The [releases page](https://github.com/snugmo/apse/releases)
+carries a pre-built `apse_<ver>_linux_<arch>` binary per architecture
+(x86-64 for now), a `.sigstore.json` Sigstore bundle next to it, and a
+`SHA256SUMS`. A downloaded binary verifies fully offline — signature,
+certificate (Fulcio), and the Rekor tlog entry all live in the bundle:
+
+```console
+$ cosign verify-blob apse_0.1.0_linux_amd64 \
+    --bundle apse_0.1.0_linux_amd64.sigstore.json \
+    --certificate-identity "https://github.com/snugmo/apse/.github/workflows/release.yml@refs/tags/v0.1.0" \
+    --certificate-oidc-issuer "https://token.actions.githubusercontent.com"
+Verified OK
+```
+
+The identity is the workflow's source URI — the cert's subject is bound
+to the exact workflow file *and* tag ref, so a signature minted by any
+other workflow (or a forged one) will not match. The build job
+additionally SLSA-attests the binary into GitHub's attestation store
+(queryable with `gh attestation`).
+
+**Or build from source:** one binary and (optionally) one user unit:
 1. **Build.** `cargo build --release` → `target/release/apse`. Install
    it wherever you like; the broker unit below expects
    `/usr/local/bin/apse` (override `ExecStart` in a drop-in if yours
