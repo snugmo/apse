@@ -48,10 +48,12 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Install the stable toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
+      - name: Rust toolchain (preinstalled on the runner)
+        # The runner image ships rustup's stable toolchain with
+        # rustfmt and clippy (runner-images install-rust.sh), so no
+        # third-party action is needed. ubuntu-latest is a rolling
+        # image, so just record which toolchain this run used.
+        run: rustup --version && rustc --version && cargo --version
 
       - name: Compile (extracts the registry sources the generator reads; builds the wlr tables)
         run: cargo check --all-targets --locked
