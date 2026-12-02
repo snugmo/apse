@@ -4,7 +4,7 @@
 #
 # Trigger: push a tag like `v1.2.3` (any tag matching `v*`).
 #
-# The build runs on a NATIVE x86-64 runner (ubuntu-24.04), so no QEMU
+# The build runs on a NATIVE x86-64 runner (ubuntu-26.04), so no QEMU
 # and no cross toolchain: the whole build (rustc plus the C that ring
 # and wayland-backend compile) runs natively. (flue's release.yaml gets
 # the same property for free from Go's self-contained native
@@ -20,12 +20,14 @@
 # SHA256SUMS) is already arch-agnostic, so only the matrix and this
 # header change when an arch is (re)added.
 #
-# Runs on pinned runners (not ubuntu-latest): ubuntu-latest migrates
-# (to Ubuntu 26.04 in stages from 2026-10-19), which would turn the
-# runner image into a moving target (the glibc the release binary is
-# linked against would change day to day). Pinning keeps the release
-# reproducible; adopt a newer image deliberately in a later change
-# once tested. (github.com/actions/runner-images#14748)
+# Runs on pinned runners (not ubuntu-latest): the label migrates
+# (Ubuntu 26.04 in stages since 2026-10-19, and again with each
+# future release), which would turn the runner image into a moving
+# target (the glibc the release binary is linked against would
+# change day to day). Pinning keeps the release reproducible; moving
+# the pin is a deliberate, reviewed change — and the binary's glibc
+# floor only rises with the image's, checked against the Fedora 45
+# target (glibc 2.44). (github.com/actions/runner-images#14748)
 #
 # The release is built with the Rust toolchain the runner image ships
 # (rustup with the stable toolchain plus rustfmt/clippy — no
@@ -75,7 +77,7 @@ jobs:
       matrix:
         include:
           - arch: amd64
-            runner: ubuntu-24.04
+            runner: ubuntu-26.04
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -137,7 +139,7 @@ jobs:
 
   release:
     needs: [build]
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     permissions:
       # Download the build artifacts the release is made from.
       actions: read

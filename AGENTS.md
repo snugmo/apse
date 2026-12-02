@@ -235,7 +235,7 @@ it before non-trivial changes (the full write-ups live in
   the "CI runner" Facts note).
 - `.github/workflows/release.yml` — the release workflow, run on `v*`
   tag push only: the build job runs on a **native** x86-64 runner
-  (`ubuntu-24.04`) — no QEMU, no cross toolchain; the binary links no
+  (`ubuntu-26.04`) — no QEMU, no cross toolchain; the binary links no
   system library, the wayland crates dlopen at runtime, so the runner
   needs only its default C compiler. It builds
   `cargo build --release --locked` with the Rust toolchain the runner

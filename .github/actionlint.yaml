@@ -1,0 +1,8 @@
+# Runner labels actionlint's built-in list predates: ubuntu-26.04
+# exists (the ubuntu-latest label migrated to it in stages from
+# 2026-10-19; see the actions/runner-images README table), but this
+# actionlint release's label table was cut before that. Declared here
+# as a self-hosted label so the runner-label rule accepts it.
+self-hosted-runner:
+  labels:
+    - ubuntu-26.04
