@@ -52,10 +52,17 @@
 # repo is public), so the GITHUB_TOKEN never sits in .git/config
 # inside a workspace.
 #
-# No signing or attestation yet (no cosign, no SLSA): the release
-# assets are the stripped binary and SHA256SUMS. If flue-style Sigstore
-# keyless signing (sign-blob per binary) and SLSA build provenance are
-# wanted, they are a follow-up to this workflow.
+# Signing and provenance follow flue's pattern: the release job
+# Sigstore-keyless-signs each binary (cosign sign-blob under the
+# GitHub OIDC identity), and one sigstore bundle file per binary
+# (signature, certificate, chain) ships in the release and is
+# covered by SHA256SUMS, so a consumer verifies offline with
+# cosign verify-blob --bundle — no registry or network lookup. The
+# build job SLSA-attests the binary (actions/attest with no
+# predicate: the SLSA v1 provenance predicate is generated from the
+# workflow's OIDC claims) into GitHub's attestation store; that
+# attestation is queryable via `gh attestation` / the API and is
+# deliberately not a release asset.
 
 name: Release
 
@@ -79,6 +86,12 @@ jobs:
           - arch: amd64
             runner: ubuntu-26.04
     runs-on: ${{ matrix.runner }}
+    permissions:
+      # The SLSA attestation below: id-token mints the OIDC token the
+      # attestation is made under, attestations: write persists it in
+      # GitHub's attestation store.
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -131,6 +144,16 @@ jobs:
           # here: the CLI parses, and the ELF arch it declares is the
           # one that just executed.
           "$bin" --help >/dev/null
+      # SLSA build provenance for the exact bytes the release is made
+      # from: no predicate input, so the action generates the SLSA v1
+      # provenance predicate from the workflow's OIDC claims (source =
+      # this repo at the pushed tag's commit, builder = this job) and
+      # persists it in GitHub's attestation store — queryable via
+      # `gh attestation` / the API, deliberately not a release asset.
+      - name: Attest the release binary (SLSA provenance)
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: ${{ github.workspace }}/dist/apse_${{ steps.refs.outputs.tag }}_linux_${{ matrix.arch }}
       - name: Upload artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
@@ -145,6 +168,8 @@ jobs:
       actions: read
       # Publish the release and upload the assets.
       contents: write
+      # Mint the OIDC token cosign's keyless (fulcio) signing needs.
+      id-token: write
     steps:
       # The tag's commit — and, via the fetch in the next step, the
       # annotated tag's message: the release body comes from the tag.
@@ -172,13 +197,34 @@ jobs:
           path: artifacts
       - name: Flatten
         run: find artifacts -type f -exec mv {} . \;
+      # The SHA is cosign-installer v4.1.4 (newest; the installer just
+      # downloads the cosign release pinned below).
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: v3.1.6
+      # One sigstore bundle per binary, next to it: the bundle carries
+      # the signature, certificate, and chain, so a consumer verifies
+      # offline with cosign verify-blob <file> --bundle <file>.sigstore.json
+      # — no registry or network lookup needed. The identity is this
+      # workflow at the pushed ref, under the GitHub Actions OIDC
+      # issuer. The glob expands once, so the .sigstore.json files
+      # created here are not iterated.
+      - name: Sign the release binaries (Sigstore keyless)
+        run: |
+          set -euo pipefail
+          for f in apse_*; do
+            [[ -f "$f" ]] || continue
+            cosign sign-blob --yes --bundle "${f}.sigstore.json" "$f"
+          done
+      # After signing, so the sums cover the bundles as well.
       - name: Generate SHA256SUMS
         run: sha256sum apse_* > SHA256SUMS
       - name: Publish release
         uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
-          # apse_* covers the built binaries (one for now; the sums
-          # cover them too).
+          # apse_* covers the built binaries (one for now) and their
+          # .sigstore.json bundles (the sums cover both).
           files: |
             apse_*
             SHA256SUMS

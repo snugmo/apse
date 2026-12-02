@@ -245,8 +245,13 @@ it before non-trivial changes (the full write-ups live in
   the build job (which also records the rustup/rustc/cargo versions
   in the log), strips the binary into
   `apse_<version>_linux_<arch>`, smoke-tests it (`--help` — the runner
-  is native for that arch), and uploads the artifact. The release job
-  then downloads it, writes `SHA256SUMS`, and publishes the GitHub
+  is native for that arch), SLSA-attests the binary into GitHub's
+  attestation store (`actions/attest`, no predicate — the SLSA v1
+  provenance comes from the workflow's OIDC claims), and uploads the
+  artifact. The release job then downloads it, Sigstore-keyless-signs
+  it (`cosign sign-blob`; the `.sigstore.json` bundle — signature,
+  certificate, chain — is a release asset next to the binary), writes
+  `SHA256SUMS` (covering the bundles too), and publishes the GitHub
   Release with the annotated tag's message as the body (falling back
   to GitHub's auto-notes for a lightweight tag). Runners and every
   action are pinned (SHA-pinned, `persist-credentials: false`) for a
@@ -254,9 +259,9 @@ it before non-trivial changes (the full write-ups live in
   rationale. The build job is a one-entry matrix (amd64 only) on
   purpose: arm64 was removed for now (ARM64 runner capacity is not
   guaranteed for every org) and a second `include` entry re-adds it.
-  Adapted from flue's `release.yaml` (a Go/image workflow); cosign
-  signing and SLSA attestation are deliberately not here yet (a
-  follow-up).
+  Adapted from flue's `release.yaml` (a Go/image workflow); the
+  signing/provenance pattern (cosign bundles in the release, SLSA
+  attestation in the store) follows it.
 - `systemd/user/` — the apse-broker socket+service units: the only units
   in the repo. Per-app proxies are documented manual runs (the README),
   and the phase-7.2/7.3 `dbus-proxy`/`xwayland` sidecars would land here
