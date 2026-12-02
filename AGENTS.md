@@ -234,24 +234,26 @@ it before non-trivial changes (the full write-ups live in
   that and of the runner quirks the test suite's skip-guards absorb (see
   the "CI runner" Facts note).
 - `.github/workflows/release.yml` — the release workflow, run on `v*`
-  tag push only: one build job per architecture on a **native** runner
-  of that architecture (amd64 on `ubuntu-24.04`, arm64 on
-  `ubuntu-24.04-arm64` — no QEMU, no cross toolchain; the binary links
-  no system library, the wayland crates dlopen at runtime, so the
-  runners need only their default C compiler). Each job builds
+  tag push only: the build job runs on a **native** x86-64 runner
+  (`ubuntu-24.04`) — no QEMU, no cross toolchain; the binary links no
+  system library, the wayland crates dlopen at runtime, so the runner
+  needs only its default C compiler. It builds
   `cargo build --release --locked` with the toolchain pinned to the
   `rust-version` in `Cargo.toml` (the Rust analogue of flue's go.mod
   `go` directive), strips the binary into
   `apse_<version>_linux_<arch>`, smoke-tests it (`--help` — the runner
-  is native for that arch), and uploads one artifact per arch. The
-  release job then downloads both artifacts, writes `SHA256SUMS`, and
-  publishes the GitHub Release with the annotated tag's message as the
-  body (falling back to GitHub's auto-notes for a lightweight tag).
-  Runners and every action are pinned (SHA-pinned, `persist-credentials:
-  false`) for a reproducible, auditable release — see the file header
-  for the rationale. Adapted from flue's `release.yaml` (a Go/image
-  workflow); cosign signing and SLSA attestation are deliberately not
-  here yet (a follow-up).
+  is native for that arch), and uploads the artifact. The release job
+  then downloads it, writes `SHA256SUMS`, and publishes the GitHub
+  Release with the annotated tag's message as the body (falling back
+  to GitHub's auto-notes for a lightweight tag). Runners and every
+  action are pinned (SHA-pinned, `persist-credentials: false`) for a
+  reproducible, auditable release — see the file header for the
+  rationale. The build job is a one-entry matrix (amd64 only) on
+  purpose: arm64 was removed for now (ARM64 runner capacity is not
+  guaranteed for every org) and a second `include` entry re-adds it.
+  Adapted from flue's `release.yaml` (a Go/image workflow); cosign
+  signing and SLSA attestation are deliberately not here yet (a
+  follow-up).
 - `systemd/user/` — the apse-broker socket+service units: the only units
   in the repo. Per-app proxies are documented manual runs (the README),
   and the phase-7.2/7.3 `dbus-proxy`/`xwayland` sidecars would land here
