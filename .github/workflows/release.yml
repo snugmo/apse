@@ -1,0 +1,175 @@
+# Release — build the apse binary when a git tag is pushed and publish
+# it as a GitHub Release (the two architecture binaries plus
+# SHA256SUMS; the release body is the annotated tag's message).
+#
+# Trigger: push a tag like `v1.2.3` (any tag matching `v*`).
+#
+# The build is one job per architecture, each on a NATIVE runner of
+# that architecture — amd64 on ubuntu-24.04, arm64 on
+# ubuntu-24.04-arm64 — so no QEMU and no cross toolchain: the whole
+# build (rustc plus the C that ring and wayland-backend compile) runs
+# natively on each runner. (flue's release.yaml gets the same property
+# for free from Go's self-contained native cross-compilation, which
+# Rust does not have; the second runner is the Rust substitute. The
+# binary does not link any system library — the wayland crates dlopen
+# at runtime — so the runners need no apt packages, only their
+# default C compiler.)
+#
+# Runs on pinned runners (not ubuntu-latest): ubuntu-latest migrates
+# (to Ubuntu 26.04 in stages from 2026-10-19), which would turn the
+# runner image into a moving target (the glibc the release binary is
+# linked against would change day to day). Pinning keeps the release
+# reproducible; adopt a newer image deliberately in a later change
+# once tested. (github.com/actions/runner-images#14748)
+#
+# The toolchain the release is built with comes from the `rust-version`
+# in Cargo.toml (the Rust analogue of flue's go.mod `go` directive):
+# every release builds with that line's newest patch, independent of
+# what "stable" is on the day the tag lands. Adopting a newer
+# toolchain for a release is a deliberate, reviewed change to
+# Cargo.toml.
+#
+# Every action is pinned to a commit SHA (the ref the SHA came from is
+# kept in a trailing comment): a mutable tag on a third-party repo is
+# a supply-chain hole, and the SHAs make each release auditable down
+# to the exact action code that ran. Re-pinning is a deliberate,
+# reviewed change.
+#
+# The checkouts use persist-credentials: false: no job pushes to the
+# git remote (the release job's tag fetch works unauthenticated — the
+# repo is public), so the GITHUB_TOKEN never sits in .git/config
+# inside a workspace.
+#
+# No signing or attestation yet (no cosign, no SLSA): the release
+# assets are the two stripped binaries and SHA256SUMS. If flue-style
+# Sigstore keyless signing (sign-blob per binary) and SLSA build
+# provenance are wanted, they are a follow-up to this workflow.
+
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Release refs
+        id: refs
+        run: |
+          set -euo pipefail
+          # The image tag strips the leading v from the release tag
+          # (v1.2.3 -> 1.2.3), matching the asset names below.
+          tag="${GITHUB_REF_NAME#v}"
+          {
+            echo "tag=${tag}"
+            # The toolchain the release pins to: the rust-version in
+            # Cargo.toml (see the header). rustup resolves a line to
+            # its newest patch, so "1.99" builds with the newest
+            # 1.99.x.
+            echo "rustversion=$(awk -F'"' '/^rust-version = /{print $2}' Cargo.toml)"
+          } >> "${GITHUB_OUTPUT}"
+      - name: Install the pinned toolchain
+        # SHA: the dtolnay/rust-toolchain `stable` branch HEAD as of
+        # 2026-12-02 (the repo has no semver tags, only a v1 tag and
+        # the stable/nightly branches). The toolchain version itself
+        # is pinned by Cargo.toml above, so this action is just the
+        # rustup plumbing.
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable @ 2026-12-02
+        with:
+          toolchain: ${{ steps.refs.outputs.rustversion }}
+      - name: Build
+        run: cargo build --release --locked
+      - name: Prepare the release binary
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME#v}"
+          mkdir -p dist
+          cp target/release/apse "dist/apse_${tag}_linux_${{ matrix.arch }}"
+          # Strip like flue's -ldflags="-s -w": the release artifact
+          # carries no debug symbols.
+          strip "dist/apse_${tag}_linux_${{ matrix.arch }}"
+      - name: Smoke test (the runner is native for this architecture)
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME#v}"
+          bin="dist/apse_${tag}_linux_${{ matrix.arch }}"
+          file --brief "$bin"
+          # The binary from this native runner executes here: the
+          # CLI parses, and what it runs as is the ELF arch it
+          # declares. (Only the runner-native leg can run; the
+          # other arch holds by the same native-build symmetry.)
+          "$bin" --help >/dev/null
+      - name: Upload artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: apse_${{ steps.refs.outputs.tag }}_linux_${{ matrix.arch }}
+          path: dist/apse_${{ steps.refs.outputs.tag }}_linux_${{ matrix.arch }}
+
+  release:
+    needs: [build]
+    runs-on: ubuntu-24.04
+    permissions:
+      # Download the build artifacts the release is made from.
+      actions: read
+      # Publish the release and upload the assets.
+      contents: write
+    steps:
+      # The tag's commit — and, via the fetch in the next step, the
+      # annotated tag's message: the release body comes from the tag.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Read the tag's release notes
+        id: notes
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          # Make sure the annotated tag object itself is present,
+          # not just the commit it points at (a lightweight tag
+          # fetches only the commit).
+          git fetch origin "refs/tags/${tag}:refs/tags/${tag}" --force
+          if [[ "$(git cat-file -t "refs/tags/${tag}")" == "tag" ]]; then
+            # The tag object is a header (object/type/tag/tagger),
+            # one blank line, then the message: keep the message.
+            git cat-file -p "refs/tags/${tag}" | sed -n '/^$/,$p' | tail -n +2 > release-notes.md
+            echo "file=release-notes.md" >> "${GITHUB_OUTPUT}"
+            echo "annotated=true" >> "${GITHUB_OUTPUT}"
+          fi
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          path: artifacts
+      - name: Flatten
+        run: find artifacts -type f -exec mv {} . \;
+      - name: Generate SHA256SUMS
+        run: sha256sum apse_* > SHA256SUMS
+      - name: Publish release
+        uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3
+        with:
+          # apse_* covers both architecture binaries (the sums cover
+          # them too).
+          files: |
+            apse_*
+            SHA256SUMS
+          # The body is the tag's curated notes when the tag is
+          # annotated; with a lightweight tag (no notes file written)
+          # fall back to GitHub's auto-generated notes, which
+          # softprops appends while generate_release_notes is on.
+          body_path: ${{ steps.notes.outputs.file }}
+          generate_release_notes: ${{ steps.notes.outputs.annotated == 'true' && 'false' || 'true' }}
