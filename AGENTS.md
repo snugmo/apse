@@ -262,6 +262,11 @@ it before non-trivial changes (the full write-ups live in
   Adapted from flue's `release.yaml` (a Go/image workflow); the
   signing/provenance pattern (cosign bundles in the release, SLSA
   attestation in the store) follows it.
+- `.github/actionlint.yaml` — the actionlint config (local dev lint
+  only — CI does not run it): declares `ubuntu-26.04` as a known
+  runner label, since the actionlint release in use predates the
+  2026-10-19 `ubuntu-latest` migration and its built-in label table
+  does not list it
 - `systemd/user/` — the apse-broker socket+service units: the only units
   in the repo. Per-app proxies are documented manual runs (the README),
   and the phase-7.2/7.3 `dbus-proxy`/`xwayland` sidecars would land here
