@@ -2,8 +2,8 @@
 name = "apse"
 version = "0.1.0"
 edition = "2024"
-# The minimum toolchain the release workflow pins to: the release
-# builds are made with this line's newest patch (the Rust analogue of
+# The minimum toolchain for a release: the release build job fails
+# if the runner image's Rust is older than this (the Rust analogue of
 # flue's go.mod `go` directive, read by .github/workflows/release.yml).
 rust-version = "1.99"
 

@@ -27,12 +27,17 @@
 # reproducible; adopt a newer image deliberately in a later change
 # once tested. (github.com/actions/runner-images#14748)
 #
-# The toolchain the release is built with comes from the `rust-version`
-# in Cargo.toml (the Rust analogue of flue's go.mod `go` directive):
-# every release builds with that line's newest patch, independent of
-# what "stable" is on the day the tag lands. Adopting a newer
-# toolchain for a release is a deliberate, reviewed change to
-# Cargo.toml.
+# The release is built with the Rust toolchain the runner image ships
+# (rustup with the stable toolchain plus rustfmt/clippy — no
+# third-party action, per the GitHub-hosted-runner Rust tutorial,
+# docs.github.com/en/actions/tutorials/build-and-test-code/rust).
+# The `rust-version` in Cargo.toml (the Rust analogue of flue's
+# go.mod `go` directive) is the floor: the build job reports the
+# rustup/rustc/cargo versions in the log and fails if the image's
+# toolchain is older than it (cargo would refuse the build anyway).
+# With the runner image pinned (above), the toolchain is stable for
+# as long as that image is; a release adopts a newer one only when
+# the image is deliberately moved, and never below Cargo.toml.
 #
 # Every action is pinned to a commit SHA (the ref the SHA came from is
 # kept in a trailing comment): a mutable tag on a third-party repo is
@@ -83,23 +88,26 @@ jobs:
           # The image tag strips the leading v from the release tag
           # (v1.2.3 -> 1.2.3), matching the asset names below.
           tag="${GITHUB_REF_NAME#v}"
-          {
-            echo "tag=${tag}"
-            # The toolchain the release pins to: the rust-version in
-            # Cargo.toml (see the header). rustup resolves a line to
-            # its newest patch, so "1.99" builds with the newest
-            # 1.99.x.
-            echo "rustversion=$(awk -F'"' '/^rust-version = /{print $2}' Cargo.toml)"
-          } >> "${GITHUB_OUTPUT}"
-      - name: Install the pinned toolchain
-        # SHA: the dtolnay/rust-toolchain `stable` branch HEAD as of
-        # 2026-12-02 (the repo has no semver tags, only a v1 tag and
-        # the stable/nightly branches). The toolchain version itself
-        # is pinned by Cargo.toml above, so this action is just the
-        # rustup plumbing.
-        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable @ 2026-12-02
-        with:
-          toolchain: ${{ steps.refs.outputs.rustversion }}
+          echo "tag=${tag}" >> "${GITHUB_OUTPUT}"
+      - name: Rust toolchain (preinstalled on the runner)
+        # The runner image ships rustup's stable toolchain (plus
+        # rustfmt/clippy), so no third-party action is needed (see
+        # the header). Report the exact toolchain in the log so each
+        # release is auditable down to the compiler version, and fail
+        # loudly if the image's toolchain is older than the
+        # rust-version floor in Cargo.toml (cargo would refuse the
+        # build anyway, with a less actionable message).
+        run: |
+          set -euo pipefail
+          rustup --version
+          rustc --version
+          cargo --version
+          rustc_ver="$(rustc --version | awk '{print $2}')"
+          msrv="$(awk -F'"' '/^rust-version = /{print $2}' Cargo.toml)"
+          if [ "$(printf '%s\n%s\n' "$msrv" "$rustc_ver" | sort -V | head -n1)" != "$msrv" ]; then
+            echo "the runner's Rust $rustc_ver is older than rust-version $msrv in Cargo.toml" >&2
+            exit 1
+          fi
       - name: Build
         run: cargo build --release --locked
       - name: Prepare the release binary

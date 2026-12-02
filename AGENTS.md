@@ -238,9 +238,12 @@ it before non-trivial changes (the full write-ups live in
   (`ubuntu-24.04`) — no QEMU, no cross toolchain; the binary links no
   system library, the wayland crates dlopen at runtime, so the runner
   needs only its default C compiler. It builds
-  `cargo build --release --locked` with the toolchain pinned to the
-  `rust-version` in `Cargo.toml` (the Rust analogue of flue's go.mod
-  `go` directive), strips the binary into
+  `cargo build --release --locked` with the Rust toolchain the runner
+  image ships (no third-party action — rustup's stable +
+  rustfmt/clippy); the `rust-version` in `Cargo.toml` (the Rust
+  analogue of flue's go.mod `go` directive) is the floor, enforced by
+  the build job (which also records the rustup/rustc/cargo versions
+  in the log), strips the binary into
   `apse_<version>_linux_<arch>`, smoke-tests it (`--help` — the runner
   is native for that arch), and uploads the artifact. The release job
   then downloads it, writes `SHA256SUMS`, and publishes the GitHub
