@@ -22,13 +22,24 @@
 //!    `$HOME` and the XDG locations — one plain `MS_BIND` makes it
 //!    writable again (the `MS_REMOUNT` two-step is EPERM and
 //!    unnecessary, #21).
-//! 5. Masks: an empty tmpfs over the paths the app must not see.
-//!    A symlinked mask path is canonicalized first and masked at
-//!    the directory it points to, deeper paths before their
-//!    ancestors — `mount(2)` follows the link only while the
-//!    target is reachable, and hosts put `/srv` on a `/var`
-//!    partition by symlinking it (and `/var` is masked before
-//!    `/srv`).
+//! 5. Masks: an empty tmpfs over the paths the app must not see
+//!    (§3.3). Every mask path is canonicalized **before any
+//!    mount**: `mount(2)` follows a symlinked target, and a
+//!    bind's source does too (`do_loopback`'s `kern_path`), so on
+//!    a layout with symlinked top-level trees — `/srv` →
+//!    `/var/srv`, or the rpm-ostree layout where the trees are
+//!    links into `/var` (`/home` → `/var/home`, …) — a raw path
+//!    breaks the moment its ancestor is covered. A mask tree that
+//!    has a bind target beneath it (the app's home, a XDG dir
+//!    outside it, a profile `rw_bind`) is **demoted**: its direct
+//!    children are covered individually (rebuilt-tree children
+//!    exempt, the protected branch recursed) instead of the
+//!    tree getting a whole-tree cover that would hide the target.
+//!    Covers land **deepest first** (a later ancestor tmpfs then
+//!    only ever *covers* an already-masked descendant), and a
+//!    covered path a shallower cover swallows is re-created as
+//!    an empty dir — a symlinked `/srv` resolves to an empty
+//!    dir (the non-symlinked look) instead of dangling.
 //! 6. `chroot("/")` into the assembled root.
 //!
 //! Everything happens **before** nono (Phase 4) is applied, so the
@@ -42,6 +53,7 @@
 //! #17–#21, #28, #43/#44); keep this module doc a map, not a
 //! re-statement of them.
 
+use std::collections::HashSet;
 use std::io;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
@@ -777,6 +789,20 @@ fn bind_home_xdg(scratch: &str, home: &str, prof: &crate::profile::Profile) -> R
     //    path writable again — verified on 7.2.11 (no
     //    `MS_REMOUNT` step: that is EPERM for mounts we do not own,
     //    and unnecessary).
+    //
+    //    Both bind ends are canonicalized: a bind's *source* is
+    //    resolved with `LOOKUP_FOLLOW` (`do_loopback`'s
+    //    `kern_path`), so a layout that puts the home behind a
+    //    link (`/home` → `/var/home`) makes every bind check-
+    //    subject on both ends; resolving here keeps the step
+    //    link-independent, and the mount still lands on the same
+    //    directory the app's raw `$HOME` resolves to.
+    let canon = |p: &str| -> String {
+        std::fs::canonicalize(p)
+            .unwrap_or_else(|_| Path::new(p).to_path_buf())
+            .to_string_lossy()
+            .into_owned()
+    };
     for b in home_xdg_targets(home) {
         let src = format!("{scratch}/state/{}", b.sub);
         // A target under the home was pre-created by S inside
@@ -784,13 +810,14 @@ fn bind_home_xdg(scratch: &str, home: &str, prof: &crate::profile::Profile) -> R
         // outside the home is a real host path: bound only when
         // it exists (the legacy guard).
         if b.under_home || Path::new(&b.target).is_dir() {
-            mount(&src, &b.target, "none", libc::MS_BIND, "")
+            mount(&canon(&src), &canon(&b.target), "none", libc::MS_BIND, "")
                 .with_context(|| format!("binding the {} dir", b.sub))?;
         }
     }
     for d in &prof.rw_binds {
         if Path::new(d).is_dir() {
-            mount(d, d, "none", libc::MS_BIND, "")?;
+            let cd = canon(d);
+            mount(&cd, &cd, "none", libc::MS_BIND, "")?;
         }
     }
     Ok(())
@@ -812,6 +839,16 @@ fn bind_etc(uid: u32, inst_name: &str) -> Result<()> {
     // grants (policy.rs) and, in confined mode, the module's
     // `apse_etc_t` rule (selinux/).
     let inst_dir = format!("/run/user/{uid}/apse/{inst_name}");
+    // The bind's source and target are both resolved with
+    // `LOOKUP_FOLLOW` by the kernel; canonicalize both ends so a
+    // layout that symlinks `/etc` (or an individual file into
+    // `/usr/etc`) stays link-independent (see `bind_home_xdg`).
+    let canon = |p: &str| -> String {
+        std::fs::canonicalize(p)
+            .unwrap_or_else(|_| Path::new(p).to_path_buf())
+            .to_string_lossy()
+            .into_owned()
+    };
     for f in ["hosts", "hostname"] {
         let tgt = format!("/etc/{f}");
         if !Path::new(&tgt).exists() {
@@ -820,23 +857,127 @@ fn bind_etc(uid: u32, inst_name: &str) -> Result<()> {
                  needs a target to cover (create it on the host)"
             );
         }
-        mount(
-            &format!("{inst_dir}/etc/{f}"),
-            &tgt,
-            "none",
-            libc::MS_BIND,
-            "",
-        )
-        .with_context(|| format!("binding {tgt}"))?;
+        let src = format!("{inst_dir}/etc/{f}");
+        mount(&canon(&src), &canon(&tgt), "none", libc::MS_BIND, "")
+            .with_context(|| format!("binding {tgt}"))?;
     }
     Ok(())
+}
+
+/// The trees the build rebuilds (steps 3–6). A symlinked child of a
+/// demoted mask tree that points into one of them is never covered:
+/// the build's fresh version of the tree *is* the protection (the
+/// runtime dir and the tagged socket live in the fresh `/run`), and
+/// covering the child would hide it.
+const REBUILT: [&str; 4] = ["/dev", "/sys", "/run", "/tmp"];
+
+/// One step of a mask-tree demotion: cover the tree's direct
+/// children, each resolved to its real path. A child in a rebuilt
+/// tree and a child that is a protected path are kept (the fresh
+/// tree / the bind target is the protection); a child that holds
+/// protected paths recurses; everything else is covered wholesale.
+/// A child that does not resolve (dangling link) is skipped — the
+/// host shows the same dangling link, and there is nothing behind
+/// it to hide. `visited` breaks link loops (a child whose target
+/// is an ancestor already demoted).
+fn demote(
+    tree: &Path,
+    protected: &[PathBuf],
+    rebuilt: &[&str],
+    visited: &mut HashSet<PathBuf>,
+    cover: &mut Vec<PathBuf>,
+) -> io::Result<()> {
+    for e in std::fs::read_dir(tree)? {
+        let p = e?.path();
+        let Ok(t) = std::fs::canonicalize(&p) else {
+            continue;
+        };
+        if rebuilt.iter().any(|r| &t == Path::new(r) || t.starts_with(r)) {
+            continue;
+        }
+        if protected.iter().any(|p| *p == t) {
+            continue;
+        }
+        if protected.iter().any(|p| p.starts_with(&t)) {
+            if visited.insert(t.clone()) {
+                demote(&t, protected, rebuilt, visited, cover)?;
+            }
+        } else {
+            cover.push(t);
+        }
+    }
+    Ok(())
+}
+
+/// The mask plan: which paths get a fresh empty tmpfs (deepest
+/// first, so a shallower cover can only ever *cover* an
+/// already-masked descendant) and which of the resolved targets a
+/// shallower cover will swallow (they are re-created as empty dirs
+/// afterwards, so a symlinked top-level like `/srv` → `/var/srv`
+/// resolves to an empty dir instead of dangling).
+///
+/// A raw path that is a protected path (the app's home or a bind
+/// target) is never masked, and a raw path that has a protected
+/// path beneath it is demoted ([demote]) — a whole-tree cover would
+/// hide the target.
+fn mask_plan(
+    raw: &[String],
+    protected: &[PathBuf],
+    rebuilt: &[&str],
+) -> Result<MaskPlan> {
+    let mut covered = Vec::with_capacity(raw.len());
+    let mut cover = Vec::new();
+    for m in raw {
+        let t =
+            std::fs::canonicalize(m).with_context(|| format!("resolving mask path {m}"))?;
+        covered.push(t.clone());
+        if protected.iter().any(|p| *p == t) {
+            continue;
+        }
+        if protected.iter().any(|p| p.starts_with(&t)) {
+            let mut visited = HashSet::new();
+            visited.insert(t.clone());
+            demote(&t, protected, rebuilt, &mut visited, &mut cover)?;
+        } else {
+            cover.push(t);
+        }
+    }
+    cover.sort_by(|a, b| {
+        b.components()
+            .count()
+            .cmp(&a.components().count())
+            .then_with(|| a.cmp(b))
+    });
+    cover.dedup();
+    let mut recreate: Vec<PathBuf> = covered
+        .iter()
+        .filter(|t| cover.iter().any(|c| **t != *c && t.starts_with(c)))
+        .cloned()
+        .collect();
+    recreate.sort();
+    recreate.dedup();
+    Ok(MaskPlan { cover, recreate })
+}
+
+/// The actions of the step-8 mask.
+#[derive(Debug, PartialEq)]
+struct MaskPlan {
+    /// Fresh empty tmpfs over the path itself; deepest first.
+    cover: Vec<PathBuf>,
+    /// Resolved targets a shallower cover swallows: re-created as
+    /// empty dirs after the covers.
+    recreate: Vec<PathBuf>,
 }
 
 fn mask_paths(home: &str, prof: &crate::profile::Profile) -> Result<()> {
     // 8) Masks: empty tmpfs over the paths the app must not see
     //    (§3.3: `/root`, `/home/*` except ours, `/boot`, `/var`,
     //    `/srv`, `/media`, `/mnt`, `/opt/*` except the app's own
-    //    dir, plus the profile's).
+    //    dir, plus the profile's). Listing a default dir that
+    //    fails with anything other than "not found" (e.g. a denial
+    //    from a stale SELinux module) is a hard error — otherwise
+    //    the other users' home masks would silently drop out of
+    //    the set (the silent-degradation class of LESSONS #35).
     let mut raw: Vec<String> = vec![
         "/root".into(),
         "/boot".into(),
@@ -845,52 +986,55 @@ fn mask_paths(home: &str, prof: &crate::profile::Profile) -> Result<()> {
         "/media".into(),
         "/mnt".into(),
     ];
-    if let Ok(rd) = std::fs::read_dir("/home") {
-        for e in rd.flatten() {
-            let p = e.path();
-            if p != Path::new(&home) {
-                raw.push(p.to_string_lossy().into_owned());
+    match std::fs::read_dir("/home") {
+        Ok(rd) => {
+            for e in rd.flatten() {
+                let p = e.path();
+                if p != Path::new(&home) {
+                    raw.push(p.to_string_lossy().into_owned());
+                }
             }
         }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => bail!("listing /home for the mask set: {e}"),
     }
-    if let Ok(rd) = std::fs::read_dir("/opt") {
-        for e in rd.flatten() {
-            let s = e.path().to_string_lossy().into_owned();
-            if !prof.ro_binds.iter().any(|a| a == &s) {
-                raw.push(s);
+    match std::fs::read_dir("/opt") {
+        Ok(rd) => {
+            for e in rd.flatten() {
+                let s = e.path().to_string_lossy().into_owned();
+                if !prof.ro_binds.iter().any(|a| a == &s) {
+                    raw.push(s);
+                }
             }
         }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => bail!("listing /opt for the mask set: {e}"),
     }
     raw.extend(prof.mask.iter().cloned());
 
-    // Resolve symlinks before mounting anything: `mount(2)` follows
-    // a symlinked target, but only while that target is reachable —
-    // masking an ancestor first (`/var`) hides the target of a
-    // symlinked descendant (`/srv` → `/var/srv`, the layout of hosts
-    // that put `/srv` on a `/var` partition) and the mount fails
-    // with ENOENT. So: canonicalize every mask path now (before any
-    // mask can hide a target), mask the deeper paths first (a later
-    // ancestor tmpfs then simply *covers* the already-masked
-    // descendant), and exempt the app's own home by canonical path
-    // (the home dir may itself be a symlink, and `$HOME` may be
-    // either the link or the target).
-    let home_real = std::fs::canonicalize(home).unwrap_or_else(|_| PathBuf::from(home));
-    let mut resolved: Vec<PathBuf> = Vec::with_capacity(raw.len());
-    for m in &raw {
-        let p = std::fs::canonicalize(m).with_context(|| format!("resolving mask path {m}"))?;
-        if p == home_real {
-            continue;
+    // The protected set: the app's home (always) and the XDG /
+    // `rw_bind` targets outside the home that exist (the XDG dirs
+    // under the home are protected by the home entry itself — the
+    // demotion never recurses into a protected branch).
+    let canon = |p: &str| -> PathBuf {
+        std::fs::canonicalize(p).unwrap_or_else(|_| Path::new(p).to_path_buf())
+    };
+    let mut protected: Vec<PathBuf> = vec![canon(home)];
+    for b in home_xdg_targets(home) {
+        if !b.under_home && Path::new(&b.target).is_dir() {
+            protected.push(canon(&b.target));
         }
-        resolved.push(p);
     }
-    resolved.sort_by(|a, b| {
-        b.components()
-            .count()
-            .cmp(&a.components().count())
-            .then_with(|| a.cmp(b))
-    });
-    resolved.dedup();
-    for m in &resolved {
+    for d in &prof.rw_binds {
+        if Path::new(d).is_dir() {
+            protected.push(canon(d));
+        }
+    }
+    protected.sort();
+    protected.dedup();
+
+    let plan = mask_plan(&raw, &protected, &REBUILT)?;
+    for m in &plan.cover {
         mount(
             "none",
             m.to_str()
@@ -899,6 +1043,14 @@ fn mask_paths(home: &str, prof: &crate::profile::Profile) -> Result<()> {
             0,
             "mode=755",
         )?;
+    }
+    // A resolved target a shallower cover swallows: re-create it
+    // under the cover as an empty dir — a symlinked `/srv` →
+    // `/var/srv` then resolves to an empty dir (the non-symlinked
+    // look) instead of dangling into the fresh tmpfs.
+    for m in &plan.recreate {
+        std::fs::create_dir_all(m)
+            .with_context(|| format!("re-creating {} under its cover", m.display()))?;
     }
     Ok(())
 }
@@ -1216,6 +1368,321 @@ mod tests {
             std::fs::read_to_string(&p).unwrap(),
             "new\n",
             "the file must be recreated with the new content"
+        );
+    }
+
+    /// The mask plan, planner level — the **rpm-ostree layout**:
+    /// the top-level trees are links into `/var` (`/root` →
+    /// `/var/roothome`, `/home` → `/var/home`, `/srv` →
+    /// `/var/srv`) and the app's home lives under `/var`. The
+    /// `/var` tree must be **demoted**: every child covered
+    /// individually (the `var/run` link into the rebuilt `/run` is
+    /// exempt — the fresh tree is the protection), the protected
+    /// home branch left open, and **nothing** re-created (no
+    /// whole-tree cover swallows anything).
+    #[test]
+    fn mask_plan_demotes_a_tree_holding_a_protected_path() {
+        let tmp = crate::testutil::TmpDir::new("mask-plan-rpm");
+        // Canonicalize the base once: the planner's outputs are
+        // canonical, and a `temp_dir()` that is itself a link
+        // would skew the comparison.
+        let r = std::fs::canonicalize(tmp.path()).unwrap();
+        let p = |s: &str| r.join(s);
+        for d in [
+            "var/home/user",
+            "var/home/other",
+            "var/roothome",
+            "var/srv",
+            "var/log",
+            "var/cache",
+            "var/tmp",
+            "boot",
+            "media",
+            "mnt",
+            "opt/x",
+            "run",
+        ] {
+            std::fs::create_dir_all(p(d)).unwrap();
+        }
+        symlink(p("var/home"), p("home")).unwrap();
+        symlink(p("var/roothome"), p("root")).unwrap();
+        symlink(p("var/srv"), p("srv")).unwrap();
+        symlink(p("run"), p("var/run")).unwrap();
+
+        let raw = ["root", "boot", "var", "srv", "media", "mnt", "home/other", "opt/x"]
+            .iter()
+            .map(|s| p(s).to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        let protected = vec![p("var/home/user")];
+        let rebuilt = ["dev", "sys", "run", "tmp"]
+            .iter()
+            .map(|s| p(s).to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        let rebuilt: Vec<&str> = rebuilt.iter().map(String::as_str).collect();
+
+        let plan = mask_plan(&raw, &protected, &rebuilt).expect("the plan");
+
+        let expect: Vec<PathBuf> = [
+            "var/roothome",
+            "var/srv",
+            "var/log",
+            "var/cache",
+            "var/tmp",
+            "var/home/other",
+            "boot",
+            "media",
+            "mnt",
+            "opt/x",
+        ]
+        .iter()
+        .map(|s| p(s))
+        .collect();
+        for e in &expect {
+            assert!(
+                plan.cover.contains(e),
+                "{e:?} must be covered:\n{plan:?}"
+            );
+        }
+        assert_eq!(
+            plan.cover.len(),
+            expect.len(),
+            "exactly the expected set, nothing more:\n{plan:?}"
+        );
+        // Deepest first: the two-level-below cover lands before the
+        // shallower ones (a later ancestor cover may only cover an
+        // already-masked descendant).
+        let deep = plan
+            .cover
+            .iter()
+            .position(|c| c == &p("var/home/other"))
+            .unwrap();
+        let shallow = plan
+            .cover
+            .iter()
+            .position(|c| c == &p("var/roothome"))
+            .unwrap();
+        assert!(
+            deep < shallow,
+            "covers must land deepest first:\n{plan:?}"
+        );
+        for kept in ["var", "var/home", "var/home/user", "var/run", "run"] {
+            assert!(
+                !plan.cover.contains(&p(kept)),
+                "{kept} must stay open:\n{plan:?}"
+            );
+        }
+        assert!(
+            plan.recreate.is_empty(),
+            "nothing is swallowed (no whole-tree cover):\n{plan:?}"
+        );
+    }
+
+    /// The mask plan, planner level — a plain layout with **only
+    /// `/srv`** symlinked into `/var`: `/var` gets the whole-tree
+    /// cover, the link's target is covered first (deepest first),
+    /// and is re-created as an empty dir under the cover — the
+    /// non-symlinked look instead of a dangling link.
+    #[test]
+    fn mask_plan_covers_and_recreates_a_linked_target() {
+        let tmp = crate::testutil::TmpDir::new("mask-plan-srv");
+        let r = std::fs::canonicalize(tmp.path()).unwrap();
+        let p = |s: &str| r.join(s);
+        for d in ["var/srv", "var/log", "home/user"] {
+            std::fs::create_dir_all(p(d)).unwrap();
+        }
+        symlink(p("var/srv"), p("srv")).unwrap();
+
+        let raw = ["var", "srv"]
+            .iter()
+            .map(|s| p(s).to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        let protected = vec![p("home/user")];
+        let rebuilt = ["dev", "sys", "run", "tmp"]
+            .iter()
+            .map(|s| p(s).to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        let rebuilt: Vec<&str> = rebuilt.iter().map(String::as_str).collect();
+
+        let plan = mask_plan(&raw, &protected, &rebuilt).expect("the plan");
+        assert_eq!(
+            plan.cover,
+            vec![p("var/srv"), p("var")],
+            "the target is covered before its ancestor (deepest first)"
+        );
+        assert_eq!(
+            plan.recreate,
+            vec![p("var/srv")],
+            "the swallowed target is re-created under the cover"
+        );
+    }
+
+    /// Step 8, the demotion, live: a mask path that is an
+    /// **ancestor of the app's home** — here `/home` itself, masked
+    /// via the profile's `mask` list (on the layout the demotion is
+    /// actually needed for, rpm-ostree, the app's home sits under
+    /// `/var` and the default `/var` mask takes this path) — is not
+    /// covered wholesale: each child is covered on its own, the home
+    /// branch stays open with the private-home bind on top, the
+    /// write lands in the per-app state tree, and the other users'
+    /// homes are masked (and unwritable).
+    #[test]
+    fn masking_an_ancestor_of_the_home_is_demoted() {
+        let home = std::env::var("HOME").unwrap_or_default();
+
+        let mut prof = crate::profile::Profile::adhoc();
+        prof.mask = vec!["/home".to_string()];
+        let config = SandboxConfig {
+            app_id: "demote".to_string(),
+            instance_id: "1".to_string(),
+            network: NetworkMode::Shared,
+            profile: prof,
+            gpu: false,
+            wayland: None,
+            debug: false,
+        };
+
+        // The probe reports every `/home` child by its **canonical**
+        // path (`readlink -f`), so a symlinked child is judged where
+        // it points.
+        let script = format!(
+            r#"
+echo "HOME: $(awk -v m='/home' '$2==m{{l=$3}} END{{print l}}' /proc/mounts)"
+for d in /home/*; do
+  t=$(readlink -f "$d")
+  fs=$(awk -v m="$t" '$2==m{{l=$3}} END{{print l}}' /proc/mounts)
+  [ -z "$fs" ] && fs=base
+  echo "CH $t: $fs"
+done
+echo "HM: $(touch "$HOME/hm-probe" && echo ok || echo fail)"
+for d in /home/*; do
+  [ "$d" = "{home}" ] && continue
+  echo "OTH $d: $(touch "$d/o-probe" 2>/dev/null && echo ok || echo fail)"
+done
+"#
+        );
+        let (code, out, err) = run_cmd(&["/bin/sh", "-c", &script], &config);
+        if !expect_ok(code, &out, &err, "mask demote") {
+            return;
+        }
+        let get = |k: &str| -> String {
+            out.lines()
+                .find_map(|l| l.strip_prefix(&format!("{k}: ")).map(str::to_owned))
+                .unwrap_or_else(|| panic!("missing {k} in output:\n{out}"))
+        };
+        // The demoted tree itself is not covered (a whole-tree cover
+        // would hide the home).
+        let home_fs = get("HOME");
+        assert_ne!(
+            home_fs, "tmpfs",
+            "/home must not be a whole-tree tmpfs (it holds the private home):\n{out}"
+        );
+        for line in out.lines().filter(|l| l.starts_with("CH ")) {
+            let (t, fs) = line
+                .split_once(": ")
+                .unwrap_or_else(|| panic!("malformed CH line: {line}"));
+            let t = t.strip_prefix("CH ").unwrap();
+            let t = Path::new(t);
+            if t == home.as_str() {
+                // The private-home bind target: its fstype is the
+                // state tree's (never the masked tmpfs) and it must
+                // stay open.
+                assert_ne!(
+                    fs, "tmpfs",
+                    "the home bind target must stay open:\n{line}\n{out}"
+                );
+            } else if REBUILT.iter().any(|r| t == *r || t.starts_with(r)) {
+                // A child into a rebuilt tree: the build's fresh
+                // version of the tree is the protection (no
+                // child-level cover; the mount line may be the
+                // fresh tree's or absent at the child's own path).
+                assert!(
+                    fs == "base" || fs == "tmpfs",
+                    "rebuilt-tree child: {line}\n{out}"
+                );
+            } else {
+                assert_eq!(
+                    fs, "tmpfs",
+                    "every other /home child must be covered:\n{line}\n{out}"
+                );
+            }
+        }
+        assert_eq!(
+            get("HM"), "ok",
+            "the private home must be writable:\n{out}"
+        );
+        for line in out.lines().filter(|l| l.starts_with("OTH ")) {
+            let (_, w) = line
+                .split_once(": ")
+                .unwrap_or_else(|| panic!("malformed OTH line: {line}"));
+            assert_eq!(
+                w, "fail",
+                "another user's home must be masked (unwritable):\n{line}\n{out}"
+            );
+        }
+        // The home write lands in the per-app state tree.
+        let xdg =
+            std::env::var("XDG_STATE_HOME").unwrap_or_else(|_| format!("{home}/.local/state"));
+        let _ = std::fs::remove_file(&format!("{xdg}/apse/demote/home/hm-probe"));
+    }
+
+    /// Step 8, the re-creation, live — a layout with **`/srv`
+    /// symlinked into `/var`** (hosts that put `/srv` on a `/var`
+    /// partition; the rpm-ostree layout): `/var` gets the
+    /// whole-tree cover, the target is covered first and re-created
+    /// as an empty dir under it, so `/srv` resolves to an empty dir
+    /// — the non-symlinked look — instead of dangling into the
+    /// fresh tmpfs (the v0.1.0 field failure: the mount on the
+    /// link's target failed with ENOENT once the ancestor was
+    /// covered).
+    ///
+    /// Gated: `/srv` must already be a symlink to `/var/srv`
+    /// (converting the root-owned dir needs root — set it up on the
+    /// dev machine before running this test). On a plain layout the
+    /// planner-level test covers the same code.
+    #[test]
+    fn a_symlinked_srv_stays_an_empty_dir_under_the_var_cover() {
+        let gated = std::fs::read_link("/srv")
+            .ok()
+            .is_some_and(|t| t == Path::new("/var/srv"));
+        if !gated {
+            eprintln!(
+                "skipping: /srv is not a symlink to /var/srv \
+                 (convert it on this machine to run the test)"
+            );
+            return;
+        }
+        let script = r#"
+echo "VAR: $(awk -v m='/var' '$2==m{l=$3} END{print l}' /proc/mounts)"
+echo "VARSRV: $(awk -v m='/var/srv' '$2==m{l=$3} END{print l}' /proc/mounts)"
+echo "SRVD: $([ -d /srv ] && echo yes || echo no)"
+echo "SRVE: $(ls -A /srv | wc -l)"
+"#;
+        let (code, out, err) = run_cmd(&["/bin/sh", "-c", &script], &cfg("srv", "1", false));
+        if !expect_ok(code, &out, &err, "srv re-create") {
+            return;
+        }
+        let get = |k: &str| -> String {
+            out.lines()
+                .find_map(|l| l.strip_prefix(&format!("{k}: ")).map(str::to_owned))
+                .unwrap_or_else(|| panic!("missing {k} in output:\n{out}"))
+        };
+        assert_eq!(
+            get("VAR"), "tmpfs",
+            "/var must be covered wholesale (no bind target beneath it here):\n{out}"
+        );
+        // The covered target keeps its /proc/mounts line (a hidden
+        // mount: the fresh /var tmpfs covers it).
+        assert_eq!(
+            get("VARSRV"), "tmpfs",
+            "the target must be covered before the ancestor:\n{out}"
+        );
+        assert_eq!(
+            get("SRVD"), "yes",
+            "/srv must resolve to a dir, not dangle:\n{out}"
+        );
+        assert_eq!(
+            get("SRVE"), "0",
+            "/srv must be empty (the re-created dir under the cover):\n{out}"
         );
     }
 }
