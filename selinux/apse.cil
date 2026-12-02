@@ -126,6 +126,7 @@
 (typeattributeset cil_gen_require ld_so_t)
 (typeattributeset cil_gen_require ld_so_cache_t)
 (typeattributeset cil_gen_require locale_t)
+(typeattributeset cil_gen_require admin_home_t)
 (typeattributeset cil_gen_require usr_t)
 (typeattributeset cil_gen_require root_t)
 (typeattributeset cil_gen_require mnt_t)
@@ -550,6 +551,32 @@
 (allow apse_t root_t (dir (getattr search)))
 (allow apse_t var_t (dir (search)))
 (allow apse_t var_run_t (dir (search)))
+; the rpm-ostree (Fedora Atomic) layout: the top-level trees are
+; SYMLINKS into `/var` (`/root` → `/var/roothome`,
+; `/home` → `/var/home`, `/opt` → /usr, `/srv` → `/var/srv`).
+; Step 8 canonicalizes every mask path before mounting —
+; `mount(2)` resolves its target with `LOOKUP_FOLLOW`, and a
+; bind's source does too (`do_loopback`'s `kern_path`) — so the
+; build follows these links (the demotion's per-child resolution
+; does as well: a demoted `/var` enumerates children like a
+; `/var/run` → `/run` link), and following or stat-ing a link
+; checks `lnk_file` on the link's OWN label. The check is split
+; and kernel-version-dependent: on the kernel of the v0.1.0
+; field failure *following* the link is an enforced `read` (the
+; avc: `denied { read } … tclass=lnk_file` on each of the four
+; links, and the `mount(none, /root, tmpfs): Permission denied`
+; that aborted the build) — a check the 7.3.6 dev kernel does
+; not perform (probed, Enforcing); `stat`-ing the link (lstat/
+; statx) is a distinct `getattr` on every kernel (the same split
+; the app-side comment near the `exec_type` grant documents).
+; Hence these five `getattr read` pairs cover both: required on
+; a kernel with the follow check, dead weight on one without;
+; on a non-ostree layout the links are absent altogether.
+(allow apse_t admin_home_t (lnk_file (getattr read)))
+(allow apse_t home_root_t (lnk_file (getattr read)))
+(allow apse_t usr_t (lnk_file (getattr read)))
+(allow apse_t var_t (lnk_file (getattr read)))
+(allow apse_t var_run_t (lnk_file (getattr read)))
 (allow apse_t proc_t (dir (getattr search)))
 (allow apse_t proc_t (lnk_file (read)))
 ; NOTE: /proc/<pid>/ (incl. comm and attr/) is labeled with the
@@ -1254,6 +1281,14 @@
 ; `base_file_type` `etc_t` traversal grant above
 (allow apse_app_t apse_etc_t (file (getattr open read)))
 (allow apse_app_t home_root_t (dir (getattr open read search)))
+; the demoted `/var`: on the ostree layout the home is
+; `/var/home/<user>` (behind the `/home` link), and step 8's
+; demotion covers every *child* of `/var` except the home's
+; branch — the app must traverse the real `var_t` tree to reach
+; its own home (the masked siblings hide everything else). On a
+; non-ostree layout the home is not under `/var`, the tree is
+; covered wholesale, and this grant is dead weight.
+(allow apse_app_t var_t (dir (getattr open read search)))
 (allow apse_app_t user_home_dir_t (dir (getattr open search read)))
 ; decision #43 (and #44: the private home is the only mode): the
 ; app's whole home and XDG set resolves into the per-app state
