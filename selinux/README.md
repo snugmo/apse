@@ -638,19 +638,26 @@ and the metadata sweeps (`getfattr -R` over `/sys`/`/etc`/`/usr`; a python3
 readlink sweep over `/usr/share/man` — `man_t:lnk_file:read`). Exploration
 tools, not sandbox use cases.
 
-## Symlinked top-level trees (rpm-ostree layouts)
+## Symlinked top-level trees
 
 On rpm-ostree (Fedora Atomic) the root is an **overlay** and the
 top-level trees are *symlinks into `/var`*: `/root` →
 `/var/roothome` (`admin_home_t`), `/home` → `/var/home`
 (`home_root_t`), `/opt` → /usr (`usr_t`), `/srv` → `/var/srv`
-(`var_t`). The whitelist build (decision #54) is gentler on these
-links than the old mask planner was: `host_trees` only `lstat`s
-and *reads* the carried names and never **follows** an in-root
-link (it re-creates it as the same string, so the app keeps the
-layout's look), and the `/var/run` mirror readlink's the link
-without following it either. Three host-side resolutions still
-walk through them though: the **canonical target** of a link that
+(`var_t`). On a plain usrmerge layout (the dev VM) the
+*same names* are links into `/usr`, and each carries the type of
+what it points at: `/bin` and `/sbin` are `bin_t`, `/lib` and
+`/lib64` are `lib_t`. A top-level link created by hand, outside
+rpm (the manual `/opt` → `/usr` conversion — the dev-VM field
+test of this rule) carries `root_t`.
+
+The whitelist build (decision #54) is gentler on these links than
+the old mask planner was: `host_trees` only `lstat`s and *reads*
+the carried names and never **follows** an in-root link (it
+re-creates it as the same string, so the app keeps the layout's
+look), and the `/var/run` mirror readlink's the link without
+following it either. Three host-side resolutions still walk
+through them though: the **canonical target** of a link that
 points *out* of the carried names (it is bound, and a bind's
 source resolves with `LOOKUP_FOLLOW` — `do_loopback`'s
 `kern_path`), a **profile bind's source**, and the **state-tree
@@ -658,7 +665,7 @@ carry** (an ostree home sits at `/var/home/<user>`, behind the
 `/home` link). Any of those resolutions follows the link, and the
 kernel checks `lnk_file` **on the link's own label** for both the
 follow and the `stat`/readlink of the link itself. The check is
-split and kernel-version-dependent:
+split:
 
 - `stat`-ing a link (lstat/statx) is a `getattr` on the link on
   **every** kernel — the pre-0.1.1 module denied exactly this on the
@@ -667,31 +674,41 @@ split and kernel-version-dependent:
   `mount(2)`'s `LOOKUP_FOLLOW` target resolution) is an enforced
   `read` on the v0.1.0 field machine's kernel — the avc
   `denied { read } … tclass=lnk_file` on each of the four links,
-  ending in `mount(none, /root, tmpfs): Permission denied`. The 7.3.6
-  dev kernel does **not** perform the follow check (probed,
-  Enforcing), and no mainline `fs/namei.c` from v4.18 through 7.3.7
-  contains one (the follow path is `may_follow_link` (DAC-only) +
-  `security_inode_follow_link` (SELinux no-op) + `get_link()`) — so
-  it is a kernel-specific check; the field machine's `uname -r`
-  would pin the range.
+  ending in `mount(none, /root, tmpfs): Permission denied`. The
+  7.3.6 dev kernel does **not** perform it on the host's own
+  layout links (probed, Enforcing), and no mainline `fs/namei.c`
+  from v4.18 through 7.3.7 contains one (the follow path is
+  `may_follow_link` (DAC-only) + `security_inode_follow_link`
+  (SELinux no-op) + `get_link()`) — the field machine's
+  `uname -r` would pin the range. The split is **not purely
+  version-dependent, though**: that same 7.3.6 kernel *does*
+  enforce the follow-`read` on the **`tmpfs_t`** links the
+  whitelist build re-creates in the new root — the dev-VM field
+  run denied exactly `denied { read } … tcontext=tmpfs_t
+  tclass=lnk_file` when B (still `apse_t` before its exec)
+  canonicalized the capability set's base paths against the new
+  root and followed them — so the module grants `tmpfs_t (lnk_file
+  (read))` to `apse_t` on that account too (LESSONS #101).
 
 The module therefore carries `lnk_file (getattr read)` on
 `admin_home_t`, `home_root_t`, `usr_t`, `var_t` and `var_run_t`
 (the last for the `/var/run` → `/run` link the mirror
-readlink's) — required on a kernel with the follow check, dead
-weight on one without; on a non-ostree layout the links are
-absent, and the `admin_home_t` one (`/root`) has no whitelist
-consumer at all — the build never touches `/root` — but stays for
-a pathological profile bind target. The app-side grant has a
-narrower job now: in the whitelist root the app never traverses
-the real `/var` *by path* (in-sandbox `/var` is a fresh skeleton),
-but `apse_app_t` still carries `var_t (dir (getattr open read
-search))`, because a bind whose *source* sits under the real
-`/var` (an XDG dir outside the home, an `rw_bind`) presents the
-real `var_t` inodes through the mount, and traversing those
-checks `var_t` (the app's own top-level link-follow already works
-via the `non_security_file_type` grant). On a non-ostree layout
-the XDG dirs are not under `/var`, and the grant is dead weight.
+readlink's), plus the usrmerge family `bin_t`/`lib_t` and the
+manual-link `root_t` — required on a kernel with the follow
+check, dead weight on one without; on a layout without a given
+link its family member is simply absent, and the `admin_home_t`
+one (`/root`) has no whitelist consumer at all — the build never
+touches `/root` — but stays for a pathological profile bind
+target. The app-side grant has a narrower job now: in the
+whitelist root the app never traverses the real `/var` *by path*
+(in-sandbox `/var` is a fresh skeleton), but `apse_app_t` still
+carries `var_t (dir (getattr open read search))`, because a bind
+whose *source* sits under the real `/var` (an XDG dir outside the
+home, an `rw_bind`) presents the real `var_t` inodes through the
+mount, and traversing those checks `var_t` (the app's own
+top-level link-follow already works via the
+`non_security_file_type` grant). On a non-ostree layout the XDG
+dirs are not under `/var`, and the grant is dead weight.
 
 ## Install (needs root)
 

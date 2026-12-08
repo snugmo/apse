@@ -1285,3 +1285,41 @@ write-up.
     `/opt` grant), `414abd7` (the `mask` field is now a hard parse
     error), `9feeacb` (the comments); full suite green single-threaded
     on the dev VM (kernel 7.3.6, enforcing).*
+101. **The audit loop is the module's test suite: the 8.11 dev-VM
+    field run (confined, enforcing, kernel 7.3.6) closed exactly
+    five grant gaps, each as one precise AVC record** (all in
+    `7c1731f`; the whole record is now zero denials — the shell
+    probe, the foot GUI, and the `/opt` → `/usr` conversion).
+    The module's grant set had been predicted for the *old*
+    build's operations and for ostree; the whitelist build's new
+    operations each needed their own. (a) The #99 `lnk_file`
+    family is layout-dependent: ostree's layout links are
+    `var_t`/`usr_t`/`var_run_t`, a plain usrmerge box's *same
+    names* are `bin_t`/`lib_t` links (`host_trees` lstat's each),
+    and a top-level link created by hand (the manual `/opt` →
+    `/usr` conversion) carries `root_t` — all three now in the
+    family. (b) #99's kernel-split note is not universal: the
+    7.3.6 dev kernel probed clean on the host's own layout links
+    but **does** enforce the follow-`read` on the `tmpfs_t`
+    links the new root carries — B, still `apse_t` before its
+    exec, canonicalizes the capability set against them. (c)
+    `rmdir(2)` is a dedicated hook: `remove_name` on the
+    *parent* and `rmdir` on the dir — both, for
+    `clear_placeholder`'s skeleton placeholder in the new-root
+    tmpfs. (d) The shim compile's PATH walk (decision #42) stats
+    `~/.local/bin` — `home_bin_t`, because its last component is
+    `bin` — in *both* domains: the pinned `cc` (`apse_t`) and
+    its children (cc1/as/ld/collect2, out of the `bin_t` exec
+    transition). Field-run methodology that bit:
+    `/var/log/audit/audit.log` is root-only — an unprivileged
+    `ausearch` silently returns nothing (a false zero-denial
+    baseline; use `sudo ausearch` with BEFORE/AFTER deltas — the
+    log holds ~28k historical AVCs); GNU `stat` does not
+    dereference by default (a probe's inode "mismatch" was the
+    link's own tmpfs inode — `stat -c %F` saying `symbolic link`
+    is the tell); foot's exit 230 after the TERM cascade is
+    normal (its pty slave gets SIGHUP); the dev VM has no
+    `script` (use a python pty runner); and a nested `awk`
+    inside `$(…)` inside a double-quoted `bash -c` string breaks
+    the parse and aborts the *rest* of the script — keep probe
+    scripts awk-free.
