@@ -1,7 +1,6 @@
 //! Per-app sandbox profiles (PLAN.md §5): TOML files under
 //! `~/.config/apse/apps/<app-id>.toml` describing ro/rw binds,
-//! masked paths, environment variables and GPU access for the
-//! in-process sandbox.
+//! environment variables and GPU access for the in-process sandbox.
 //!
 //! The file is optional: [builtin] covers the known apps, and a
 //! profile-less `run` (ad-hoc command) falls back to
@@ -26,18 +25,16 @@ pub(crate) struct Profile {
     pub gpu: bool,
     /// Size of the fresh `/tmp` in MiB (`0` = the kernel default).
     pub tmp_size_mib: u64,
-    /// Read-only paths, e.g. the app's install dir (`/opt/<app>`).
-    /// Everything under `/` is already ro from the recursive
-    /// self-bind; this list documents the app's dir and exempts it
-    /// from the `/opt/*` mask.
+    /// Read-only paths the app may read: explicit binds into the
+    /// whitelist root (decision #54), e.g. the app's install dir
+    /// (`/opt/<app>`). A target under the home or a carried tree
+    /// lands where that tree already lands (a no-op); a target
+    /// outside every carried tree becomes a real entry of the new
+    /// root.
     pub ro_binds: Vec<String>,
-    /// Extra writable self-binds, on top of the app's private
-    /// per-app home/XDG tree (decision #43).
+    /// Extra writable binds, on top of the app's private per-app
+    /// home/XDG tree (decision #43).
     pub rw_binds: Vec<String>,
-    /// Extra paths to mask (an empty tmpfs over them), on top of the
-    /// defaults (`/root`, `/home/*` except ours, `/boot`, `/var`,
-    /// `/srv`, `/media`, `/mnt`, `/opt/*` except the app's).
-    pub mask: Vec<String>,
     /// Environment variables added for the app (on top of the
     /// session environment).
     pub env: BTreeMap<String, String>,
@@ -59,7 +56,6 @@ impl Default for Profile {
             tmp_size_mib: 2048,
             ro_binds: Vec::new(),
             rw_binds: Vec::new(),
-            mask: Vec::new(),
             env: BTreeMap::new(),
             unix_sockets: Vec::new(),
             ipc: "shm".to_string(),
@@ -70,7 +66,7 @@ impl Default for Profile {
 
 impl Profile {
     /// The profile of an ad-hoc `run` (no app profile): no GPU by
-    /// default, the standard XDG rw-set, the standard masks.
+    /// default, the standard XDG rw-set.
     pub(crate) fn adhoc() -> Self {
         Self {
             gpu: false,
@@ -148,13 +144,25 @@ mod tests {
     }
 
     #[test]
+    fn the_mask_field_is_rejected() {
+        // Decision #54: the whitelist root has no masks — a user
+        // TOML that still sets the removed `mask` field is a hard
+        // parse error (the migration signal, like `home`).
+        let err = toml::from_str::<Profile>("mask = [\"/private\"]").unwrap_err();
+        assert!(
+            err.to_string().contains("mask"),
+            "the error must name the unknown field: {err:?}"
+        );
+    }
+
+    #[test]
     fn load_reads_the_toml_file_when_present() {
         let tmp = TmpDir::new("config");
         std::fs::create_dir_all(tmp.path().join("apse/apps")).unwrap();
         std::fs::write(
             tmp.path().join("apse/apps/demo.toml"),
             "gpu = false\ntmp_size_mib = 512\nro_binds = [\"/opt/demo\"]\n\
-             rw_binds = [\"/home/demo/docs\"]\nmask = [\"/private\"]\n\
+             rw_binds = [\"/home/demo/docs\"]\n\
              [env]\nDEMO = \"1\"\n",
         )
         .unwrap();
@@ -171,7 +179,6 @@ mod tests {
                 assert_eq!(p.tmp_size_mib, 512);
                 assert_eq!(p.ro_binds, vec!["/opt/demo".to_string()]);
                 assert_eq!(p.rw_binds, vec!["/home/demo/docs".to_string()]);
-                assert_eq!(p.mask, vec!["/private".to_string()]);
                 assert_eq!(p.env.get("DEMO").map(String::as_str), Some("1"));
             },
         );
