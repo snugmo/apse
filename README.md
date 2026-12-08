@@ -13,8 +13,9 @@ while keeping the UX as close to unconfined as possible: windows are
 **native Wayland clients** with **GPU rendering** — no VNC, no RDP, no
 screen re-encoding, no blurry text. There are no containers: a single
 Rust binary (`apse`) creates the sandbox itself — Linux
-**user/mount/pid/ipc/uts/cgroup/net namespaces**, a rebuilt **private
-rootfs**, and a **Landlock + seccomp** policy via the
+**user/mount/pid/ipc/uts/cgroup/net namespaces**, a **whitelist
+private rootfs** (decision #54), and a **Landlock + seccomp** policy
+via the
 [`nono`](https://crates.io/crates/nono) crate, applied by the binary
 itself. The app runs as **your real uid** (never root, never another
 user), looking and feeling like a normal local app. The threat model is
@@ -55,7 +56,7 @@ layered:
 | Layer | What it blocks |
 |---|---|
 | Unprivileged user namespace | the app is its **real uid** — never root, never another user. The single-extent self-map (`<uid> <uid> 1`) leaves in-ns `0` *unmapped*, so no `setuid`/`setgid` to a privileged id is possible and there is no privilege escalation path |
-| Private rootfs (mount namespace) | other users' homes, `/root`, `/boot`, `/var`, `/srv`, `/media`, `/mnt` are **masked** (empty tmpfs); the app's `$HOME` and XDG dirs are a **private per-app state tree** (decision #43) and everything else read-only (a recursive self-bind of `/` is the base) |
+| Private rootfs (mount namespace) | a **whitelist**: a fresh tmpfs root carrying only explicit binds (decision #54) — the app's content trees (`/usr`, `/etc`, …) read-only, its `$HOME` and XDG dirs a **private per-app state tree** (decision #43); everything else (`/root`, `/boot`, `/var`, `/srv`, `/media`, `/mnt`, other users' homes) is simply *absent* |
 | Landlock (nono) | a **default-deny** filesystem floor: even paths the rootfs *shows* (e.g. `/etc`) cannot be opened or written outside the grants; AF_UNIX sockets are restricted to the per-instance dir (plus a profile's explicit sockets) |
 | seccomp-notify (nono) | `openat`, `connect`, `bind`, … are routed to the supervisor and **auto-denied** by default — the choke point for both file and network |
 | cgroup + cgroup namespace | the app lives in its own per-instance sub-cgroup and sees only `0::/`; scoped under systemd (via D-Bus) for visibility/accounting, or a raw-cgroup fallback |
@@ -103,14 +104,42 @@ code (or `128+signal`) propagates through both forks to `S`.
 
 ### What the sandboxed app sees
 
-The **rootfs is rebuilt, not masked** (the old container-era "bind in
-volumes" is gone). Working as the mount namespace's root, `A` assembles:
+The **rootfs is a whitelist** (decision #54): a **fresh tmpfs root**
+carrying *only* the binds below — everything not explicitly brought in
+simply does not exist. Working as the mount namespace's root, `A`
+assembles:
 
-1. A recursive self-bind of `/` — the read-only base. (The `ro` flag is
-   *not* set: it is silently dropped on a bind of a foreign superblock
-   and `MS_REMOUNT` is `EPERM` unprivileged — decision
-   #21; read-only behaviour comes from the app's real uid plus the nono policy instead.)
-2. `/dev` — a **fresh tmpfs** with the standard nodes (`null`, `zero`,
+1. A **build scratch** on `/var/tmp/.apse/<app>-<instance>` (a `0700`
+   dir, decision #28) — the only place outside the new root. It carries
+   the pieces the rebuild would destroy — the `/dev` nodes, the
+   `sys/devices` and `sys/class` trees, the per-instance runtime dir
+   (item 6), and the per-app state tree (item 8) — out to the side
+   first; the per-instance `etc/` files (item 9) are written into the
+   runtime dir here.
+2. The **new root**: a fresh tmpfs (mode `755`) on the scratch's
+   `root/` dir, with a skeleton of the standard top-level dirs
+   (`usr`, `etc`, `opt`, `proc`, `dev`, `sys`, `run`, `tmp`, `var`,
+   `home`). The host's `/var/run` symlink is mirrored as the *same
+   string* (it resolves into the fresh `/run`).
+3. The **content trees**: each of `/usr`, `/etc`, `/opt`, `/bin`,
+   `/lib`, `/lib64`, `/sbin` is `lstat`'d on the host — the build never
+   follows a link. A real dir is **bind-mounted** into the skeleton
+   (a subpath of `/`, legal unprivileged — decision #18); a symlink
+   whose target is one of the carried names is **re-created as the same
+   string** (the rpm-ostree layout's `/opt` → `/usr`, … — the content
+   comes through the tree it points to, which is already carried); a
+   symlink that points elsewhere is **bound at its canonical target**
+   (the app sees the real tree where the link pointed). An absent name
+   leaves no entry behind (or an empty skeleton dir, for the names the
+   skeleton pre-creates); `/usr` and `/etc` are *required* — a missing
+   one fails the build. (No `ro` flag on any bind: it is silently
+   dropped on a bind of a foreign superblock and `MS_REMOUNT` is
+   `EPERM` unprivileged — decision #21; read-only behaviour comes from
+   the app's real uid plus the nono policy, as before.) In enforcing
+   mode, even *reading* these layout links during the build needs the
+   module's `lnk_file` grants (`selinux/README.md`, "Symlinked
+   top-level trees").
+4. `/dev` — a **fresh tmpfs** with the standard nodes (`null`, `zero`,
    `full`, `urandom`, `random`, `tty`) **bind-mounted** (not `mknod`'d,
    so they keep their canonical genfs SELinux labels — what the SELinux
    module in `selinux/` needs for plain `open`/`read` rules), a **fresh
@@ -119,56 +148,51 @@ volumes" is gone). Working as the mount namespace's root, `A` assembles:
    pty master), a **fresh private `/dev/shm`** (a `tmpfs`, mode 1777 —
    the `wl_shm` shared-memory path), and — with GPU on — `/dev/dri`
    bound from the host.
-3. `/sys` — a fresh tmpfs with binds of `devices/` and `class/` (not
-   read-only — decision #21, as with the self-bind; the sysfs *mount
-   root* cannot be bound unprivileged — decision #18): all a GUI app
-   needs for PCI/DRM discovery.
-4. `/run` — a fresh tmpfs carrying **only** the per-instance dir
+5. `/sys` — a fresh tmpfs with binds of `devices/` and `class/` (the
+   sysfs *mount root* cannot be bound unprivileged — decision #18): all
+   a GUI app needs for PCI/DRM discovery.
+6. `/run` — a fresh tmpfs carrying **only** the per-instance dir
    (`/run/user/<uid>/apse/<app>-<instance>`), whose contents arrive from
-   a build scratch on `/var/tmp` (decision #28): the tagged Wayland
-   socket and the per-instance `etc/` dir (item 7). The host's own
+   the build scratch (item 1, decision #28): the tagged Wayland
+   socket and the per-instance `etc/` dir (item 9). The host's own
    Wayland sockets sit directly under `$XDG_RUNTIME_DIR` and are
    deliberately *invisible* here — the app can reach only the tagged
    socket.
-5. `/tmp` — a fresh tmpfs, sized by the profile (`tmp_size_mib`).
-6. The app's **home and XDG dirs** (decisions #43/#44): a **private
+7. `/tmp` — a fresh tmpfs, sized by the profile (`tmp_size_mib`).
+8. The app's **home and XDG dirs** (decisions #43/#44): a **private
    per-app state tree** under `$XDG_STATE_HOME/apse/<app-id>/` (home,
    config, cache, data, state subdirs — persistent across runs,
    disconnected from the real home and the host desktop) is bound over
-   `$HOME` and the XDG locations; the profile's `rw_binds` layer on top.
-7. **Per-instance `/etc` files** (task 8.10): `hosts` and `hostname` are
+   `$HOME` and the XDG locations.
+9. **Per-instance `/etc` files** (task 8.10): `hosts` and `hostname` are
    generated into the per-instance runtime dir
    (`$XDG_RUNTIME_DIR/apse/<app>-<instance>/etc/`) and bound over the
-   self-bind-layer `/etc`, so the sandbox's UTS name
+   new root's `/etc` tree, so the sandbox's UTS name
    (`apse-<app>-<inst>`) resolves on loopback from `files` (`127.0.0.1`)
    — no DNS fallback or lookup timeouts. Static for the instance's
    lifetime: an in-sandbox `hostname <new>` changes the UTS name without
    touching these files (a known limitation); they are read-only for the
    app (Landlock grants `Read` only; in confined mode `apse_etc_t` is
    read-only).
-8. **Masks** — empty tmpfs over `/root`, `/boot`, `/var`, `/srv`,
-   `/media`, `/mnt`, every other user's `/home/*`, and `/opt/*` except
-   the app's own dir, plus the profile's `mask`. Every mask path is
-   canonicalized *before* any mounting (`mount(2)` and a bind's source
-   both resolve with `LOOKUP_FOLLOW`, so a symlinked target — the
-   rpm-ostree layout's `/srv` → `/var/srv`, `/root` →
-   `/var/roothome`, … — is masked at the real directory). A mask tree
-   that has a *protected* path beneath it (the app's home, an existing
-   XDG bind target, an existing `rw_bind` — an ostree home sits at
-   `/var/home/<user>`) is *demoted*: its direct children are covered
-   individually, the protected branch recursed (children inside the
-   rebuilt `/dev` `/sys` `/run` `/tmp` trees are never covered).
-   Covers land deepest first, and a target a shallower cover swallows
-   is re-created as an empty dir — a symlinked `/srv` keeps its look
-   (an empty dir behind the link) instead of dangling. In enforcing
-   mode, following these layout links during the build needs the
-   module's `lnk_file` grants (`selinux/README.md`, "Symlinked
-   top-level trees").
+10. The profile's **explicit binds** (`ro_binds` read-only, `rw_binds`
+    writable): a target under the home or a carried tree lands where
+    that tree already lands (a no-op); a target outside every carried
+    tree becomes a real entry of the new root — this is how the
+    app's install dir (e.g. `/opt/rustrover`) gets in.
+11. **The swap**: `A` `chdir`s into the new root and `chroot`s on it.
+    Every bind was resolved against the host's root before this step;
+    after it, the scratch — and `/var`, `/boot`, `/srv`, `/media`,
+    `/mnt`, `/root`, every other user's home — is unreachable by path.
+    *That* is the isolation the old mask step used to provide, only the
+    protected trees are now **absent** rather than empty.
 
 On top of the filesystem view, the **nono policy** (built identically in
 `S` and re-run in `B` from one pure function, so the two cannot
 disagree) is a default-deny `CapabilitySet`: **Read** on `/`, `/usr`,
-`/lib`, `/lib64`, `/bin`, `/sbin`, `/etc`, `/proc`, `/sys`;
+`/lib`, `/lib64`, `/bin`, `/sbin`, `/etc`, `/proc`, `/sys` (all dirs of
+the whitelist root — the usrmerge names are redundant with `/` but
+harmless: the rules are inode-based), and on `/opt` when the layout
+gives it its own tree (item 3's lstat rule);
 **read-write** on `/dev`, `/tmp`, the per-instance dir, and `$HOME`; the
 profile's `ro_binds` (read), `rw_binds` (read-write), `unix_sockets`
 (connect). The host netns stays shared by default (`--network=none` adds
@@ -474,18 +498,15 @@ absolute (`~` is not expanded — profiles are data, not shell).
 gpu = true                 # build /dev/dri in the sandbox (CLI --no-gpu overrides)
 tmp_size_mib = 2048        # size of the fresh /tmp (0 = kernel default)
 
-# Everything under / is already read-only from the self-bind; ro_binds
-# document the app's install dir and exempt it from the /opt/* mask.
+# Explicit read-only binds into the whitelist root (decision #54):
+# a target under the home or a carried tree lands where that tree
+# already lands (a no-op); one outside every carried tree becomes a
+# real entry of the new root — here, the app's install dir.
 ro_binds = ["/opt/rustrover"]
 
-# Extra writable self-binds, on top of the app's private
+# Extra writable binds, on top of the app's private
 # per-app home/XDG tree (decision #43).
 rw_binds = []
-
-# Extra paths to mask (an empty tmpfs over them), on top of the
-# defaults (/root, /home/* except ours, /boot, /var, /srv, /media,
-# /mnt, /opt/* except the app's).
-mask = []
 
 # Environment variables added for the app, on top of the session env.
 [env]
@@ -502,7 +523,8 @@ signals = "isolated"       # "isolated" (default; app signals only itself/descen
 Then run it:
 
 ```sh
-# a plain command (ad-hoc, no app profile, no Wayland):
+# a plain command (ad-hoc, no app profile, no Wayland) — the whitelist
+# root has no /root, so the ls fails:
 apse run -- /bin/sh -c 'id && ls /root'
 
 # a GUI app with a tagged Wayland socket:
