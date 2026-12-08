@@ -1202,7 +1202,8 @@ write-up.
     map is written, and mapping 65534→65534 is exactly what the
     kernel rejects with EPERM. — *found from the 2026-12-02 v0.1.0
     field failure; reproduced and verified both layouts on the dev
-    box.*
+    box; the whitelist build keeps the same rule for its bind
+    targets — `bind_etc` canonicalizes both ends before mounting.*
 
 99. **On an rpm-ostree (Fedora Atomic) layout the top-level trees are
     symlinks into `/var`, and the kernel checks `lnk_file` on the
@@ -1249,4 +1250,38 @@ write-up.
     home masks, the #35 class). — *found from the 2026-12-02 v0.1.0
     field failure (the avc log of `lnk_file read` denials on the four
     links); the follow-check kernel range pinned as far as a local
-    kernel source tree allows.*
+    kernel source tree allows; **superseded for the build path by
+    phase 8.11 (the whitelist root, decision #54)**: the build no
+    longer enumerates or masks the top-level trees — the remaining
+    host-side link reads are `host_trees`' `lstat`/readlink of the
+    carried names, the canonical target of an out-of-carried link, a
+    profile bind's source, and the state-tree carry, all of which
+    these grants cover.*
+
+100. **The whitelist root (decision #54) resolves the chicken-and-egg
+    by building the new root *beside* the old one.** The fresh tmpfs
+    is mounted at the build scratch's `root/` dir — a plain subpath of
+    the host's `/` — so every bind source stays resolvable *against
+    the host root* for the whole build; the swap is a bare `chdir` +
+    `chroot(".")` at the end, and only then is the scratch (and with
+    it `/var`, `/boot`, `/srv`, `/media`, `/mnt`, `/root`, other
+    users' homes) unreachable *by path* — the isolation the old mask
+    step provided, only the protected trees are now *absent*, not
+    empty. Three implementation gotchas: (1) bind **targets** must be
+    created *at bind time* — a later tree bind clobbers any
+    pre-created subdir of the same name, so only the top-level
+    home-bind target is pre-created in the skeleton; (2) the skeleton
+    pre-creates only `usr`/`etc`/`opt`, so `host_trees` must
+    `create_dir_all` before every bind and tolerate the missing
+    placeholder of the usrmerge names (a non-usrmerge layout's
+    real-dir `/bin` would otherwise `mount()` onto a nonexistent
+    target — caught in review, never in a test); (3) in
+    `/proc/mounts` lookups the root mount's path is `/` and its
+    prefix is `/` itself — `format!("{mp}/")` yields `//`, which no
+    path starts with. B mounts the namespaced `/proc` over the plain
+    skeleton dir (the rootless-container pattern — verified working on
+    the dev VM). — *implemented in `1954071` (the build + unit test),
+    `5c03515` (the integration test), `643605a` (the conditional
+    `/opt` grant), `414abd7` (the `mask` field is now a hard parse
+    error), `9feeacb` (the comments); full suite green single-threaded
+    on the dev VM (kernel 7.3.6, enforcing).*

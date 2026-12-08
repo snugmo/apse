@@ -58,9 +58,10 @@ landlock/seccomp, private home, the SELinux module)?
    <tree> -name 'libc.so*' -o -name 'libstdc++*'` is empty); a program
    compiled with it links the **host**'s `/lib64` (`ldd`: `libc.so.6 =>
    /lib64/libc.so.6`, `/lib64/ld-linux-x86-64.so.2`). The sandbox's
-   rootfs *is* the host's (the self-bind of `/`), so exactly one glibc
-   is in play; the mixing risk is **real only for packages from a
-   different release than the host** (§4.3).
+   rootfs *carries* the host's content trees (the whitelist's
+   `/usr`/`/lib64` binds are the same inodes — decision #54), so
+   exactly one glibc is in play; the mixing risk is **real only for
+   packages from a different release than the host** (§4.3).
 
 5. **The extracted tree is relocatable for its own operation.** `gcc
    -print-search-dirs` resolves its internal dirs relative to the
@@ -182,10 +183,11 @@ landlock/seccomp, private home, the SELinux module)?
 
 The private-home design (decisions #43/#44) shapes everything: the app's
 `$HOME` is a **private per-app state tree** that *replaces* the real
-home, and `/var`, `/srv`, `/opt/*`, `/boot`, `/media`, `/mnt` are
-masked. So the only user-writable, persistent, *visible* space inside
-the sandbox is the per-app state tree (the app's `$HOME` and its XDG
-dirs) and the fresh `/tmp`. A store under the **real** home
+home, and `/var`, `/srv`, `/boot`, `/media`, `/mnt`, `/root` are
+simply absent from the whitelist root (decision #54; `/opt` is a
+carried read-only tree). So the only user-writable, persistent,
+*visible* space inside the sandbox is the per-app state tree (the
+app's `$HOME` and its XDG dirs) and the fresh `/tmp`. A store under the **real** home
 (`~/.local/share/…`) is **hidden behind the home bind** — its path
 resolves *after* the home is replaced, so a later `rw_bind` of it is a
 no-op self-bind onto the stand-in (decision #28's trap, one level up);
