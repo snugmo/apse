@@ -18,9 +18,11 @@ use crate::sandbox::mounts;
 ///
 /// `/` is Read (refer/traverse): Landlock is a default-deny floor, so
 /// without the ancestor grant the app could not even resolve the
-/// granted subtrees (decision #24). The self-bind of `/` already
-/// shows the app every top-level directory, so this adds no
-/// visibility.
+/// granted subtrees (decision #24). In the whitelist root (decision
+/// #54) every listed path is a dir in the fresh tmpfs root — the
+/// usrmerge names resolve through the build's re-created links,
+/// which is redundant with `/` but harmless: the rules are
+/// inode-based.
 const BASE_READ: &[&str] = &[
     "/", "/usr", "/lib", "/lib64", "/bin", "/sbin", "/etc", "/proc", "/sys",
 ];
@@ -43,8 +45,21 @@ pub(crate) fn capability_set(config: &SandboxConfig, instance_dir: &Path) -> Res
             .allow_path(*p, AccessMode::Read)
             .with_context(|| format!("granting read access to {p}"))?;
     }
+    // /opt is not a base tree: a layout that gives the app its own
+    // tree (the host's /opt is a real dir, or a link out of the
+    // carried names — `opt_is_bind`; the S and B views agree by
+    // construction) gets the Read grant a content tree gets, like
+    // `/usr`. A re-created in-root link (the rpm-ostree `/opt` →
+    // `/usr`) has no grant of its own: its content is under the
+    // already-granted `/usr` — and a link into `/var` resolves to
+    // an empty stand-in, which needs nothing.
+    if mounts::opt_is_bind() {
+        caps = caps
+            .allow_path("/opt", AccessMode::Read)
+            .context("granting read access to /opt")?;
+    }
     // The per-instance /etc files (task 8.10): `hosts`/`hostname`
-    // are generated in A and bound over the self-bind-layer /etc.
+    // are generated in A and bound over the new root's /etc tree.
     // Landlock matches **inodes**, and a single-file bind is not
     // *beneath* `/etc` in the dentry tree, so the `/etc` grant
     // above does not reach them — the rules must be on the file
