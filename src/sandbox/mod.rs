@@ -268,10 +268,11 @@ fn build_run_state<'a>(command: &'a [OsString], config: &'a SandboxConfig) -> Re
     // Phase 5.1: the tagged Wayland socket is created *here*, ahead
     // of the first fork: the rootfs build's step-1 carry (which runs
     // in A immediately after the fork) must already see the socket
-    // file, and the tagging roundtrip must complete before A masks
-    // anything. S keeps its listener copy and the reference pipe
-    // open until this function returns (5.2) — the compositor drops
-    // the tag when they close, which the process exit guarantees.
+    // file, and the tagging roundtrip must complete before A
+    // builds the new root. S keeps its listener copy and the
+    // reference pipe open until this function returns (5.2) — the
+    // compositor drops the tag when they close, which the process
+    // exit guarantees.
     // On a tagging failure the bound file is unlinked by the
     // preparation itself, and we remove the runtime dir (no fork
     // happened, so nothing will clean it up).
@@ -430,11 +431,15 @@ fn a_branch(state: RunState) -> ! {
         error!("pid namespace setup failed: {e:#}");
         std::process::exit(126);
     }
-    // The cgroup ns must be unshared **before** the rootfs
-    // build: the ro-bind of `/` makes cgroup2 read-only, and
-    // the instance sub-cgroup is created and entered here
-    // (decision #12). B, a fork of A, inherits the namespace
-    // and the membership.
+    // The cgroup ns is unshared **before** the rootfs build
+    // (decision #12): the instance sub-cgroup is created and
+    // entered here, and the membership must be in place before
+    // the unshare takes the snapshot. (The old reason the order
+    // was strict — the self-bind's ro flag would have frozen
+    // cgroup2 mid-write — is gone with the whitelist root: the
+    // build never touches cgroup2, and the app's `/sys` carries
+    // none of it.) B, a fork of A, inherits the namespace and
+    // the membership.
     let cgroup_name = namespaces::cgroup_name_for(&state.config.app_id, &state.config.instance_id);
     if let Err(e) = namespaces::enter_cgroupns(&cgroup_name) {
         error!("cgroup namespace setup failed: {e:#}");
