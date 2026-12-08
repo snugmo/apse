@@ -121,6 +121,7 @@
 (typeattributeset cil_gen_require data_home_t)
 (typeattributeset cil_gen_require cache_home_t)
 (typeattributeset cil_gen_require gconf_home_t)
+(typeattributeset cil_gen_require home_bin_t)
 (typeattributeset cil_gen_require man_t)
 (typeattributeset cil_gen_require lib_t)
 (typeattributeset cil_gen_require ld_so_t)
@@ -575,17 +576,30 @@
 ; not perform (probed, Enforcing); `stat`-ing the link (lstat/
 ; statx) is a distinct `getattr` on every kernel (the same split
 ; the app-side comment near the `exec_type` grant documents).
-; Hence these five `getattr read` pairs cover both: required on
-; a kernel with the follow check, dead weight on one without;
-; on a non-ostree layout the links are absent (the
-; `admin_home_t` one — `/root` — has no whitelist consumer at
-; all: the build never touches `/root`; it stays for a
-; pathological profile bind target).
+; Hence these `getattr read` pairs cover both: required on a
+; kernel with the follow check, dead weight on one without.
+; The family spans both layout families: on rpm-ostree the
+; layout links point into `/var` (`var_t`; `/var/run` is
+; `var_run_t`) or `/usr` (`usr_t`); on a plain usrmerge layout
+; (the dev VM) the *same names* are `bin_t`/`lib_t` links
+; (`/bin` and `/sbin` are `bin_t`, `/lib` and `/lib64` are
+; `lib_t` — `host_trees` lstat's each of them), and the dev-VM
+; field run denied exactly that `getattr` (the first confined
+; 8.11 run). The `admin_home_t` one — `/root` — has no
+; whitelist consumer (the build never touches `/root`); it
+; stays for a pathological profile bind target. `root_t`
+; covers a top-level link created outside rpm (a manual
+; `/opt` -> `/usr` conversion on the dev VM, the field
+; test of this rule): a root-created link in the root
+; tree carries `root_t`.
 (allow apse_t admin_home_t (lnk_file (getattr read)))
 (allow apse_t home_root_t (lnk_file (getattr read)))
 (allow apse_t usr_t (lnk_file (getattr read)))
 (allow apse_t var_t (lnk_file (getattr read)))
 (allow apse_t var_run_t (lnk_file (getattr read)))
+(allow apse_t bin_t (lnk_file (getattr read)))
+(allow apse_t lib_t (lnk_file (getattr read)))
+(allow apse_t root_t (lnk_file (getattr read)))
 (allow apse_t proc_t (dir (getattr search)))
 (allow apse_t proc_t (lnk_file (read)))
 ; NOTE: /proc/<pid>/ (incl. comm and attr/) is labeled with the
@@ -619,17 +633,21 @@
 ; `execute` + the `typetransition` above); the compiler's own
 ; children (cc1/as/ld, all `bin_t`) take the same path.
 (allow apse_t bin_t (file (entrypoint execute execute_no_trans getattr map open read)))
-(allow apse_t bin_t (lnk_file (read)))
 (allow apse_t bin_t (process (noatsecure rlimitinh siginh)))
 (allow apse_t shell_exec_t (file (entrypoint execute execute_no_trans map open read)))
 (allow apse_t lib_t (dir (getattr search)))
 (allow apse_t lib_t (file (execute getattr map open read)))
-(allow apse_t lib_t (lnk_file (read)))
 (allow apse_t ld_so_t (file (execute map open read)))
 (allow apse_t ld_so_cache_t (file (getattr map open read)))
 (allow apse_t locale_t (dir (search)))
 (allow apse_t locale_t (file (getattr map open read)))
-(allow apse_t tmpfs_t (dir (add_name create getattr search setattr write)))
+; `remove_name` for `clear_placeholder`: the in-root link case
+; (`/bin`/`lib`/`lib64`/`sbin` on a usrmerge layout, `/opt` on a
+; converted one) removes the skeleton's placeholder dir from
+; the new root before re-creating it as a link (`rmdir(2)` is a
+; dedicated hook: `remove_name` on the parent *and* `rmdir` on
+; the dir).
+(allow apse_t tmpfs_t (dir (add_name create getattr remove_name rmdir search setattr write)))
 ; the app's `wl_shm` buffer: foot `memfd_create`s its pixel pool and
 ; passes the fd to the relay over the downstream socket (SCM_RIGHTS).
 ; That memfd is an anonymous inode in the sandbox's fresh `/dev/shm`
@@ -647,11 +665,26 @@
 ; read-write and `__file_has_perm` checks both from `f_mode`.
 (allow apse_t tmpfs_t (fd (use)))
 (allow apse_t tmpfs_t (file (create mounton open read write)))
-(allow apse_t tmpfs_t (lnk_file (create)))
+; B, still `apse_t` before its exec, canonicalizes the
+; capability set's base paths against the new root: the
+; layout links re-created there (the usrmerge
+; `/bin`/`lib`/`lib64`/`sbin`, the `/var/run` mirror) are
+; followed — the follow is a `read` on the link's own
+; `tmpfs_t` label (this kernel enforces it; the dev-VM
+; field run denied exactly it) and a `lstat` a `getattr`
+; (the `create` was for A's own link creation).
+(allow apse_t tmpfs_t (lnk_file (create getattr read)))
 (allow apse_t home_root_t (dir (getattr open read search)))
 (allow apse_t user_home_dir_t (dir (getattr search)))
 (allow apse_t user_home_t (dir (getattr search)))
 (allow apse_t config_home_t (dir (getattr search)))
+; the shim compile's PATH walk (decision #42): S's `cc` vfork
+; and the exec that follows it inherit the session's PATH,
+; whose home entry (`~/.local/bin` — `home_bin_t`) the walk
+; stats before it finds the compiler; without this, every
+; confined run on a PATH that carries one records search
+; denials (the dev-VM field run: 8 for the `apse`+`cc` side).
+(allow apse_t home_bin_t (dir (getattr search)))
 ; the per-app profile: S reads `~/.config/apse/apps/<app-id>.toml`
 ; before the first fork (a `config_home_t` *file* — the dir search
 ; above covers only traversal). A stat/getattr denial makes
@@ -1290,6 +1323,11 @@
 ; `base_file_type` `etc_t` traversal grant above
 (allow apse_app_t apse_etc_t (file (getattr open read)))
 (allow apse_app_t home_root_t (dir (getattr open read search)))
+; the compiler's children (cc1/as/ld/collect2 — the `bin_t`
+; exec transition out of the pinned `cc`) walk the same PATH
+; for their subcommands: the home entry needs the traversal
+; (the dev-VM field run: 12 denials, all for `collect2`).
+(allow apse_app_t home_bin_t (dir (getattr search)))
 ; the whitelist root: in-sandbox `/var` is a fresh skeleton, so
 ; the app never traverses the real `/var` *by path* — but a
 ; bind whose SOURCE sits under the real `/var` (an XDG dir
