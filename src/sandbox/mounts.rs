@@ -1,46 +1,49 @@
-//! Private rootfs construction (PLAN.md §3.3) — the mount phase of
-//! the double fork, run in process A as ns-root of the fresh mount
-//! namespace. The order matters:
+//! The sandbox root (PLAN.md §3.3, decision #54) — the mount phase
+//! of the double fork, run in process A as ns-root of the fresh
+//! mount namespace. The root is a **whitelist**: a fresh tmpfs
+//! that carries only what the build explicitly binds — replacing
+//! the recursive self-bind of `/` plus masks (the blacklist). The
+//! order matters:
 //!
-//! 1. **Before** the self-bind of `/`, copy out what must survive
-//!    it (the `/dev` node files, the `/sys` subpaths, the
-//!    per-instance runtime dir) into a scratch on `/var/tmp`
-//!    (decision #28).
-//! 2. The one-shot recursive self-bind of `/` (`MS_BIND|MS_REC`);
-//!    the `ro` flag is **not** set — it is silently dropped on a
-//!    bind of a foreign superblock and the two-step
-//!    bind→`MS_REMOUNT|MS_RDONLY` is EPERM (decision #21) — so
-//!    read-only semantics for the host tree come from the app's
-//!    real uid plus the nono policy (Phase 4).
-//! 3. The volatile trees are rebuilt as fresh tmpfs + binds (never
-//!    `mknod` — decision #19; mount roots cannot be bound
-//!    unprivileged — #18): `/dev` (+ a fresh devpts instance),
-//!    `/sys` (`devices/` + `class/`), `/run` (carrying **only** the
-//!    per-instance dir), `/tmp` (sized by the profile).
-//! 4. The app's **home and XDG dirs** (decision #43): the per-app
-//!    state tree (carried into the scratch in step 1) is bound over
-//!    `$HOME` and the XDG locations — one plain `MS_BIND` makes it
-//!    writable again (the `MS_REMOUNT` two-step is EPERM and
-//!    unnecessary, #21).
-//! 5. Masks: an empty tmpfs over the paths the app must not see
-//!    (§3.3). Every mask path is canonicalized **before any
-//!    mount**: `mount(2)` follows a symlinked target, and a
-//!    bind's source does too (`do_loopback`'s `kern_path`), so on
-//!    a layout with symlinked top-level trees — `/srv` →
-//!    `/var/srv`, or the rpm-ostree layout where the trees are
-//!    links into `/var` (`/home` → `/var/home`, …) — a raw path
-//!    breaks the moment its ancestor is covered. A mask tree that
-//!    has a bind target beneath it (the app's home, a XDG dir
-//!    outside it, a profile `rw_bind`) is **demoted**: its direct
-//!    children are covered individually (rebuilt-tree children
-//!    exempt, the protected branch recursed) instead of the
-//!    tree getting a whole-tree cover that would hide the target.
-//!    Covers land **deepest first** (a later ancestor tmpfs then
-//!    only ever *covers* an already-masked descendant), and a
-//!    covered path a shallower cover swallows is re-created as
-//!    an empty dir — a symlinked `/srv` resolves to an empty
-//!    dir (the non-symlinked look) instead of dangling.
-//! 6. `chroot("/")` into the assembled root.
+//! 1. **Before** the swap, carry out what must survive it (the
+//!    `/dev` node files, the `/sys` subpaths, the per-instance
+//!    runtime dir, the per-app state tree) into a scratch on
+//!    `/var/tmp` (decision #28).
+//! 2. The new root: a fresh tmpfs at `{scratch}/root` — a plain
+//!    subpath of the host's `/`, so it stays resolvable through
+//!    the whole build — plus the static skeleton: the top-level
+//!    directories, `/var/run` mirrored from the host, and the
+//!    home-bind target.
+//! 3. The host trees: `/usr`, `/etc`, `/opt` and the usrmerge
+//!    names (`/bin`, `/lib`, `/lib64`, `/sbin`) — each a *subpath*
+//!    of `/` bound into the new root (the kind of bind that is
+//!    legal unprivileged; a *mount root* other than `/` is
+//!    EINVAL — decision #18). A top-level link whose target stays
+//!    inside the new root is re-created as the **same link**
+//!    (the usrmerge links into `/usr`, the rpm-ostree links into
+//!    `/var` — the latter stay a dangling/empty look, which is
+//!    the protection); a link pointing elsewhere has its
+//!    canonical target bound instead.
+//! 4. The volatile trees on the new root are rebuilt as fresh
+//!    tmpfs + binds (never `mknod` — decision #19): `/dev` (+ a
+//!    fresh devpts instance and `/dev/shm`), `/sys` (`devices/` +
+//!    `class/`), `/run` (carrying **only** the per-instance dir),
+//!    `/tmp` (sized by the profile).
+//! 5. The app's **home and XDG dirs** (decision #43): the per-app
+//!    state tree (carried in step 1) is bound over `$HOME` and the
+//!    XDG locations — one plain `MS_BIND` into the fresh tmpfs
+//!    root.
+//! 6. The per-instance `/etc` files (task 8.10) bound over the
+//!    `/etc` tree; the profile's `ro_binds`/`rw_binds` bound as
+//!    explicit entries of the new root.
+//! 7. The swap: `chdir` into the new root, `chroot(".")`. Every
+//!    bind source was resolved against the host root *before*
+//!    this; after it the scratch — and everything the host has
+//!    but the app must not see (`/var` as content, `/boot`,
+//!    `/srv`, `/media`, `/mnt`, `/root`, the other users' homes)
+//!    — is unreachable by path from the new root. That
+//!    unreachability **is** the isolation the mask layer used to
+//!    provide.
 //!
 //! Everything happens **before** nono (Phase 4) is applied, so the
 //! app's seccomp filter never needs to permit `mount`/`mknod`.
@@ -48,15 +51,14 @@
 //! into a C interface goes through [cstr].
 //!
 //! The step-by-step view of the assembled root (incl. the
-//! per-instance `/etc` files, step 7.5) lives in `README.md`
+//! per-instance `/etc` files, step 6) lives in `README.md`
 //! ("What the sandboxed app sees") and `PLAN.md` §3.3 (decisions
-//! #17–#21, #28, #43/#44); keep this module doc a map, not a
+//! #17–#21, #28, #43/#44, #54); keep this module doc a map, not a
 //! re-statement of them.
 
-use std::collections::HashSet;
 use std::io;
 use std::os::unix::fs::{PermissionsExt, symlink};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 
@@ -68,6 +70,32 @@ use super::namespaces;
 /// (`null_t`, `urandom_t`, …) so the SELinux module in `selinux/`
 /// needs only plain `open`/`read`/`write` rules (matches rootless-runc).
 const DEV_NODES: [&str; 6] = ["null", "zero", "full", "urandom", "random", "tty"];
+
+/// The top-level names the new root mirrors from the host: the
+/// three content trees (`usr`, `etc`, `opt`) and the usrmerge
+/// names (`bin`, `lib`, `lib64`, `sbin`) — processed in this order,
+/// so a re-created link into one of the content trees resolves
+/// after the target's own entry is in place. Everything else in
+/// the skeleton is empty or absent: the volatile trees are
+/// rebuilt (step 4), and the trees the host has but the app does
+/// not need (`var` as content, `boot`, `srv`, `media`, `mnt`,
+/// `root`, the other users' homes) are simply not there — that
+/// absence is the isolation (decision #54).
+const HOST_TREES: [&str; 7] = ["usr", "etc", "opt", "bin", "lib", "lib64", "sbin"];
+
+/// The first path components a top-level link may point at and
+/// still resolve **inside** the new root: the mirrored trees, the
+/// volatile ones, `var` (an empty skeleton dir — a link into it
+/// stays a dangling/empty look, which is the protection) and
+/// `home`. A host-tree link whose target starts with one of these
+/// is re-created as the same link (its content is whatever that
+/// entry of the new root shows); a link pointing anywhere else
+/// has its canonical target bound instead (that content is part
+/// of the mirror).
+const CARRIED: [&str; 14] = [
+    "usr", "etc", "opt", "bin", "lib", "lib64", "sbin", "dev", "sys", "run", "tmp", "proc",
+    "var", "home",
+];
 
 /// The per-instance runtime dir on the **host**
 /// (`$XDG_RUNTIME_DIR/apse/<app>-<inst>`): home of the tagged
@@ -382,24 +410,30 @@ fn env_or(var: &str, fallback: &str) -> String {
 }
 
 /// The GPU (`/dev/dri`) for the app: the host's directory is
-/// **bind-mounted** into the fresh `/dev` — `/dev/dri` is a
-/// *subdirectory* of devtmpfs, and subpath binds work unprivileged
-/// (only the devtmpfs mount root is EINVAL — decision #18). A bind
-/// keeps the nodes' canonical genfs SELinux labels (AGENTS.md);
-/// `mknod` is no alternative — unprivileged `mknod` of device nodes
-/// is EPERM on 7.2.11 (probed, SELinux enforcing; decision #19).
-/// The bind is not ro (decision #21): the directory is root-owned
-/// and the nodes' access follows the `render` group either way.
+/// **bind-mounted** into the fresh `/dev` of the new root —
+/// `/dev/dri` is a *subdirectory* of devtmpfs, and subpath binds
+/// work unprivileged (only the devtmpfs mount root is EINVAL —
+/// decision #18). A bind keeps the nodes' canonical genfs SELinux
+/// labels (AGENTS.md); `mknod` is no alternative — unprivileged
+/// `mknod` of device nodes is EPERM on 7.2.11 (probed, SELinux
+/// enforcing; decision #19). The bind is not ro (decision #21):
+/// the directory is root-owned and the nodes' access follows the
+/// `render` group either way.
 ///
 /// Access to the nodes follows the host's group rule: the user must
 /// be in the `render` group (the same requirement rootless podman
 /// documents) — [precheck_gpu] enforces it before the fork.
-fn build_gpu() -> Result<()> {
+fn build_gpu(root: &str) -> Result<()> {
     if !Path::new("/dev/dri").is_dir() {
         bail!("GPU requested but the host has no /dev/dri (pass --no-gpu)");
     }
-    std::fs::create_dir("/dev/dri").context("creating /dev/dri")?;
-    mount("/dev/dri", "/dev/dri", "none", libc::MS_BIND, "")?;
+    // The source is the host's `/dev/dri`: at this point A's
+    // namespace still has the host's `/dev` (the fresh one landed
+    // at `{root}/dev`, never over `/`), so the bind crosses from
+    // the host's devtmpfs into the new root.
+    let tgt = format!("{root}/dev/dri");
+    std::fs::create_dir(&tgt).context("creating /dev/dri in the new root")?;
+    mount("/dev/dri", &tgt, "none", libc::MS_BIND, "")?;
     Ok(())
 }
 
@@ -464,7 +498,7 @@ pub(crate) fn etc_hosts_content(hostname: &str) -> String {
 /// UTS name must resolve on loopback (the host's `/etc/hosts`
 /// knows nothing about it — a lookup would fall through to DNS and
 /// time out). Generated in the per-instance runtime dir (step 1);
-/// step 7.5 binds them over the self-bind-layer `/etc`.
+/// step 6 binds them over the `/etc` tree of the new root.
 ///
 /// The files are **static for the instance's lifetime**: written
 /// once, never refreshed (an in-sandbox `hostname <new>` changes
@@ -519,38 +553,51 @@ fn write_etc_files(base: &str, hostname: &str) -> Result<()> {
     Ok(())
 }
 
-/// The rootfs build (the §3.3 table as code). Runs in A: after the
-/// user/mount/pid/**cgroup** namespaces (the cgroup ns must be
-/// unshared *before* the ro-bind, which makes cgroup2 read-only —
-/// decision #12) and before the second fork.
+/// The rootfs build (the §3.3 table as code; decision #54). Runs
+/// in A: after the user/mount/pid/**cgroup** namespaces (the
+/// cgroup ns must be unshared *before* the build — decision #12)
+/// and before the second fork.
 pub(crate) fn build_rootfs(cfg: &SandboxConfig) -> Result<()> {
     let uid = nix::unistd::getuid().as_raw();
-    let home = std::env::var("HOME").context("HOME is required for the XDG rw-binds")?;
+    let home = std::env::var("HOME").context("HOME is required for the private home")?;
     let scratch = rootfs_scratch_dir(cfg);
     let host_runtime = instance_runtime_dir(cfg);
     let state_root = app_state_dir(cfg)?;
     let inst_name = namespaces::cgroup_name_for(&cfg.app_id, &cfg.instance_id);
+    let root = format!("{scratch}/root");
 
-    // 1) Scratch: carry out of the tree what must survive the masks.
+    // 1) Scratch: carry out of the tree what must survive the
+    //    swap (after it, the scratch is under the old root —
+    //    out of the app's reach).
     scratch_and_carry(cfg, &scratch, &host_runtime, &state_root)?;
-    // 2) A new layer over the whole tree (one-shot recursive
-    self_bind_root()?;
-    // 3) /dev: a fresh tmpfs with the standard nodes (bound, so they
-    rebuild_dev(&scratch, cfg.gpu)?;
-    // 4) /sys: a fresh tmpfs with binds of the subpaths. The sysfs
-    rebuild_sys(&scratch)?;
-    // 5) /run: a fresh tmpfs with **only** the per-instance dir. The
-    rebuild_run(&scratch, uid, &inst_name)?;
-    // 6) /tmp: a fresh tmpfs sized by the profile.
-    rebuild_tmp(&cfg.profile)?;
-    // 7) The app's home and XDG dirs (decision #43): the
-    bind_home_xdg(&scratch, &home, &cfg.profile)?;
-    // 7.5) The per-instance /etc files (task 8.10): the generated
-    bind_etc(uid, &inst_name)?;
-    // 8) Masks: empty tmpfs over the paths the app must not see
-    mask_paths(&home, &cfg.profile)?;
-    // 9) The assembled root becomes the process root.
-    chroot("/")?;
+    // 2) The new root: a fresh tmpfs with the static skeleton.
+    new_root(&root, &home)?;
+    // 3) The host trees the app sees: /usr, /etc, /opt and the
+    //    usrmerge names (bound; in-root links re-created).
+    host_trees(&root)?;
+    // 4) The volatile trees on the new root: /dev (+ a fresh
+    //    devpts instance, /dev/shm, the GPU), /sys (devices/ +
+    //    class/), /run (**only** the per-instance dir), /tmp
+    //    (sized by the profile).
+    rebuild_dev(&root, &scratch, cfg.gpu)?;
+    rebuild_sys(&root, &scratch)?;
+    rebuild_run(&root, &scratch, uid, &inst_name)?;
+    rebuild_tmp(&root, &cfg.profile)?;
+    // 5) The app's home and XDG dirs (decision #43): the
+    //    per-app state tree bound over the standard locations.
+    bind_home_xdg(&root, &scratch, &home)?;
+    // 6) The per-instance /etc files (task 8.10) and the
+    //    profile's explicit binds — after every tree bind, so a
+    //    target under any of them lands where the tree lands.
+    bind_etc(&root, &scratch)?;
+    bind_profile(&root, &cfg.profile)?;
+    // 7) The swap: the assembled root becomes the process root.
+    //    Every bind source was resolved against the host root
+    //    before this; after it, the scratch is unreachable by
+    //    path from the new root — that unreachability is the
+    //    isolation the app's view used to come from masks.
+    chdir(&root)?;
+    chroot(".")?;
     Ok(())
 }
 
@@ -560,16 +607,18 @@ fn scratch_and_carry(
     host_runtime: &str,
     state_root: &str,
 ) -> Result<()> {
-    // 1) Scratch: carry out of the tree what must survive the masks.
-    //    It lives on `/var/tmp` — a plain rootfs directory outside
-    //    `/dev`, `/sys`, `/run` and `/tmp`, the four trees this
-    //    build replaces — because the scratch must stay resolvable
-    //    through every step, including step 5's fresh `/run` (which
-    //    masks the per-instance runtime dir itself: for the default
-    //    `XDG_RUNTIME_DIR=/run/user/<uid>` a scratch inside that
-    //    dir would be unresolvable after the mask). Not being in the
-    //    capability set, the Landlock floor keeps the app out of it;
-    //    `S` removes it on exit.
+    // 1) Scratch: carry out of the tree what must survive the
+    //    swap. It lives on `/var/tmp` — a plain rootfs directory
+    //    the build never touches — because the scratch must stay
+    //    resolvable through every step: after the swap it is
+    //    under the old root (out of the app's reach), but the
+    //    build still addresses it by its host path, and a bind
+    //    source resolved into a replaced tree (the fresh `/run`
+    //    of step 4, for the default
+    //    `XDG_RUNTIME_DIR=/run/user/<uid>`) would hit the empty
+    //    stand-in dir instead of the host. Not being in the
+    //    capability set, the Landlock floor keeps the app out of
+    //    it; `S` removes it on exit.
     for d in [
         format!("{scratch}/dev"),
         format!("{scratch}/sys/devices"),
@@ -610,10 +659,11 @@ fn scratch_and_carry(
         "",
     )?;
     // The per-instance runtime dir, carried the same way: for the
-    // default XDG location it sits under `/run`, which the fresh
-    // `/run` tmpfs of step 5 masks — a bind source resolved there
-    // would silently hit the fresh tmpfs's empty stand-in directory
-    // (a self-bind no-op that never crosses to the host).
+    // default XDG location it sits under `/run`, which step 4
+    // replaces with a fresh tmpfs — a bind source resolved
+    // *after* that mount would silently hit the fresh tmpfs's
+    // empty stand-in directory (a self-bind no-op that never
+    // crosses to the host).
     mount(
         host_runtime,
         &format!("{scratch}/runtime"),
@@ -625,17 +675,17 @@ fn scratch_and_carry(
     // runtime dir (the carry's source — a plain bind shares the
     // dentry tree, so the files are visible through
     // `scratch/runtime` whichever side they are written on) and
-    // the step-5 bind carries them into the sandbox's
+    // the step-4 bind carries them into the sandbox's
     // `/run/user/<uid>/apse/<inst>/etc/`. They must be written
     // on the host side: at this point in A's mount namespace
     // `/run` is still the host's tmpfs (the fresh one is
-    // mounted in step 5), so the `host_runtime` path resolves to
+    // mounted in step 4), so the `host_runtime` path resolves to
     // the real per-instance dir.
     let hostname = namespaces::hostname_for(&cfg.app_id, &cfg.instance_id);
     write_etc_files(host_runtime, &hostname).context("generating the per-instance /etc files")?;
     // The per-app state tree (decision #43), carried the same way:
     // its host path sits under the real home (the default
-    // `XDG_STATE_HOME` is `$HOME/.local/state`), which step 7
+    // `XDG_STATE_HOME` is `$HOME/.local/state`), which step 5
     // replaces with the private home — a source resolved *after*
     // that bind would hit the private copy and could never reach
     // back to the host tree. (The runtime-dir carry is the same
@@ -651,23 +701,170 @@ fn scratch_and_carry(
     Ok(())
 }
 
-fn self_bind_root() -> Result<()> {
-    // 2) A new layer over the whole tree (one-shot recursive
-    //    self-bind — verified unprivileged on 7.2.11). Not ro:
-    //    `MS_RDONLY` is silently dropped on a bind of a foreign
-    //    superblock on this kernel (decision #21).
-    mount("/", "/", "none", libc::MS_BIND | libc::MS_REC, "")?;
+/// The new root (step 2, decision #54): a fresh tmpfs mounted at
+/// `{scratch}/root` — a plain subpath of the host's `/`, so it
+/// stays resolvable through the whole build, exactly like the
+/// scratch it sits in — plus the static skeleton: the top-level
+/// directories, the `/var/run` mirror (the host's entry
+/// re-created as the same link when it is one), and the
+/// home-bind target of step 5.
+///
+/// Only the *top level* is created here. The inner directories of
+/// the volatile trees (`/dev/pts`, `/dev/shm`, `/sys/…`,
+/// `/run/user/…`) are created by their rebuild steps **after**
+/// the fresh tmpfs lands over the placeholder — a dir pre-created
+/// under an ancestor the rebuild mounts over would be clobbered.
+fn new_root(root: &str, home: &str) -> Result<()> {
+    // `mount(2)` requires the target to exist; the scratch itself
+    // was created by the carry, but not this subpath.
+    std::fs::create_dir_all(root)
+        .with_context(|| format!("creating the new-root mount target {root}"))?;
+    mount("none", root, "tmpfs", 0, "mode=755")?;
+    for d in ["usr", "etc", "opt", "proc", "dev", "sys", "run", "tmp", "var", "home"] {
+        std::fs::create_dir(format!("{root}/{d}"))
+            .with_context(|| format!("creating {root}/{d} in the new root"))?;
+    }
+    // `/var/run`: mirror the host's entry. A symlink (the common
+    // `../run`) is re-created as the *same string*, so it
+    // resolves to the new root's fresh `/run`; a real dir (or an
+    // absent entry) becomes a plain empty dir. `/var` itself stays
+    // an empty skeleton dir: the app sees no content under it
+    // (the isolation), and a link into it keeps a
+    // dangling/empty look.
+    match std::fs::symlink_metadata("/var/run") {
+        Ok(m) if m.file_type().is_symlink() => {
+            let link =
+                std::fs::read_link("/var/run").with_context(|| "reading the host /var/run")?;
+            symlink(&link, format!("{root}/var/run"))
+                .with_context(|| "re-creating /var/run in the new root")?;
+        }
+        _ => {
+            std::fs::create_dir(format!("{root}/var/run"))
+                .with_context(|| format!("creating {root}/var/run in the new root"))?;
+        }
+    }
+    // The home-bind target (step 5's first bind): a plain dir in
+    // the new root, whatever the home string is (a custom `$HOME`
+    // outside `/home` still gets its own dir; `/home` itself
+    // stays a plain dir holding only the app's user — the host's
+    // `/home` link, where there is one, is never followed for the
+    // target: only the *carry's source* follows it, on the host
+    // side).
+    let home_target = format!("{root}{home}");
+    std::fs::create_dir_all(&home_target)
+        .with_context(|| format!("creating the home bind target {home_target}"))?;
     Ok(())
 }
 
-fn rebuild_dev(scratch: &str, gpu: bool) -> Result<()> {
-    // 3) /dev: a fresh tmpfs with the standard nodes (bound, so they
-    //    keep their genfs labels), a fresh devpts instance (isolated
-    //    from the host's pts) and a fresh /dev/shm.
-    mount("none", "/dev", "tmpfs", 0, "mode=755")?;
+/// Remove a skeleton placeholder before it is replaced by something
+/// else (a re-created link, the removal of an absent tree). The
+/// skeleton creates placeholders only for the content trees
+/// (`usr`, `etc`, `opt`); the usrmerge names have none, so
+/// "not found" is a normal outcome. Anything else (an
+/// `ENOTEMPTY` placeholder) means a prior step went wrong and is a
+/// hard error.
+fn clear_placeholder(tgt: &str) -> Result<()> {
+    match std::fs::remove_dir(tgt) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => bail!("removing the placeholder {tgt} before its replacement: {e}"),
+    }
+}
+
+/// The host trees the app sees (step 3): each of [HOST_TREES] is
+/// mirrored into the new root by an `lstat` of the host's
+/// `/<name>` — never followed:
+///
+/// - a real dir: a plain bind of the host's `/<name>` (a
+///   *subpath* of `/` — the kind of bind that is legal
+///   unprivileged; a layout that puts the tree on its own
+///   partition makes the mount a *root*, and the kernel answers
+///   EINVAL — a clear error for the rare layout); the bind
+///   target dir is created here, since `mount(2)` requires it;
+/// - a symlink: re-created as the **same link** when its target
+///   stays inside the new root (first path component in
+///   [CARRIED] — the usrmerge links into `/usr`, the rpm-ostree
+///   links into `/var`, which keeps a dangling/empty look), the
+///   canonical target bound otherwise (a tree that lives
+///   somewhere else in the host root is part of the mirror, so
+///   its content comes across); the in-root case first clears the
+///   skeleton placeholder, since a link cannot replace a dir;
+/// - absent: a hard error for the required trees (`usr`, `etc`),
+///   the placeholder removed for the optional ones.
+///
+/// The order is significant: the content trees come before the
+/// usrmerge names, so a re-created link into one of them resolves
+/// after the target's own entry is in place.
+fn host_trees(root: &str) -> Result<()> {
+    for (i, name) in HOST_TREES.iter().enumerate() {
+        let required = i < 2; // usr, etc
+        let host = format!("/{name}");
+        let tgt = format!("{root}/{name}");
+        let meta = match std::fs::symlink_metadata(&host) {
+            Ok(m) => m,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if required {
+                    bail!("{host} is missing on the host: the new root cannot be built without it");
+                }
+                clear_placeholder(&tgt)?;
+                continue;
+            }
+            Err(e) => bail!("stat'ing {host}: {e}"),
+        };
+        if meta.file_type().is_symlink() {
+            let link = std::fs::read_link(&host)
+                .with_context(|| format!("reading the link {host}"))?
+                .to_string_lossy()
+                .into_owned();
+            let abs = if link.starts_with('/') {
+                link.clone()
+            } else {
+                format!("/{link}")
+            };
+            let first = abs.split('/').nth(1).unwrap_or_default();
+            if CARRIED.contains(&first) {
+                // The target stays inside the new root: keep the
+                // same link — the usrmerge `bin` -> `usr/bin`
+                // look, a rpm-ostree `opt` -> `usr`. A link into
+                // `/var` (no content there in the new root) stays
+                // a dangling/empty look: the protection.
+                clear_placeholder(&tgt)?;
+                symlink(&link, &tgt)
+                    .with_context(|| format!("re-creating {host} as its link in the new root"))?;
+            } else {
+                // The target lives outside the mirror: bind its
+                // canonical form so the content comes across. The
+                // in-root entry is the bind target dir (a mount,
+                // not a link): the app sees a plain dir holding
+                // the tree's content.
+                std::fs::create_dir_all(&tgt)
+                    .with_context(|| format!("creating the bind target {tgt}"))?;
+                let canon = std::fs::canonicalize(&abs)
+                    .with_context(|| format!("resolving the target of the link {host}"))?;
+                let Some(src) = canon.to_str() else {
+                    bail!("non-UTF-8 target for {host}: {canon:?}")
+                };
+                mount(src, &tgt, "none", libc::MS_BIND, "")
+                    .with_context(|| format!("binding {host} into the new root"))?;
+            }
+        } else {
+            std::fs::create_dir_all(&tgt)
+                .with_context(|| format!("creating the bind target {tgt}"))?;
+            mount(&host, &tgt, "none", libc::MS_BIND, "")
+                .with_context(|| format!("binding {host} into the new root"))?;
+        }
+    }
+    Ok(())
+}
+
+fn rebuild_dev(root: &str, scratch: &str, gpu: bool) -> Result<()> {
+    // 4a) /dev: a fresh tmpfs with the standard nodes (bound, so
+    //     they keep their genfs labels), a fresh devpts instance
+    //     (isolated from the host's pts) and a fresh /dev/shm.
+    mount("none", &format!("{root}/dev"), "tmpfs", 0, "mode=755")?;
     for n in DEV_NODES {
         // The fresh tmpfs is empty: the bind target must exist first.
-        let tgt = format!("/dev/{n}");
+        let tgt = format!("{root}/dev/{n}");
         std::fs::File::create(&tgt).with_context(|| format!("creating {tgt}"))?;
         mount(
             &format!("{scratch}/dev/{n}"),
@@ -677,21 +874,21 @@ fn rebuild_dev(scratch: &str, gpu: bool) -> Result<()> {
             "",
         )?;
     }
-    std::fs::create_dir("/dev/pts").context("creating /dev/pts")?;
+    std::fs::create_dir(format!("{root}/dev/pts")).context("creating /dev/pts")?;
     // `MS_NOSUID` only — never `MS_NODEV` here: the VFS `may_open_dev`
     // denies `open(2)` of any device file underneath an `MNT_NODEV`
     // mount (EACCES, decided before any LSM hook), which would make the
     // ptmx — the very point of this mount — unopenable (decision #39).
     mount(
         "none",
-        "/dev/pts",
+        &format!("{root}/dev/pts"),
         "devpts",
         libc::MS_NOSUID,
         "newinstance,ptmxmode=0666,mode=0620",
     )?;
     // The new instance's ptmx — binding the host's would hand the
     // app the host's pts master. Relative target, devtmpfs style.
-    symlink("pts/ptmx", "/dev/ptmx").context("symlinking /dev/ptmx")?;
+    symlink("pts/ptmx", format!("{root}/dev/ptmx")).context("symlinking /dev/ptmx")?;
     // /dev/shm: a fresh private tmpfs (mode 1777, like the host's).
     // The build previously never created it, so any app that opens a
     // shared-memory file (or maps one through the `wl_shm`/`posix`
@@ -700,37 +897,37 @@ fn rebuild_dev(scratch: &str, gpu: bool) -> Result<()> {
     // must be built here on the fresh `/dev` tmpfs. Its inodes take
     // the fresh-tmpfs default label (`tmpfs_t`), which the app's
     // `tmpfs_t` grants (dir + file) already cover; no new policy.
-    std::fs::create_dir("/dev/shm").context("creating /dev/shm")?;
-    mount("none", "/dev/shm", "tmpfs", 0, "mode=1777")?;
+    std::fs::create_dir(format!("{root}/dev/shm")).context("creating /dev/shm")?;
+    mount("none", &format!("{root}/dev/shm"), "tmpfs", 0, "mode=1777")?;
     if gpu {
-        build_gpu()?;
+        build_gpu(root)?;
     }
     Ok(())
 }
 
-fn rebuild_sys(scratch: &str) -> Result<()> {
-    // 4) /sys: a fresh tmpfs with binds of the subpaths. The sysfs
-    //    mount root itself cannot be bound unprivileged (decision
-    //    #18), and `devices/` + `class/` are all the app needs
-    //    (PCI/DRM discovery). The binds are not ro (decision #21).
-    //    `/sys/fs` is left empty: on 7.2 the cgroup2 filesystem is
-    //    not re-rooted by the cgroup ns (decision #12), so there is
-    //    no clean view to mount.
-    mount("none", "/sys", "tmpfs", 0, "mode=755")?;
+fn rebuild_sys(root: &str, scratch: &str) -> Result<()> {
+    // 4b) /sys: a fresh tmpfs with binds of the subpaths. The sysfs
+    //     mount root itself cannot be bound unprivileged (decision
+    //     #18), and `devices/` + `class/` are all the app needs
+    //     (PCI/DRM discovery). The binds are not ro (decision #21).
+    //     `/sys/fs` is left empty: on 7.2 the cgroup2 filesystem is
+    //     not re-rooted by the cgroup ns (decision #12), so there is
+    //     no clean view to mount.
+    mount("none", &format!("{root}/sys"), "tmpfs", 0, "mode=755")?;
     for sub in ["devices", "class", "fs"] {
-        std::fs::create_dir(format!("/sys/{sub}"))
-            .with_context(|| format!("creating /sys/{sub}"))?;
+        std::fs::create_dir(format!("{root}/sys/{sub}"))
+            .with_context(|| format!("creating {root}/sys/{sub}"))?;
     }
     mount(
         &format!("{scratch}/sys/devices"),
-        "/sys/devices",
+        &format!("{root}/sys/devices"),
         "none",
         libc::MS_BIND,
         "",
     )?;
     mount(
         &format!("{scratch}/sys/class"),
-        "/sys/class",
+        &format!("{root}/sys/class"),
         "none",
         libc::MS_BIND,
         "",
@@ -738,18 +935,19 @@ fn rebuild_sys(scratch: &str) -> Result<()> {
     Ok(())
 }
 
-fn rebuild_run(scratch: &str, uid: u32, inst_name: &str) -> Result<()> {
-    // 5) /run: a fresh tmpfs with **only** the per-instance dir. The
-    //    host's Wayland sockets sit directly under $XDG_RUNTIME_DIR
-    //    and are deliberately invisible here — the app may reach only
-    //    the tagged socket (Phase 5), never the host's. The
-    //    instance dir's *content* arrives from the step-1 carry
-    //    (`scratch/runtime`): its own host path is masked by this
-    //    very mount, so binding it directly here would be a
-    //    self-bind onto the fresh tmpfs's empty stand-in.
-    mount("none", "/run", "tmpfs", 0, "mode=755")?;
-    std::fs::create_dir("/run/user").context("creating /run/user")?;
-    let user_dir = format!("/run/user/{uid}");
+fn rebuild_run(root: &str, scratch: &str, uid: u32, inst_name: &str) -> Result<()> {
+    // 4c) /run: a fresh tmpfs with **only** the per-instance dir.
+    //     The host's Wayland sockets sit directly under
+    //     $XDG_RUNTIME_DIR and are deliberately invisible here —
+    //     the app may reach only the tagged socket (Phase 5),
+    //     never the host's. The instance dir's *content* arrives
+    //     from the step-1 carry (`scratch/runtime`): its own host
+    //     path is not in the new root at all, so binding it
+    //     directly would not work; the scratch carry is the
+    //     bridge.
+    mount("none", &format!("{root}/run"), "tmpfs", 0, "mode=755")?;
+    std::fs::create_dir(format!("{root}/run/user")).context("creating /run/user")?;
+    let user_dir = format!("{root}/run/user/{uid}");
     std::fs::create_dir(&user_dir).context("creating the per-uid runtime dir")?;
     std::fs::set_permissions(&user_dir, std::fs::Permissions::from_mode(0o700))
         .with_context(|| format!("setting the mode of {user_dir}"))?;
@@ -765,84 +963,77 @@ fn rebuild_run(scratch: &str, uid: u32, inst_name: &str) -> Result<()> {
     Ok(())
 }
 
-fn rebuild_tmp(prof: &crate::profile::Profile) -> Result<()> {
-    // 6) /tmp: a fresh tmpfs sized by the profile.
+fn rebuild_tmp(root: &str, prof: &crate::profile::Profile) -> Result<()> {
+    // 4d) /tmp: a fresh tmpfs sized by the profile.
     let data = if prof.tmp_size_mib == 0 {
         "mode=1777".to_string()
     } else {
         format!("mode=1777,size={mib}M", mib = prof.tmp_size_mib)
     };
-    mount("none", "/tmp", "tmpfs", 0, &data)?;
+    mount("none", &format!("{root}/tmp"), "tmpfs", 0, &data)?;
     Ok(())
 }
 
-fn bind_home_xdg(scratch: &str, home: &str, prof: &crate::profile::Profile) -> Result<()> {
-    // 7) The app's home and XDG dirs (decision #43): the
+fn bind_home_xdg(root: &str, scratch: &str, home: &str) -> Result<()> {
+    // 5) The app's home and XDG dirs (decision #43): the
     //    per-app state tree (carried into the scratch in step 1) is
     //    bound over the standard locations — the app's `$HOME` is
     //    its own private dir, persistent across runs and
-    //    disconnected from the real home and the host desktop. The
-    //    home bind goes first; a XDG target under the home is
+    //    disconnected from the real home and the host desktop.
+    //    The home bind goes first; a XDG target under the home is
     //    resolved *through* that bind, so its content lands in the
-    //    private tree. The profile's `rw_binds` layer on top. A
-    //    single plain `MS_BIND` over the self-bound `/` makes the
-    //    path writable again — verified on 7.2.11 (no
-    //    `MS_REMOUNT` step: that is EPERM for mounts we do not own,
-    //    and unnecessary).
+    //    private tree.
     //
-    //    Both bind ends are canonicalized: a bind's *source* is
-    //    resolved with `LOOKUP_FOLLOW` (`do_loopback`'s
-    //    `kern_path`), so a layout that puts the home behind a
-    //    link (`/home` → `/var/home`) makes every bind check-
-    //    subject on both ends; resolving here keeps the step
-    //    link-independent, and the mount still lands on the same
-    //    directory the app's raw `$HOME` resolves to.
-    let canon = |p: &str| -> String {
-        std::fs::canonicalize(p)
-            .unwrap_or_else(|_| Path::new(p).to_path_buf())
-            .to_string_lossy()
-            .into_owned()
-    };
+    //    The targets are the env-derived strings as **new-root
+    //    paths** — never canonicalized (they are not host paths;
+    //    resolving them here would be a no-op at best and wrong at
+    //    worst, e.g. a custom XDG outside every carried tree).
+    //    Each target is created at bind time — after every tree
+    //    bind: under the home it lands in the private state tree
+    //    (where S pre-created the subpath), outside it a fresh
+    //    new-root dir (a custom XDG the host has; the bind is then
+    //    a *real* bind into the whitelist, never a host-side
+    //    self-bind). A plain `MS_BIND` into the fresh tmpfs root
+    //    is writable — no `MS_REMOUNT` step (that is EPERM for
+    //    mounts we do not own, and unnecessary).
     for b in home_xdg_targets(home) {
         let src = format!("{scratch}/state/{}", b.sub);
-        // A target under the home was pre-created by S inside
-        // the private home: the bind is unconditional. A target
-        // outside the home is a real host path: bound only when
-        // it exists (the legacy guard).
+        let tgt = format!("{root}{}", b.target);
+        // A target under the home was pre-created by S inside the
+        // private home: the bind is unconditional (the
+        // `create_dir_all` is a no-op when the subpath exists). A
+        // target outside the home is a real host path: bound only
+        // when it exists (the legacy guard).
         if b.under_home || Path::new(&b.target).is_dir() {
-            mount(&canon(&src), &canon(&b.target), "none", libc::MS_BIND, "")
+            std::fs::create_dir_all(&tgt)
+                .with_context(|| format!("creating the {} dir target {tgt}", b.sub))?;
+            mount(&src, &tgt, "none", libc::MS_BIND, "")
                 .with_context(|| format!("binding the {} dir", b.sub))?;
-        }
-    }
-    for d in &prof.rw_binds {
-        if Path::new(d).is_dir() {
-            let cd = canon(d);
-            mount(&cd, &cd, "none", libc::MS_BIND, "")?;
         }
     }
     Ok(())
 }
 
-fn bind_etc(uid: u32, inst_name: &str) -> Result<()> {
-    // 7.5) The per-instance /etc files (task 8.10): the generated
+fn bind_etc(root: &str, scratch: &str) -> Result<()> {
+    // 6a) The per-instance /etc files (task 8.10): the generated
     // `hosts`/`hostname` (written to the runtime dir in step 1,
-    // which step 5 bound into the fresh /run) are bound over the
-    // self-bind-layer /etc. The sources are on the fresh /run
-    // tmpfs (not on /var/tmp), so this step has no ordering
-    // constraint relative to the step-8 /var mask. Plain
-    // single-file MS_BINDs; the targets exist on the host's /etc
+    // carried into the scratch) are bound over the `/etc` tree of
+    // the new root (in place from step 3). Plain single-file
+    // `MS_BIND`s; the targets must exist in the new root's /etc
     // (a missing one is a hard error — the user-owned build
-    // cannot create files in the root-owned /etc). The inodes are
-    // the runtime dir's: a single-file bind is not *beneath* /etc
-    // in the dentry tree, so the /etc grants do not reach them —
-    // the app's access is mediated by the file-level Landlock
-    // grants (policy.rs) and, in confined mode, the module's
-    // `apse_etc_t` rule (selinux/).
-    let inst_dir = format!("/run/user/{uid}/apse/{inst_name}");
-    // The bind's source and target are both resolved with
-    // `LOOKUP_FOLLOW` by the kernel; canonicalize both ends so a
-    // layout that symlinks `/etc` (or an individual file into
-    // `/usr/etc`) stays link-independent (see `bind_home_xdg`).
+    // cannot create files in the host-owned /etc). The inodes
+    // are the runtime dir's: a single-file bind is not *beneath*
+    // /etc in the dentry tree, so the /etc grants do not reach
+    // them — the app's access is mediated by the file-level
+    // Landlock grants (policy.rs) and, in confined mode, the
+    // module's `apse_etc_t` rule (selinux/).
+    //
+    // Both bind ends are canonicalized: a bind's source and
+    // target are resolved with `LOOKUP_FOLLOW` by the kernel, so
+    // a layout that symlinks `/etc` (or an individual file into
+    // `/usr/etc`) stays link-independent — canonicalizing a
+    // new-root path through the /etc bind lands on the same
+    // inode the host resolution does.
     let canon = |p: &str| -> String {
         std::fs::canonicalize(p)
             .unwrap_or_else(|_| Path::new(p).to_path_buf())
@@ -850,216 +1041,95 @@ fn bind_etc(uid: u32, inst_name: &str) -> Result<()> {
             .into_owned()
     };
     for f in ["hosts", "hostname"] {
-        let tgt = format!("/etc/{f}");
+        let tgt = format!("{root}/etc/{f}");
         if !Path::new(&tgt).exists() {
             bail!(
-                "the host /etc has no {f}: the per-instance /etc bind \
+                "the new root's /etc has no {f}: the per-instance /etc bind \
                  needs a target to cover (create it on the host)"
             );
         }
-        let src = format!("{inst_dir}/etc/{f}");
+        let src = format!("{scratch}/runtime/etc/{f}");
         mount(&canon(&src), &canon(&tgt), "none", libc::MS_BIND, "")
             .with_context(|| format!("binding {tgt}"))?;
     }
     Ok(())
 }
 
-/// The trees the build rebuilds (steps 3–6). A symlinked child of a
-/// demoted mask tree that points into one of them is never covered:
-/// the build's fresh version of the tree *is* the protection (the
-/// runtime dir and the tagged socket live in the fresh `/run`), and
-/// covering the child would hide it.
-const REBUILT: [&str; 4] = ["/dev", "/sys", "/run", "/tmp"];
-
-/// One step of a mask-tree demotion: cover the tree's direct
-/// children, each resolved to its real path. A child in a rebuilt
-/// tree and a child that is a protected path are kept (the fresh
-/// tree / the bind target is the protection); a child that holds
-/// protected paths recurses; everything else is covered wholesale.
-/// A child that does not resolve (dangling link) is skipped — the
-/// host shows the same dangling link, and there is nothing behind
-/// it to hide. `visited` breaks link loops (a child whose target
-/// is an ancestor already demoted).
-fn demote(
-    tree: &Path,
-    protected: &[PathBuf],
-    rebuilt: &[&str],
-    visited: &mut HashSet<PathBuf>,
-    cover: &mut Vec<PathBuf>,
-) -> io::Result<()> {
-    for e in std::fs::read_dir(tree)? {
-        let p = e?.path();
-        let Ok(t) = std::fs::canonicalize(&p) else {
-            continue;
-        };
-        if rebuilt.iter().any(|r| &t == Path::new(r) || t.starts_with(r)) {
-            continue;
-        }
-        if protected.iter().any(|p| *p == t) {
-            continue;
-        }
-        if protected.iter().any(|p| p.starts_with(&t)) {
-            if visited.insert(t.clone()) {
-                demote(&t, protected, rebuilt, visited, cover)?;
-            }
-        } else {
-            cover.push(t);
-        }
-    }
-    Ok(())
-}
-
-/// The mask plan: which paths get a fresh empty tmpfs (deepest
-/// first, so a shallower cover can only ever *cover* an
-/// already-masked descendant) and which of the resolved targets a
-/// shallower cover will swallow (they are re-created as empty dirs
-/// afterwards, so a symlinked top-level like `/srv` → `/var/srv`
-/// resolves to an empty dir instead of dangling).
+/// The profile's explicit binds (step 6b): `ro_binds` and
+/// `rw_binds` become entries of the new root. The source is the
+/// host path, canonicalized (a bind's *source* is resolved with
+/// `LOOKUP_FOLLOW` — `do_loopback`'s `kern_path` — so a layout
+/// that links the path stays link-independent); the target is the
+/// same string as a **new-root** path, created at bind time —
+/// after every tree bind — so a target under the home lands in
+/// the private state tree, one under a content tree lands in that
+/// tree (a no-op self-bind when the content already comes across
+/// the parent tree's bind), and one outside every carried tree is
+/// a fresh new-root dir: a *real* bind into the whitelist. The
+/// host is never written to: the created dirs live on the new
+/// root's tmpfs, not in the host tree.
 ///
-/// A raw path that is a protected path (the app's home or a bind
-/// target) is never masked, and a raw path that has a protected
-/// path beneath it is demoted ([demote]) — a whole-tree cover would
-/// hide the target.
-fn mask_plan(
-    raw: &[String],
-    protected: &[PathBuf],
-    rebuilt: &[&str],
-) -> Result<MaskPlan> {
-    let mut covered = Vec::with_capacity(raw.len());
-    let mut cover = Vec::new();
-    for m in raw {
-        let t =
-            std::fs::canonicalize(m).with_context(|| format!("resolving mask path {m}"))?;
-        covered.push(t.clone());
-        if protected.iter().any(|p| *p == t) {
-            continue;
-        }
-        if protected.iter().any(|p| p.starts_with(&t)) {
-            let mut visited = HashSet::new();
-            visited.insert(t.clone());
-            demote(&t, protected, rebuilt, &mut visited, &mut cover)?;
-        } else {
-            cover.push(t);
-        }
-    }
-    cover.sort_by(|a, b| {
-        b.components()
-            .count()
-            .cmp(&a.components().count())
-            .then_with(|| a.cmp(b))
-    });
-    cover.dedup();
-    let mut recreate: Vec<PathBuf> = covered
-        .iter()
-        .filter(|t| cover.iter().any(|c| **t != *c && t.starts_with(c)))
-        .cloned()
-        .collect();
-    recreate.sort();
-    recreate.dedup();
-    Ok(MaskPlan { cover, recreate })
-}
-
-/// The actions of the step-8 mask.
-#[derive(Debug, PartialEq)]
-struct MaskPlan {
-    /// Fresh empty tmpfs over the path itself; deepest first.
-    cover: Vec<PathBuf>,
-    /// Resolved targets a shallower cover swallows: re-created as
-    /// empty dirs after the covers.
-    recreate: Vec<PathBuf>,
-}
-
-fn mask_paths(home: &str, prof: &crate::profile::Profile) -> Result<()> {
-    // 8) Masks: empty tmpfs over the paths the app must not see
-    //    (§3.3: `/root`, `/home/*` except ours, `/boot`, `/var`,
-    //    `/srv`, `/media`, `/mnt`, `/opt/*` except the app's own
-    //    dir, plus the profile's). Listing a default dir that
-    //    fails with anything other than "not found" (e.g. a denial
-    //    from a stale SELinux module) is a hard error — otherwise
-    //    the other users' home masks would silently drop out of
-    //    the set (the silent-degradation class of LESSONS #35).
-    let mut raw: Vec<String> = vec![
-        "/root".into(),
-        "/boot".into(),
-        "/var".into(),
-        "/srv".into(),
-        "/media".into(),
-        "/mnt".into(),
-    ];
-    match std::fs::read_dir("/home") {
-        Ok(rd) => {
-            for e in rd.flatten() {
-                let p = e.path();
-                if p != Path::new(&home) {
-                    raw.push(p.to_string_lossy().into_owned());
-                }
-            }
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => bail!("listing /home for the mask set: {e}"),
-    }
-    match std::fs::read_dir("/opt") {
-        Ok(rd) => {
-            for e in rd.flatten() {
-                let s = e.path().to_string_lossy().into_owned();
-                if !prof.ro_binds.iter().any(|a| a == &s) {
-                    raw.push(s);
-                }
-            }
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => bail!("listing /opt for the mask set: {e}"),
-    }
-    raw.extend(prof.mask.iter().cloned());
-
-    // The protected set: the app's home (always) and the XDG /
-    // `rw_bind` targets outside the home that exist (the XDG dirs
-    // under the home are protected by the home entry itself — the
-    // demotion never recurses into a protected branch).
-    let canon = |p: &str| -> PathBuf {
-        std::fs::canonicalize(p).unwrap_or_else(|_| Path::new(p).to_path_buf())
+/// A missing path is skipped here (a plain bind source does not
+/// need to exist); the capability set (policy.rs) makes it a
+/// hard error for the grant, as before.
+fn bind_profile(root: &str, prof: &crate::profile::Profile) -> Result<()> {
+    let canon = |p: &str| -> String {
+        std::fs::canonicalize(p)
+            .unwrap_or_else(|_| Path::new(p).to_path_buf())
+            .to_string_lossy()
+            .into_owned()
     };
-    let mut protected: Vec<PathBuf> = vec![canon(home)];
-    for b in home_xdg_targets(home) {
-        if !b.under_home && Path::new(&b.target).is_dir() {
-            protected.push(canon(&b.target));
+    for (kind, list) in [("ro-bind", &prof.ro_binds), ("rw-bind", &prof.rw_binds)] {
+        for d in list {
+            if !Path::new(d).is_dir() {
+                continue;
+            }
+            let tgt = format!("{root}{d}");
+            std::fs::create_dir_all(&tgt)
+                .with_context(|| format!("creating the {kind} target {tgt}"))?;
+            mount(&canon(d), &tgt, "none", libc::MS_BIND, "")
+                .with_context(|| format!("binding the {kind} {d} into the new root"))?;
         }
-    }
-    for d in &prof.rw_binds {
-        if Path::new(d).is_dir() {
-            protected.push(canon(d));
-        }
-    }
-    protected.sort();
-    protected.dedup();
-
-    let plan = mask_plan(&raw, &protected, &REBUILT)?;
-    for m in &plan.cover {
-        mount(
-            "none",
-            m.to_str()
-                .ok_or_else(|| anyhow::anyhow!("non-UTF-8 mask path {m:?}"))?,
-            "tmpfs",
-            0,
-            "mode=755",
-        )?;
-    }
-    // A resolved target a shallower cover swallows: re-create it
-    // under the cover as an empty dir — a symlinked `/srv` →
-    // `/var/srv` then resolves to an empty dir (the non-symlinked
-    // look) instead of dangling into the fresh tmpfs.
-    for m in &plan.recreate {
-        std::fs::create_dir_all(m)
-            .with_context(|| format!("re-creating {} under its cover", m.display()))?;
     }
     Ok(())
+}
+
+/// Whether `/opt` becomes an **independent bind** of the new root
+/// (its content is not reached through any other tree's bind),
+/// for the conditional `/opt` Read grant in the capability set
+/// (policy.rs). The check is pure and runs in both views — S
+/// (the host's `/opt`) and B (the new root's `/opt`, after the
+/// swap) — and they agree by construction: [host_trees] re-
+/// creates exactly the links whose target stays inside the new
+/// root, so a symlink in one view means "re-created in-root
+/// link" (not an independent bind) in both, a real dir means
+/// "bind" in both, and absence means "no entry" in both.
+pub(crate) fn opt_is_bind() -> bool {
+    let Ok(meta) = std::fs::symlink_metadata("/opt") else {
+        return false; // no /opt: no entry in the new root, no grant
+    };
+    if !meta.file_type().is_symlink() {
+        return true;
+    }
+    let Ok(target) = std::fs::read_link("/opt") else {
+        return false;
+    };
+    let target = target.to_string_lossy();
+    let abs = if target.starts_with('/') {
+        target.into_owned()
+    } else {
+        format!("/{target}")
+    };
+    let first = abs.split('/').nth(1).unwrap_or_default();
+    !CARRIED.contains(&first)
 }
 
 /// B's part of the filesystem setup: a **fresh** procfs. It must be
 /// mounted by B itself — the member of the new pid ns — so the view
 /// is namespaced (the app is PID 1 and does not see the host's
-/// process tree). The ro-bind of the host's `/proc` is already in
-/// place from step 2 of [build_rootfs]; this overlays it.
+/// process tree). The build left `/proc` as a plain skeleton dir in
+/// the new root; this mounts the namespaced procfs over it (the
+/// rootless-container pattern).
 pub(crate) fn mount_namespaced() -> Result<()> {
     mount(
         "proc",
@@ -1137,44 +1207,112 @@ mod tests {
         }
     }
 
-    /// The fstype of a host mount (from the test process's view).
-    fn host_fstype(mountpoint: &str) -> String {
-        std::fs::read_to_string("/proc/mounts")
+    /// The fstype of the host mount **containing** the path: the
+    /// longest `/proc/mounts` mount point that is a prefix of it.
+    /// (The exact-match variant answered only for mount roots — on
+    /// a single-root box every tree lives on the root mount, and
+    /// that is the one a subpath bind carries across.)
+    fn host_fstype_of(path: &str) -> String {
+        let mut best: Option<(usize, String)> = None;
+        for l in std::fs::read_to_string("/proc/mounts")
             .unwrap_or_default()
             .lines()
-            .find(|l| l.split_whitespace().nth(1) == Some(mountpoint))
-            .map(|l| l.split_whitespace().nth(2).unwrap_or_default().to_string())
+        {
+            let p = l.split_whitespace().collect::<Vec<_>>();
+            if p.len() < 3 {
+                continue;
+            }
+            let mp = p[1];
+            // The root mount's prefix is "/" itself (a naive
+            // `{mp}/` would read "//", which no path starts with).
+            let prefix = if mp == "/" { "/".to_string() } else { format!("{mp}/") };
+            // Keep only the *longest* matching mount point: a
+            // tree under its own mount is carried by that
+            // mount's fstype, not the containing one.
+            if (path == mp || path.starts_with(&prefix))
+                && best.as_ref().is_none_or(|(n, _)| mp.len() > *n)
+            {
+                best = Some((mp.len(), p[2].to_string()));
+            }
+        }
+        best.map(|(_, fs)| fs)
             .unwrap_or_default()
     }
 
-    /// 3.4: the assembled rootfs as the app sees it — the mount table
-    /// matches the §3.3 reference, the root is read-only, `/dev`
-    /// nodes are openable, the host Wayland socket is absent, and the
+    /// The host-side shape of a top-level tree: exists, and the
+    /// link string if it is a symlink. The build resolves every
+    /// path against this same host root, so this is exactly what
+    /// the build will see.
+    fn host_tree(name: &str) -> (bool, Option<String>) {
+        let p = format!("/{name}");
+        match std::fs::symlink_metadata(&p) {
+            Err(_) => (false, None),
+            Ok(m) if m.file_type().is_symlink() => (
+                true,
+                Some(
+                    std::fs::read_link(&p)
+                        .ok()
+                        .map(|t| t.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                ),
+            ),
+            Ok(_) => (true, None),
+        }
+    }
+
+    /// The build's lstat rule applied to a link string: the target
+    /// stays inside the new root (its first path component is a
+    /// carried name) — the link is re-created, not bound.
+    fn in_carried(link: &str) -> bool {
+        let abs = if link.starts_with('/') {
+            link.to_string()
+        } else {
+            format!("/{link}")
+        };
+        let first = abs.split('/').nth(1).unwrap_or_default();
+        super::CARRIED.contains(&first)
+    }
+
+    /// 8.11: the whitelist root, as the app sees it — `/` is a
+    /// fresh tmpfs carrying only the explicit binds; the host
+    /// trees come across as their mirror (the lstat rule of
+    /// [super::host_trees]); the uncarried trees are **absent**
+    /// (the isolation the masks used to provide — stronger than
+    /// the old empty tmpfs: nothing there at all); the `/dev`
+    /// nodes open, the host Wayland socket is gone, and the
     /// namespaced views (pid 1, own cgroup, real uid) are right.
     #[test]
-    fn the_rootfs_matches_the_reference() {
-        // The default mask targets, canonicalized on the host: a
-        // symlinked mask path (a `/srv` → `/var/srv` layout) is
-        // masked at the directory it points to (see `mask_paths`),
-        // so the expected mount point is the canonical path.
-        let mask_targets: Vec<String> = ["/root", "/boot", "/var", "/srv", "/media", "/mnt"]
-            .iter()
-            .map(|p| {
-                std::fs::canonicalize(p)
-                    .unwrap_or_else(|_| Path::new(p).to_path_buf())
-                    .to_string_lossy()
-                    .into_owned()
-            })
-            .collect();
-        let mask_list = mask_targets.join(" ");
+    fn the_rootfs_is_a_whitelist() {
+        // The expectations are computed here, from the host's
+        // layout: the build resolves every path against the same
+        // host root this test process sees.
         let script = r#"
-            for m in / /dev /dev/pts /proc /sys /sys/devices /sys/class /run /tmp @@MASK_TARGETS@@; do
-                # The topmost mount at each point: /proc/mounts lists
-                # the whole stack (bottom first), so take the last line.
-                echo "MNT $m: $(awk -v m="$m" '$2==m{l=$3" "$4} END{print l}' /proc/mounts)"
+            for m in / /usr /etc /opt /bin /lib /lib64 /sbin /var /dev /dev/pts /proc /sys /sys/devices /sys/class /run /tmp; do
+                # The topmost mount at each point; /proc/mounts
+                # lists the whole stack (bottom first), so take
+                # the last line. No line = no mount there.
+                echo "MNT $m: $(awk -v m="$m" '$2==m{l=$3} END{print (l=="" ? "ABSENT" : l)}' /proc/mounts)"
             done
             echo "ROOTMI: $(awk -v m=/ '$5==m{print $1, $6, $8}' /proc/self/mountinfo | tr '\n' ';')"
-            echo "LSROOT: $(ls /)"
+            lks() {
+                if [ -L "$1" ]; then echo "LKS $2: $(readlink "$1")"
+                elif [ -d "$1" ]; then echo "LKS $2: DIR"
+                else echo "LKS $2: ABSENT"
+                fi
+            }
+            lks /usr usr; lks /etc etc; lks /opt opt; lks /bin bin
+            lks /lib lib; lks /lib64 lib64; lks /sbin sbin
+            lks /var/run varrun; lks /home home
+            for d in usr etc opt bin lib lib64 sbin var home; do
+                if [ -d "/$d" ]; then echo "DIRS $d: y"; else echo "DIRS $d: n"; fi
+            done
+            for n in root srv media mnt boot; do
+                if [ -e "/$n" ] || [ -L "/$n" ]; then echo "ABSENT $n: PRESENT"
+                else echo "ABSENT $n: ABSENT"
+                fi
+            done
+            echo "HOME_LS: $(ls /home 2>/dev/null | paste -sd, | sed 's/,$//')"
+            echo "VAR_LS: $(ls -A /var 2>/dev/null | paste -sd, | sed 's/,$//')"
             echo "PTMX: $(readlink /dev/ptmx)"
             echo "URAND: $(head -c 4 /dev/urandom 2>&1 | od -An -tx1 | tr -d ' \n' | wc -c)"
             echo "NULL: $(echo ok > /dev/null 2>&1 && echo ok || echo fail)"
@@ -1183,9 +1321,8 @@ mod tests {
             echo "PID1: $(cat /proc/1/comm 2>/dev/null)"
             echo "CGROUP: $(cat /proc/self/cgroup)"
             echo "UID: $(id -u)"
-        "#
-        .replace("@@MASK_TARGETS@@", &mask_list);
-        let (code, out, err) = run_cmd(&["/bin/sh", "-c", &script], &cfg("app", "1", false));
+        "#;
+        let (code, out, err) = run_cmd(&["/bin/sh", "-c", script], &cfg("app", "1", false));
         if !expect_ok(code, &out, &err, "rootfs") {
             return;
         }
@@ -1195,41 +1332,148 @@ mod tests {
                 .unwrap_or_else(|| panic!("missing {k} in output:\n{out}"))
         };
 
-        // The mount table: fstype per target.
-        let expect: Vec<(&str, String)> = vec![
-            ("/", host_fstype("/")),
-            ("/dev", "tmpfs".into()),
-            ("/dev/pts", "devpts".into()),
-            ("/proc", "proc".into()),
-            ("/sys", "tmpfs".into()),
-            ("/sys/devices", "sysfs".into()),
-            ("/sys/class", "sysfs".into()),
-            ("/run", "tmpfs".into()),
-            ("/tmp", "tmpfs".into()),
-        ];
-        for (m, fstype) in &expect {
-            let line = get(&format!("MNT {m}"));
-            let got_fs = line.split_whitespace().next().unwrap_or_default();
+        // The root: a fresh tmpfs, nothing else at /.
+        let line = get("MNT /");
+        assert_eq!(
+            line.split_whitespace().next().unwrap_or_default(),
+            "tmpfs",
+            "the new root must be a fresh tmpfs: {line}\n{out}"
+        );
+
+        // The host trees: each of the seven mirrors its host
+        // shape (the lstat rule) on the host's containing mount.
+        for name in super::HOST_TREES {
+            let (exists, link) = host_tree(name);
+            // MNT: a real dir, or a link out of the carried
+            // names, is a bind of the containing mount; a
+            // re-created in-root link and an absent tree have no
+            // mount.
+            let expect_mnt = match &link {
+                Some(l) if in_carried(l) => "ABSENT".to_string(),
+                Some(l) => {
+                    let abs = if l.starts_with('/') {
+                        l.clone()
+                    } else {
+                        format!("/{l}")
+                    };
+                    let canon = std::fs::canonicalize(&abs)
+                        .unwrap_or_else(|_| Path::new(&abs).to_path_buf());
+                    host_fstype_of(&canon.to_string_lossy())
+                }
+                None => host_fstype_of(&format!("/{name}")),
+            };
+            let line = get(&format!("MNT /{name}"));
+            let got = line.split_whitespace().next().unwrap_or_default();
             assert_eq!(
-                got_fs,
-                fstype.as_str(),
+                got,
+                expect_mnt.as_str(),
+                "wrong fstype at /{name}: {line} (expected {expect_mnt})\n{out}"
+            );
+            // LKS: a re-created in-root link keeps the host's
+            // string; a bind (a real dir, or a link out of the
+            // carried names) is a plain dir; an absent tree is
+            // absent.
+            let expect_lks = match (&exists, &link) {
+                (true, Some(l)) if in_carried(l) => l.clone(),
+                (true, _) => "DIR".to_string(),
+                (false, _) => "ABSENT".to_string(),
+            };
+            assert_eq!(
+                get(&format!("LKS {name}")),
+                expect_lks,
+                "wrong entry shape for /{name}:\n{out}"
+            );
+            // DIRS: a host entry resolves to a dir in the new
+            // root (the bind, or the re-created link into a
+            // carried tree); an absent one stays removed.
+            assert_eq!(
+                get(&format!("DIRS {name}")),
+                if exists { "y" } else { "n" },
+                "wrong presence for /{name}:\n{out}"
+            );
+        }
+
+        // /var/run: the build mirrors the host's entry (the same
+        // link string, or a plain dir).
+        let host_varrun_link = match std::fs::symlink_metadata("/var/run") {
+            Ok(m) if m.file_type().is_symlink() => Some(
+                std::fs::read_link("/var/run")
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+            _ => None,
+        };
+        assert_eq!(
+            get("LKS varrun"),
+            host_varrun_link.as_deref().unwrap_or("DIR"),
+            "wrong /var/run shape:\n{out}"
+        );
+        // /home: a plain dir in the new root (never a mount, never
+        // a link — the host's `/home` link is only followed by the
+        // carry, on the host side) holding exactly the app's user.
+        assert_eq!(get("LKS home"), "DIR", "wrong /home shape:\n{out}");
+        assert_eq!(
+            get("DIRS home"),
+            "y",
+            "/home must exist in the new root:\n{out}"
+        );
+        let home = std::env::var("HOME").unwrap_or_default();
+        let expect_users = if home.starts_with("/home/") {
+            home.rsplit('/').next().unwrap_or_default().to_string()
+        } else {
+            String::new()
+        };
+        assert_eq!(
+            get("HOME_LS"),
+            expect_users,
+            "/home must hold exactly the app's user:\n{out}"
+        );
+        // /var: an empty skeleton dir — no mount, only `run`.
+        assert_eq!(
+            get("MNT /var"),
+            "ABSENT",
+            "no content mount at /var:\n{out}"
+        );
+        assert_eq!(get("DIRS var"), "y", "/var must exist in the new root:\n{out}");
+        assert_eq!(get("VAR_LS"), "run", "/var must hold only run:\n{out}");
+        // The uncarried trees are **absent** (the isolation the
+        // masks used to provide): a tree never mounted is simply
+        // gone, whether or not it exists on the host.
+        for n in ["root", "srv", "media", "mnt", "boot"] {
+            assert_eq!(
+                get(&format!("ABSENT {n}")),
+                "ABSENT",
+                "/{n} must be absent in the new root:\n{out}"
+            );
+        }
+        // The volatile trees: fresh instances; the carried sysfs
+        // subtrees come across from the scratch carry.
+        let expect: Vec<(&str, &str)> = vec![
+            ("/dev", "tmpfs"),
+            ("/dev/pts", "devpts"),
+            ("/proc", "proc"),
+            ("/sys", "tmpfs"),
+            ("/sys/devices", "sysfs"),
+            ("/sys/class", "sysfs"),
+            ("/run", "tmpfs"),
+            ("/tmp", "tmpfs"),
+        ];
+        for (m, fstype) in expect {
+            let line = get(&format!("MNT {m}"));
+            let got = line.split_whitespace().next().unwrap_or_default();
+            assert_eq!(
+                got,
+                fstype,
                 "wrong fstype at {m}: {line} (expected {fstype})\n{out}"
             );
         }
-        // The masks: empty tmpfs at the canonical targets.
-        for m in &mask_targets {
-            let line = get(&format!("MNT {m}"));
-            let got_fs = line.split_whitespace().next().unwrap_or_default();
-            assert_eq!(
-                got_fs, "tmpfs",
-                "wrong fstype at masked {m}: {line} (expected tmpfs)\n{out}"
-            );
-        }
-        // NOTE: the host-tree binds are not read-only (decision #21 —
-        // unattainable on 7.2.11 for foreign superblocks); the
-        // read-only *semantics* for the app come from its real uid
-        // plus the nono policy (Phase 4), which is verified there.
-        // The fresh devpts instance is reachable through /dev/ptmx.
+        // NOTE: the host-tree binds are not read-only (decision
+        // #21 — unattainable unprivileged for foreign
+        // superblocks); the read-only *semantics* for the app
+        // come from its real uid plus the nono policy (Phase 4),
+        // which is verified there. The fresh devpts instance is
+        // reachable through /dev/ptmx.
         assert_eq!(get("PTMX"), "pts/ptmx");
         // The /dev nodes are openable by the app (the §3.4 item).
         assert_eq!(
@@ -1261,12 +1505,12 @@ mod tests {
             nix::unistd::getuid().as_raw().to_string(),
             "the in-ns uid must be the real uid:\n{out}"
         );
-        // / is not masked away and the app's $HOME is its private
-        // per-app home (decision #43): the write lands in the
-        // per-app state tree on the host ($XDG_STATE_HOME/apse/
-        // <app>/home/), disconnected from the real home. The probe
-        // uses $HOME from the inherited environment; the state tree
-        // is computed here exactly as S computes it (same env).
+        // The app's $HOME is its private per-app home (decision
+        // #43): the write lands in the per-app state tree on the
+        // host ($XDG_STATE_HOME/apse/<app>/home/), disconnected
+        // from the real home. The probe uses $HOME from the
+        // inherited environment; the state tree is computed here
+        // exactly as S computes it (same env).
         let host = std::env::var("HOME").unwrap_or_default();
         let xdg =
             std::env::var("XDG_STATE_HOME").unwrap_or_else(|_| format!("{host}/.local/state"));
@@ -1371,318 +1615,4 @@ mod tests {
         );
     }
 
-    /// The mask plan, planner level — the **rpm-ostree layout**:
-    /// the top-level trees are links into `/var` (`/root` →
-    /// `/var/roothome`, `/home` → `/var/home`, `/srv` →
-    /// `/var/srv`) and the app's home lives under `/var`. The
-    /// `/var` tree must be **demoted**: every child covered
-    /// individually (the `var/run` link into the rebuilt `/run` is
-    /// exempt — the fresh tree is the protection), the protected
-    /// home branch left open, and **nothing** re-created (no
-    /// whole-tree cover swallows anything).
-    #[test]
-    fn mask_plan_demotes_a_tree_holding_a_protected_path() {
-        let tmp = crate::testutil::TmpDir::new("mask-plan-rpm");
-        // Canonicalize the base once: the planner's outputs are
-        // canonical, and a `temp_dir()` that is itself a link
-        // would skew the comparison.
-        let r = std::fs::canonicalize(tmp.path()).unwrap();
-        let p = |s: &str| r.join(s);
-        for d in [
-            "var/home/user",
-            "var/home/other",
-            "var/roothome",
-            "var/srv",
-            "var/log",
-            "var/cache",
-            "var/tmp",
-            "boot",
-            "media",
-            "mnt",
-            "opt/x",
-            "run",
-        ] {
-            std::fs::create_dir_all(p(d)).unwrap();
-        }
-        symlink(p("var/home"), p("home")).unwrap();
-        symlink(p("var/roothome"), p("root")).unwrap();
-        symlink(p("var/srv"), p("srv")).unwrap();
-        symlink(p("run"), p("var/run")).unwrap();
-
-        let raw = ["root", "boot", "var", "srv", "media", "mnt", "home/other", "opt/x"]
-            .iter()
-            .map(|s| p(s).to_string_lossy().into_owned())
-            .collect::<Vec<_>>();
-        let protected = vec![p("var/home/user")];
-        let rebuilt = ["dev", "sys", "run", "tmp"]
-            .iter()
-            .map(|s| p(s).to_string_lossy().into_owned())
-            .collect::<Vec<_>>();
-        let rebuilt: Vec<&str> = rebuilt.iter().map(String::as_str).collect();
-
-        let plan = mask_plan(&raw, &protected, &rebuilt).expect("the plan");
-
-        let expect: Vec<PathBuf> = [
-            "var/roothome",
-            "var/srv",
-            "var/log",
-            "var/cache",
-            "var/tmp",
-            "var/home/other",
-            "boot",
-            "media",
-            "mnt",
-            "opt/x",
-        ]
-        .iter()
-        .map(|s| p(s))
-        .collect();
-        for e in &expect {
-            assert!(
-                plan.cover.contains(e),
-                "{e:?} must be covered:\n{plan:?}"
-            );
-        }
-        assert_eq!(
-            plan.cover.len(),
-            expect.len(),
-            "exactly the expected set, nothing more:\n{plan:?}"
-        );
-        // Deepest first: the two-level-below cover lands before the
-        // shallower ones (a later ancestor cover may only cover an
-        // already-masked descendant).
-        let deep = plan
-            .cover
-            .iter()
-            .position(|c| c == &p("var/home/other"))
-            .unwrap();
-        let shallow = plan
-            .cover
-            .iter()
-            .position(|c| c == &p("var/roothome"))
-            .unwrap();
-        assert!(
-            deep < shallow,
-            "covers must land deepest first:\n{plan:?}"
-        );
-        for kept in ["var", "var/home", "var/home/user", "var/run", "run"] {
-            assert!(
-                !plan.cover.contains(&p(kept)),
-                "{kept} must stay open:\n{plan:?}"
-            );
-        }
-        assert!(
-            plan.recreate.is_empty(),
-            "nothing is swallowed (no whole-tree cover):\n{plan:?}"
-        );
-    }
-
-    /// The mask plan, planner level — a plain layout with **only
-    /// `/srv`** symlinked into `/var`: `/var` gets the whole-tree
-    /// cover, the link's target is covered first (deepest first),
-    /// and is re-created as an empty dir under the cover — the
-    /// non-symlinked look instead of a dangling link.
-    #[test]
-    fn mask_plan_covers_and_recreates_a_linked_target() {
-        let tmp = crate::testutil::TmpDir::new("mask-plan-srv");
-        let r = std::fs::canonicalize(tmp.path()).unwrap();
-        let p = |s: &str| r.join(s);
-        for d in ["var/srv", "var/log", "home/user"] {
-            std::fs::create_dir_all(p(d)).unwrap();
-        }
-        symlink(p("var/srv"), p("srv")).unwrap();
-
-        let raw = ["var", "srv"]
-            .iter()
-            .map(|s| p(s).to_string_lossy().into_owned())
-            .collect::<Vec<_>>();
-        let protected = vec![p("home/user")];
-        let rebuilt = ["dev", "sys", "run", "tmp"]
-            .iter()
-            .map(|s| p(s).to_string_lossy().into_owned())
-            .collect::<Vec<_>>();
-        let rebuilt: Vec<&str> = rebuilt.iter().map(String::as_str).collect();
-
-        let plan = mask_plan(&raw, &protected, &rebuilt).expect("the plan");
-        assert_eq!(
-            plan.cover,
-            vec![p("var/srv"), p("var")],
-            "the target is covered before its ancestor (deepest first)"
-        );
-        assert_eq!(
-            plan.recreate,
-            vec![p("var/srv")],
-            "the swallowed target is re-created under the cover"
-        );
-    }
-
-    /// Step 8, the demotion, live: a mask path that is an
-    /// **ancestor of the app's home** — here `/home` itself, masked
-    /// via the profile's `mask` list (on the layout the demotion is
-    /// actually needed for, rpm-ostree, the app's home sits under
-    /// `/var` and the default `/var` mask takes this path) — is not
-    /// covered wholesale: each child is covered on its own, the home
-    /// branch stays open with the private-home bind on top, the
-    /// write lands in the per-app state tree, and the other users'
-    /// homes are masked (and unwritable).
-    #[test]
-    fn masking_an_ancestor_of_the_home_is_demoted() {
-        let home = std::env::var("HOME").unwrap_or_default();
-
-        let mut prof = crate::profile::Profile::adhoc();
-        prof.mask = vec!["/home".to_string()];
-        let config = SandboxConfig {
-            app_id: "demote".to_string(),
-            instance_id: "1".to_string(),
-            network: NetworkMode::Shared,
-            profile: prof,
-            gpu: false,
-            wayland: None,
-            debug: false,
-        };
-
-        // The probe reports every `/home` child by its **canonical**
-        // path (`readlink -f`), so a symlinked child is judged where
-        // it points.
-        let script = format!(
-            r#"
-echo "HOME: $(awk -v m='/home' '$2==m{{l=$3}} END{{print l}}' /proc/mounts)"
-for d in /home/*; do
-  t=$(readlink -f "$d")
-  fs=$(awk -v m="$t" '$2==m{{l=$3}} END{{print l}}' /proc/mounts)
-  [ -z "$fs" ] && fs=base
-  echo "CH $t: $fs"
-done
-echo "HM: $(touch "$HOME/hm-probe" && echo ok || echo fail)"
-for d in /home/*; do
-  [ "$d" = "{home}" ] && continue
-  echo "OTH $d: $(touch "$d/o-probe" 2>/dev/null && echo ok || echo fail)"
-done
-"#
-        );
-        let (code, out, err) = run_cmd(&["/bin/sh", "-c", &script], &config);
-        if !expect_ok(code, &out, &err, "mask demote") {
-            return;
-        }
-        let get = |k: &str| -> String {
-            out.lines()
-                .find_map(|l| l.strip_prefix(&format!("{k}: ")).map(str::to_owned))
-                .unwrap_or_else(|| panic!("missing {k} in output:\n{out}"))
-        };
-        // The demoted tree itself is not covered (a whole-tree cover
-        // would hide the home).
-        let home_fs = get("HOME");
-        assert_ne!(
-            home_fs, "tmpfs",
-            "/home must not be a whole-tree tmpfs (it holds the private home):\n{out}"
-        );
-        for line in out.lines().filter(|l| l.starts_with("CH ")) {
-            let (t, fs) = line
-                .split_once(": ")
-                .unwrap_or_else(|| panic!("malformed CH line: {line}"));
-            let t = t.strip_prefix("CH ").unwrap();
-            let t = Path::new(t);
-            if t == home.as_str() {
-                // The private-home bind target: its fstype is the
-                // state tree's (never the masked tmpfs) and it must
-                // stay open.
-                assert_ne!(
-                    fs, "tmpfs",
-                    "the home bind target must stay open:\n{line}\n{out}"
-                );
-            } else if REBUILT.iter().any(|r| t == *r || t.starts_with(r)) {
-                // A child into a rebuilt tree: the build's fresh
-                // version of the tree is the protection (no
-                // child-level cover; the mount line may be the
-                // fresh tree's or absent at the child's own path).
-                assert!(
-                    fs == "base" || fs == "tmpfs",
-                    "rebuilt-tree child: {line}\n{out}"
-                );
-            } else {
-                assert_eq!(
-                    fs, "tmpfs",
-                    "every other /home child must be covered:\n{line}\n{out}"
-                );
-            }
-        }
-        assert_eq!(
-            get("HM"), "ok",
-            "the private home must be writable:\n{out}"
-        );
-        for line in out.lines().filter(|l| l.starts_with("OTH ")) {
-            let (_, w) = line
-                .split_once(": ")
-                .unwrap_or_else(|| panic!("malformed OTH line: {line}"));
-            assert_eq!(
-                w, "fail",
-                "another user's home must be masked (unwritable):\n{line}\n{out}"
-            );
-        }
-        // The home write lands in the per-app state tree.
-        let xdg =
-            std::env::var("XDG_STATE_HOME").unwrap_or_else(|_| format!("{home}/.local/state"));
-        let _ = std::fs::remove_file(&format!("{xdg}/apse/demote/home/hm-probe"));
-    }
-
-    /// Step 8, the re-creation, live — a layout with **`/srv`
-    /// symlinked into `/var`** (hosts that put `/srv` on a `/var`
-    /// partition; the rpm-ostree layout): `/var` gets the
-    /// whole-tree cover, the target is covered first and re-created
-    /// as an empty dir under it, so `/srv` resolves to an empty dir
-    /// — the non-symlinked look — instead of dangling into the
-    /// fresh tmpfs (the v0.1.0 field failure: the mount on the
-    /// link's target failed with ENOENT once the ancestor was
-    /// covered).
-    ///
-    /// Gated: `/srv` must already be a symlink to `/var/srv`
-    /// (converting the root-owned dir needs root — set it up on the
-    /// dev machine before running this test). On a plain layout the
-    /// planner-level test covers the same code.
-    #[test]
-    fn a_symlinked_srv_stays_an_empty_dir_under_the_var_cover() {
-        let gated = std::fs::read_link("/srv")
-            .ok()
-            .is_some_and(|t| t == Path::new("/var/srv"));
-        if !gated {
-            eprintln!(
-                "skipping: /srv is not a symlink to /var/srv \
-                 (convert it on this machine to run the test)"
-            );
-            return;
-        }
-        let script = r#"
-echo "VAR: $(awk -v m='/var' '$2==m{l=$3} END{print l}' /proc/mounts)"
-echo "VARSRV: $(awk -v m='/var/srv' '$2==m{l=$3} END{print l}' /proc/mounts)"
-echo "SRVD: $([ -d /srv ] && echo yes || echo no)"
-echo "SRVE: $(ls -A /srv | wc -l)"
-"#;
-        let (code, out, err) = run_cmd(&["/bin/sh", "-c", &script], &cfg("srv", "1", false));
-        if !expect_ok(code, &out, &err, "srv re-create") {
-            return;
-        }
-        let get = |k: &str| -> String {
-            out.lines()
-                .find_map(|l| l.strip_prefix(&format!("{k}: ")).map(str::to_owned))
-                .unwrap_or_else(|| panic!("missing {k} in output:\n{out}"))
-        };
-        assert_eq!(
-            get("VAR"), "tmpfs",
-            "/var must be covered wholesale (no bind target beneath it here):\n{out}"
-        );
-        // The covered target keeps its /proc/mounts line (a hidden
-        // mount: the fresh /var tmpfs covers it).
-        assert_eq!(
-            get("VARSRV"), "tmpfs",
-            "the target must be covered before the ancestor:\n{out}"
-        );
-        assert_eq!(
-            get("SRVD"), "yes",
-            "/srv must resolve to a dir, not dangle:\n{out}"
-        );
-        assert_eq!(
-            get("SRVE"), "0",
-            "/srv must be empty (the re-created dir under the cover):\n{out}"
-        );
-    }
 }
