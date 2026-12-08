@@ -7,11 +7,14 @@
 //! * **identity** — non-root uid (locked: `setuid(0)` fails), the
 //!   single-extent `uid_map`, PID 1 of its own pid namespace, the
 //!   cgroup-namespace root `0::/`, the `apse-<app>-<instance>` hostname;
-//! * **the rebuilt rootfs** — fresh `/dev` (only the standard nodes),
-//!   fresh `/sys` (`/sys/fs` empty), fresh `/run` (only the
-//!   per-instance tree), fresh `/tmp`, a namespaced `/proc`; the
-//!   app's `$HOME` is a private per-app tree disconnected from the
-//!   real home (decision #43);
+//! * **the whitelist rootfs** — a fresh tmpfs root carrying only
+//!   the explicit binds (decision #54): the host's content trees
+//!   arrive as their own mounts, the uncarried trees (`/root`,
+//!   `/srv`, `/media`, `/mnt`, `/boot`) are simply absent, fresh
+//!   `/dev` (only the standard nodes), fresh `/sys` (`/sys/fs`
+//!   empty), fresh `/run` (only the per-instance tree), fresh
+//!   `/tmp`, a namespaced `/proc`; the app's `$HOME` is a private
+//!   per-app tree disconnected from the real home (decision #43);
 //! * **the Landlock floor** — writes denied outside the granted
 //!   subtrees (the ungranted `/run/user/<uid>` root) and allowed
 //!   inside them (the instance dir, `/tmp`, the private `$HOME`,
@@ -22,9 +25,10 @@
 //!   denies `bind`/`connect` (even on loopback) and its netns
 //!   holds only loopback;
 //! * **the per-instance `/etc` (task 8.10)** — the generated
-//!   `hosts`/`hostname` (bound over the self-bind `/etc`) carry the
-//!   sandbox's own name (`/etc/hostname` matches the UTS hostname,
-//!   the name resolves to loopback from the `hosts` line), read-only;
+//!   `hosts`/`hostname` (bound over the new root's `/etc` tree)
+//!   carry the sandbox's own name (`/etc/hostname` matches the UTS
+//!   hostname, the name resolves to loopback from the `hosts`
+//!   line), read-only;
 //! * **the tagged Wayland socket** — the app sees only the tagged
 //!   socket (`WAYLAND_DISPLAY` points at it; the only other entry
 //!   in the instance dir is the `etc` dir, task 8.10) and
@@ -46,7 +50,7 @@
 //! `unshare` or the setgroups write it denied (Ubuntu's AppArmor
 //! case; see `.github/workflows/ci.yml`).
 //!
-//! The *why* — the S→A→B pipeline, the rebuilt rootfs, the
+//! The *why* — the S→A→B pipeline, the whitelist rootfs, the
 //! Landlock + seccomp floor, the signal/lifecycle behaviour —
 //! lives in `README.md` (Architecture, What the sandboxed app
 //! sees, Threat model) and the decision log in `PLAN.md` (Phase
@@ -158,6 +162,27 @@ def fstype(mp):
 for k, mp in [("MT_DEV","/dev"),("MT_DEVSHM","/dev/shm"),("MT_SYS","/sys"),
               ("MT_RUN","/run"),("MT_TMP","/tmp"),("MT_PROC","/proc")]:
     print(k + "=" + fstype(mp))
+# 8.11: the whitelist root. The content trees arrive as their own
+# binds (their host's containing fstype) or as re-created in-root
+# links (no mount of their own: fstype ABSENT); the uncarried
+# trees are simply gone.
+for k, mp in [("MT_USR", "/usr"), ("MT_ETC", "/etc"), ("MT_OPT", "/opt"),
+              ("MT_BIN", "/bin"), ("MT_LIB", "/lib"),
+              ("MT_LIB64", "/lib64"), ("MT_SBIN", "/sbin")]:
+    print(k + "=" + fstype(mp))
+def lks(p, name):
+    if os.path.islink(p):
+        print(name + "=" + os.readlink(p))
+    elif os.path.isdir(p):
+        print(name + "=DIR")
+    else:
+        print(name + "=ABSENT")
+for n in ["usr", "etc", "opt", "bin", "lib", "lib64", "sbin"]:
+    lks("/" + n, "LKS_" + n.upper())
+lks("/var/run", "LKS_VARRUN")
+for n in ["root", "srv", "media", "mnt", "boot"]:
+    print("ABSENT_" + n.upper() + "=" +
+          ("ABSENT" if not os.path.lexists("/" + n) else "PRESENT"))
 print("DEV_NODES=" + "|".join(sorted(os.path.basename(x) for x in glob.glob("/dev/*"))))
 print("SYS_FS=" + "|".join(sorted(os.listdir("/sys/fs"))))
 print("SYS_NET=" + "|" .join(sorted(os.listdir("/sys/class/net"))))
@@ -447,6 +472,48 @@ fn kv<'a>(out: &'a str, key: &str) -> Option<&'a str> {
     })
 }
 
+/// The fstype of the host mount **containing** the path: the
+/// longest `/proc/mounts` mount point that is a prefix of it (the
+/// root's prefix is `/` itself, not `//`). A subpath bind carries
+/// that superblock, so the in-sandbox mount of a bound tree has
+/// this fstype.
+fn host_containing_fstype(path: &str) -> String {
+    let mut best: Option<(usize, String)> = None;
+    for l in std::fs::read_to_string("/proc/mounts")
+        .unwrap_or_default()
+        .lines()
+    {
+        let p = l.split_whitespace().collect::<Vec<_>>();
+        if p.len() < 3 {
+            continue;
+        }
+        let m = p[1];
+        let prefix = if m == "/" { "/".to_string() } else { format!("{m}/") };
+        if (m == "/" || path == m || path.starts_with(&prefix))
+            && best.as_ref().is_none_or(|(n, _)| m.len() > *n)
+        {
+            best = Some((m.len(), p[2].to_string()));
+        }
+    }
+    best.map(|(_, fs)| fs)
+        .unwrap_or_default()
+}
+
+/// The host-side shape of a path: the link string (a symlink),
+/// `"DIR"` (a real dir), or `"ABSENT"`. The whitelist build
+/// resolves every path against this same host root, so this is
+/// exactly what the build sees.
+fn host_shape(p: &str) -> String {
+    match std::fs::symlink_metadata(p) {
+        Err(_) => "ABSENT".into(),
+        Ok(m) if m.file_type().is_symlink() => std::fs::read_link(p)
+            .ok()
+            .map(|t| t.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        Ok(_) => "DIR".into(),
+    }
+}
+
 #[test]
 fn identity_is_namespaced() {
     let run = expect_ok(run_probe("it-id", &[], &[], IDENTITY), "the identity probe");
@@ -514,7 +581,7 @@ fn identity_is_namespaced() {
 }
 
 #[test]
-fn rootfs_is_rebuilt_not_masked() {
+fn rootfs_is_a_whitelist() {
     // Decision #43: the app's $HOME is its private per-app home,
     // disconnected from the real home. Plant a marker in the real
     // home; the probe must not see it through its $HOME.
@@ -533,7 +600,84 @@ fn rootfs_is_rebuilt_not_masked() {
         assert_eq!(
             kv(&run.out, k),
             Some(want),
-            "{k} is not the fresh filesystem (the rebuilt rootfs):\n{}",
+            "{k} is not the fresh filesystem (the whitelist rootfs):\n{}",
+            run.out
+        );
+    }
+    // 8.11: the host trees the whitelist carries. Each is either a
+    // bind (its own mount: the host's *containing* fstype — the
+    // build binds subpaths of /, never the self-bind) or a
+    // re-created in-root link (no mount of its own; the host's
+    // string kept). The expectation is computed here from the
+    // host's layout — the build resolves against the same host
+    // root.
+    for name in ["usr", "etc", "opt", "bin", "lib", "lib64", "sbin"] {
+        let p = format!("/{name}");
+        let got_mnt = kv(&run.out, &format!("MT_{}", name.to_uppercase())).unwrap_or_default();
+        let got_lks = kv(&run.out, &format!("LKS_{}", name.to_uppercase())).unwrap_or_default();
+        match std::fs::symlink_metadata(&p) {
+            Err(_) => {
+                assert_eq!(
+                    (got_mnt, got_lks),
+                    ("ABSENT", "ABSENT"),
+                    "{p} is absent on the host: no entry in the whitelist root:\n{}",
+                    run.out
+                );
+            }
+            Ok(m) if m.file_type().is_symlink() => {
+                let link = host_shape(&p);
+                let abs = if link.starts_with('/') {
+                    link.clone()
+                } else {
+                    format!("/{link}")
+                };
+                let canon =
+                    std::fs::canonicalize(&abs).unwrap_or_else(|_| Path::new(&abs).to_path_buf());
+                let bound = host_containing_fstype(&canon.to_string_lossy());
+                assert!(
+                    got_lks == link || got_lks == "DIR",
+                    "wrong entry shape for {p} (the host has the link {link}):\n{}",
+                    run.out
+                );
+                assert!(
+                    got_mnt == "ABSENT" || got_mnt == bound,
+                    "wrong mount at {p} (a re-created link has none; a bound target carries {bound}):\n{}",
+                    run.out
+                );
+            }
+            Ok(_) => {
+                let bound = host_containing_fstype(&p);
+                assert_eq!(
+                    got_lks, "DIR",
+                    "a real host dir must be a dir in the whitelist root:\n{}",
+                    run.out
+                );
+                assert_eq!(
+                    got_mnt, bound,
+                    "the bound tree must carry the host's containing fstype (not a self-bind of /):\n{}",
+                    run.out
+                );
+            }
+        }
+    }
+    // /var/run: the build mirrors the host's entry (the same link
+    // string, or a plain dir; an absent host entry becomes a dir).
+    let host_varrun = host_shape("/var/run");
+    let got_varrun = kv(&run.out, "LKS_VARRUN").unwrap_or_default();
+    assert!(
+        got_varrun == host_varrun || (host_varrun == "ABSENT" && got_varrun == "DIR"),
+        "wrong /var/run shape (the host has {host_varrun}):\n{}",
+        run.out
+    );
+    // The uncarried trees are **absent** — the isolation the
+    // masks used to provide, one step stronger: a tree the
+    // whitelist does not carry has no entry at all (there is
+    // nothing to list), whatever the host has.
+    for n in ["root", "srv", "media", "mnt", "boot"] {
+        assert_eq!(
+            kv(&run.out, &format!("ABSENT_{}", n.to_uppercase())),
+            Some("ABSENT"),
+            "/{n} is visible in the whitelist root:\n{}",
             run.out
         );
     }
