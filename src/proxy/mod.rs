@@ -81,6 +81,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::MutexGuard;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use log::{debug, info, warn};
@@ -276,6 +277,26 @@ const PROBE_STABLE: u32 = 2;
 /// (not per-connection), so a later relay holding the same selection
 /// replaces the entry — an `arm --out` releases the most recent hold.
 pub type ReleaseMap = Arc<Mutex<HashMap<&'static str, Arc<OwnedFd>>>>;
+
+/// Lock the release map, recovering from a poisoned lock (decision #55).
+///
+/// The map is a routing table (selection → the holding relay's poke
+/// end), not an invariant: a stale or missing entry is already handled
+/// end to end — the poke finds no live holder, the arm reply is
+/// `released: false`, and the caller (`apse arm --out`) re-copies and
+/// re-arms. Only a relay thread that already panicked on one of its own
+/// guarded invariants can poison this lock, and losing the whole proxy's
+/// event loop to that is strictly worse than serving from the table as
+/// it stands.
+fn lock_release_map(map: &ReleaseMap) -> MutexGuard<'_, HashMap<&'static str, Arc<OwnedFd>>> {
+    map.lock().unwrap_or_else(|e| {
+        warn!(
+            "release map lock poisoned by a panicking relay thread; \
+             recovering (decision #55) — a stale entry only costs a failed poke"
+        );
+        e.into_inner()
+    })
+}
 
 /// A pending payload-size measurement (Phase 9): a retained duplicate
 /// of an fd that will carry selection payload across this
@@ -755,7 +776,7 @@ impl Relay {
         selection: &str,
     ) {
         if let Some(map) = release_map {
-            let mut m = map.lock().unwrap();
+            let mut m = lock_release_map(map);
             if m.get(selection)
                 .is_some_and(|w| Arc::ptr_eq(w, release_write))
             {
@@ -1139,9 +1160,7 @@ impl<'a> RelayContext<'a> {
                         // new copy replaces the previous entry).
                         self.clipboard.cancel_pending(selection);
                         if let (Some(map), Some(g)) = (self.release_map, self.gate.as_ref()) {
-                            map.lock()
-                                .unwrap()
-                                .insert(selection, g.release_write.clone());
+                            lock_release_map(map).insert(selection, g.release_write.clone());
                         }
                         return true;
                     }
@@ -1640,7 +1659,7 @@ fn handle_arm_request(mut stream: UnixStream, release_map: Option<&ReleaseMap>) 
         None => {
             let m = release_map
                 .as_ref()
-                .map(|m| m.lock().unwrap())
+                .map(|m| lock_release_map(m))
                 .expect("checked by the caller");
             if m.get("clipboard").is_some() {
                 "clipboard"
@@ -1656,7 +1675,7 @@ fn handle_arm_request(mut stream: UnixStream, release_map: Option<&ReleaseMap>) 
     } else {
         let entry = release_map
             .as_ref()
-            .and_then(|m| m.lock().unwrap().get(key).cloned());
+            .and_then(|m| lock_release_map(m).get(key).cloned());
         match entry {
             Some(write) => {
                 let poke = if key == "primary" {
@@ -2026,5 +2045,27 @@ mod tests {
         // ...and a matching identity removes it.
         Relay::clear_release_map_entry(Some(&map), &other_end, "clipboard");
         assert!(!map.lock().unwrap().contains_key("clipboard"));
+    }
+
+    /// Decision #55: a poisoned release-map lock must not take the
+    /// event loop down — the recovery path serves from the table as it
+    /// stands, and a stale entry only costs a failed poke (the caller
+    /// re-copies).
+    #[test]
+    fn relay_release_map_survives_a_poisoned_lock() {
+        let (_gate, my_end) = fresh_gate();
+        let map: ReleaseMap = Arc::new(Mutex::new(HashMap::new()));
+        // Poison it: a thread that panics while holding the lock.
+        let poison_map = Arc::clone(&map);
+        let _ = std::thread::spawn(move || {
+            let _guard = poison_map.lock().unwrap();
+            panic!("simulated relay-thread panic");
+        })
+        .join();
+        // The entry is in the table (written through the recovery path).
+        lock_release_map(&map).insert("clipboard", my_end.clone());
+        // The clear path recovers from the poison and works.
+        Relay::clear_release_map_entry(Some(&map), &my_end, "clipboard");
+        assert!(!lock_release_map(&map).contains_key("clipboard"));
     }
 }
