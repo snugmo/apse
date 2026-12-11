@@ -482,6 +482,37 @@ pub struct RelayConfig {
     pub release_map: Option<ReleaseMap>,
 }
 
+/// The shared state the copy-out gate's hold lifecycle mutates (Phase
+/// 9.4b): the gate itself, the clipboard gate (attribution
+/// re-arm), the audit, the optional broker, the event loop's release
+/// map, and this relay's release-socketpair end. [`Relay::run`] and
+/// the unit tests build one from the same fields, so the hold trio's
+/// two big methods (`expire_held`, `release_held`) drive them without
+/// a full `Relay`. (`clear_release_map_entry` stays a separate
+/// three-argument primitive: it needs only the last two fields, and
+/// two more call sites — the destroy expiry in
+/// [`RelayContext::observe_selection_write`] and the relay-thread
+/// teardown in [`spawn_relay`] — have nothing else to build a context
+/// from.)
+struct HeldCtx<'a> {
+    /// The copy-out gate (Phase 6.5.9): holds the app's
+    /// `set_selection` writes per selection until released or
+    /// expired.
+    gate: &'a mut CopyOutGate,
+    /// The clipboard receive-gate (Phase 3/5): the attribution
+    /// state a release re-arms.
+    clipboard: &'a mut ClipboardGate,
+    /// The audit identity and sink (Phase 9).
+    audit: &'a AuditConfig,
+    /// The optional prompt broker (Phase 4): the expiry's re-notify.
+    broker: Option<&'a BrokerConfig>,
+    /// The event loop's release map (Phase 6.5.9).
+    release_map: Option<&'a ReleaseMap>,
+    /// This relay's release-socketpair end (Phase 6.5.9): the
+    /// identity the release-map entries are guarded on.
+    release_write: &'a Arc<OwnedFd>,
+}
+
 impl Relay {
     /// One connection's relay over its two sockets, configured by the
     /// shared [`RelayConfig`] (moved in; the spawned thread owns it)
@@ -595,24 +626,16 @@ impl Relay {
             // event loop.
             if let Some(gate) = &mut self.gate {
                 let release_write = gate.release_write.clone();
-                Self::expire_held(
+                let mut ctx = HeldCtx {
                     gate,
-                    &mut self.clipboard,
-                    &mut self.audit,
-                    self.broker.as_ref(),
-                    self.release_map.as_ref(),
-                    &release_write,
-                );
-                if gate_ready
-                    && let Err(end) = Self::release_held(
-                        gate,
-                        &self.up,
-                        &mut self.clipboard,
-                        &mut self.audit,
-                        self.release_map.as_ref(),
-                        &release_write,
-                    )
-                {
+                    clipboard: &mut self.clipboard,
+                    audit: &self.audit,
+                    broker: self.broker.as_ref(),
+                    release_map: self.release_map.as_ref(),
+                    release_write: &release_write,
+                };
+                Self::expire_held(&mut ctx);
+                if gate_ready && let Err(end) = Self::release_held(&mut ctx, &self.up) {
                     break end;
                 }
             }
@@ -627,28 +650,21 @@ impl Relay {
     /// fired): audit `gate=expired` and re-notify (the user must see
     /// that the pending copy was dropped, not released). Never
     /// auto-releases.
-    fn expire_held(
-        gate: &mut CopyOutGate,
-        clipboard: &mut ClipboardGate,
-        audit: &mut AuditConfig,
-        broker: Option<&BrokerConfig>,
-        release_map: Option<&ReleaseMap>,
-        release_write: &Arc<OwnedFd>,
-    ) {
-        if !gate.has_pending() {
+    fn expire_held(ctx: &mut HeldCtx) {
+        if !ctx.gate.has_pending() {
             return;
         }
         let now = Instant::now();
         for which in ["clipboard", "primary"] {
-            let slot = gate.slot_mut(which).unwrap();
+            let slot = ctx.gate.slot_mut(which).unwrap();
             let due = slot.as_ref().is_some_and(|h| now >= h.expires_at);
             if due && slot.take().is_some() {
                 debug!(
                     "{which} gate: the held write expired (its {} s TTL elapsed); the app \
                      must re-copy and re-arm",
-                    gate.ttl.as_secs()
+                    ctx.gate.ttl.as_secs()
                 );
-                audit.audit(&AuditRecord {
+                ctx.audit.audit(&AuditRecord {
                     selection: which,
                     action: "set",
                     origin: Some("own"),
@@ -661,8 +677,8 @@ impl Relay {
                 // clipboard gate's attribution was already cancelled
                 // at the hold (see `forward`); an expiry keeps it
                 // cancelled. Drop this relay's release-map entry.
-                Self::clear_release_map_entry(release_map, release_write, which);
-                fire_copy_out_notification(clipboard, broker, which);
+                Self::clear_release_map_entry(ctx.release_map, ctx.release_write, which);
+                fire_copy_out_notification(ctx.clipboard, ctx.broker, which);
             }
         }
     }
@@ -678,17 +694,10 @@ impl Relay {
     /// be re-attributed own). The poke byte names the selection
     /// (`'c'`/`'p'`) or is `'a'` for "the first pending, whichever
     /// that is".
-    fn release_held(
-        gate: &mut CopyOutGate,
-        up: &ProxySocket,
-        clipboard: &mut ClipboardGate,
-        audit: &mut AuditConfig,
-        release_map: Option<&ReleaseMap>,
-        release_write: &Arc<OwnedFd>,
-    ) -> Result<(), RelayEnd> {
+    fn release_held(ctx: &mut HeldCtx, up: &ProxySocket) -> Result<(), RelayEnd> {
         let mut buf = [0u8; 64];
         loop {
-            let n = match rustix::net::recv(&gate.signal, &mut buf, RecvFlags::DONTWAIT) {
+            let n = match rustix::net::recv(&ctx.gate.signal, &mut buf, RecvFlags::DONTWAIT) {
                 Ok((_, n)) => n,
                 // EWOULDBLOCK: nothing more queued — the drain is
                 // complete (the poll told us at least one byte was
@@ -705,7 +714,7 @@ impl Relay {
                     POKE_PRIMARY => "primary",
                     _ => "any",
                 };
-                let released = gate.release(selection, up, audit)?;
+                let released = ctx.gate.release(selection, up, ctx.audit)?;
                 let reply = match released {
                     Some(which) => {
                         // The hold is gone: re-arm the clipboard gate's
@@ -713,8 +722,8 @@ impl Relay {
                         // just-forwarded write is attributed own (the app's
                         // own read-back must keep working under deny), and
                         // drop this relay's release-map entry.
-                        clipboard.rearm_pending(which);
-                        Self::clear_release_map_entry(release_map, release_write, which);
+                        ctx.clipboard.rearm_pending(which);
+                        Self::clear_release_map_entry(ctx.release_map, ctx.release_write, which);
                         // The reply names the released selection, so the
                         // event loop can build the ack even for an `'a'`
                         // poke (it only sent "any", not the name).
@@ -725,7 +734,7 @@ impl Relay {
                     }
                     None => vec![REPLY_NONE],
                 };
-                if let Err(e) = rustix::net::send(&gate.signal, &reply, SendFlags::DONTWAIT) {
+                if let Err(e) = rustix::net::send(&ctx.gate.signal, &reply, SendFlags::DONTWAIT) {
                     warn!("release socketpair: the reply to the {selection} poke was lost: {e}");
                 }
             }
@@ -1900,7 +1909,7 @@ mod tests {
         let raw = b"held set".to_vec();
         gate.held_clipboard = Some(held(raw.clone(), 1, far_future()));
         let mut clipboard = ClipboardGate::new(ClipboardPolicy::Deny);
-        let (mut audit, lines) = recording_audit();
+        let (audit, lines) = recording_audit();
 
         let (a, b) = std::os::unix::net::UnixStream::pair().unwrap();
         let up = ProxySocket::new(a);
@@ -1908,15 +1917,15 @@ mod tests {
         // The event loop's poke: one byte on the release end.
         rustix::net::send(release_write.as_ref(), b"c", SendFlags::DONTWAIT).unwrap();
 
-        Relay::release_held(
-            &mut gate,
-            &up,
-            &mut clipboard,
-            &mut audit,
-            None,
-            &release_write,
-        )
-        .unwrap();
+        let mut ctx = HeldCtx {
+            gate: &mut gate,
+            clipboard: &mut clipboard,
+            audit: &audit,
+            broker: None,
+            release_map: None,
+            release_write: &release_write,
+        };
+        Relay::release_held(&mut ctx, &up).unwrap();
 
         // The held write reached the upstream.
         assert_eq!(drain_socket(&b), raw);
@@ -1940,20 +1949,20 @@ mod tests {
     fn relay_release_held_nothing_pending_replies_zero() {
         let (mut gate, release_write) = fresh_gate();
         let mut clipboard = ClipboardGate::new(ClipboardPolicy::Deny);
-        let (mut audit, _lines) = recording_audit();
+        let (audit, _lines) = recording_audit();
         let (a, _b) = std::os::unix::net::UnixStream::pair().unwrap();
         let up = ProxySocket::new(a);
 
         rustix::net::send(release_write.as_ref(), b"c", SendFlags::DONTWAIT).unwrap();
-        Relay::release_held(
-            &mut gate,
-            &up,
-            &mut clipboard,
-            &mut audit,
-            None,
-            &release_write,
-        )
-        .unwrap();
+        let mut ctx = HeldCtx {
+            gate: &mut gate,
+            clipboard: &mut clipboard,
+            audit: &audit,
+            broker: None,
+            release_map: None,
+            release_write: &release_write,
+        };
+        Relay::release_held(&mut ctx, &up).unwrap();
         let mut reply = [0u8; 1];
         let (n, _) =
             rustix::net::recv(release_write.as_ref(), &mut reply, RecvFlags::DONTWAIT).unwrap();
@@ -1971,21 +1980,22 @@ mod tests {
         gate.held_clipboard = Some(held(b"raw".into(), 1, Instant::now()));
         gate.held_primary = Some(held(b"p".into(), 2, far_future()));
         let mut clipboard = ClipboardGate::new(ClipboardPolicy::Deny);
-        let (mut audit, lines) = recording_audit();
+        let (audit, lines) = recording_audit();
         // A release map whose entry points at this relay.
         let map: ReleaseMap = Arc::new(Mutex::new(HashMap::new()));
         map.lock()
             .unwrap()
             .insert("clipboard", release_write.clone());
 
-        Relay::expire_held(
-            &mut gate,
-            &mut clipboard,
-            &mut audit,
-            None,
-            Some(&map),
-            &release_write,
-        );
+        let mut ctx = HeldCtx {
+            gate: &mut gate,
+            clipboard: &mut clipboard,
+            audit: &audit,
+            broker: None,
+            release_map: Some(&map),
+            release_write: &release_write,
+        };
+        Relay::expire_held(&mut ctx);
 
         assert!(gate.held_clipboard.is_none());
         // The not-yet-due primary slot is left alone.

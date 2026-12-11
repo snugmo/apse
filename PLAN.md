@@ -510,7 +510,7 @@ The clipboard branch built the `--proxy` relay and the host-side broker as its o
 
   **Commit:** `♻️ refactor: the wire protocol moves out of the broker module`
 
-- [ ] 9.4 Thin the relay's message helpers (after 9.2 has shrunk mod.rs)
+- [x] 9.4 Thin the relay's message helpers (after 9.2 has shrunk mod.rs)
 
   The sweep found the borrow-splitting pattern (`Relay` → `RelayContext`,
   rebuilt per message) leaking into high-arity signatures:
@@ -523,12 +523,20 @@ The clipboard branch built the `--proxy` relay and the host-side broker as its o
     borrow property is unchanged. (done 2026-12-11; `sender`/`desc` verified
     `&'static` — `sender_interface`/`match_desc` resolve against the shared
     protocol tables; 9.4c folded into this commit.)
-  - [ ] 9.4b **Group the gate trio** for `expire_held`/`release_held`/
+  - [x] 9.4b **Group the gate trio** for `expire_held`/`release_held`/
     `clear_release_map_entry` (currently 6–7 loose field references each).
     These were written with explicit args so the tests drive them without a
     full `Relay` — keep that property with a small `HoldCtx`-style struct
     (or a test-only constructor), don't lose it by folding them into
-    `&mut self` methods.
+    `&mut self` methods. (done 2026-12-11 as `HeldCtx` — but only for
+    `expire_held`/`release_held`. `clear_release_map_entry` stays a
+    three-argument primitive: it needs only `release_map` + `release_write`,
+    and three of its four call sites — the destroy expiry in
+    `observe_selection_write`, the `spawn_relay` teardown, and its unit
+    test — have neither of the other four fields, so folding it in would
+    mean fabricating a six-field context (and an extra `Arc` clone) at
+    each. No borrow-checker fight occurred — the escape hatch did not
+    fire.)
   - [x] 9.4c The `if let (true, Some(g)) = (!matches!(selection, "drag"),
     self.gate.as_mut())` tuple pattern in `observe_selection_write` →
     a plain nested `if let`. (done with 9.4a's commit; it landed as a
