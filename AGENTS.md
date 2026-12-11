@@ -247,7 +247,9 @@ it before non-trivial changes (the full write-ups live in
   rebuilt by the compiler from the vendored protocol XMLs,
   `interfaces.rs` is diffed against the generator output), `rustfmt`,
   `clippy` (deny warnings), and the full test suite, run
-  single-threaded. It runs on `ubuntu-latest` (Ubuntu 26.04), a headless
+  single-threaded — all on the `rust-toolchain.toml`-pinned toolchain
+  (the pin is what keeps rustfmt/clippy identical across machines,
+  LESSONS #102). It runs on `ubuntu-latest` (Ubuntu 26.04), a headless
   runner: the workflow first disables Ubuntu's default AppArmor
   unprivileged-userns restriction so the sandbox tests can map their
   uid/gid, and the header comment is the authoritative explanation of
@@ -258,9 +260,9 @@ it before non-trivial changes (the full write-ups live in
   (`ubuntu-26.04`) — no QEMU, no cross toolchain; the binary links no
   system library, the wayland crates dlopen at runtime, so the runner
   needs only its default C compiler. It builds
-  `cargo build --release --locked` with the Rust toolchain the runner
-  image ships (no third-party action — rustup's stable +
-  rustfmt/clippy); the `rust-version` in `Cargo.toml` (the Rust
+  `cargo build --release --locked` with the toolchain pinned by
+  `rust-toolchain.toml` (no third-party action — rustup installs the
+  pin + rustfmt/clippy); the `rust-version` in `Cargo.toml` (the Rust
   analogue of flue's go.mod `go` directive) is the floor, enforced by
   the build job (which also records the rustup/rustc/cargo versions
   in the log), strips the binary into

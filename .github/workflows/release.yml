@@ -29,17 +29,17 @@
 # floor only rises with the image's, checked against the Fedora 45
 # target (glibc 2.44). (github.com/actions/runner-images#14748)
 #
-# The release is built with the Rust toolchain the runner image ships
-# (rustup with the stable toolchain plus rustfmt/clippy — no
-# third-party action, per the GitHub-hosted-runner Rust tutorial,
+# The release is built with the toolchain pinned by rust-toolchain.toml
+# (rustup installs it, plus rustfmt/clippy — no third-party action,
+# per the GitHub-hosted-runner Rust tutorial,
 # docs.github.com/en/actions/tutorials/build-and-test-code/rust).
 # The `rust-version` in Cargo.toml (the Rust analogue of flue's
 # go.mod `go` directive) is the floor: the build job reports the
-# rustup/rustc/cargo versions in the log and fails if the image's
-# toolchain is older than it (cargo would refuse the build anyway).
-# With the runner image pinned (above), the toolchain is stable for
-# as long as that image is; a release adopts a newer one only when
-# the image is deliberately moved, and never below Cargo.toml.
+# rustup/rustc/cargo versions in the log and fails if the pin is
+# older than it (cargo would refuse the build anyway). The pin makes
+# the toolchain stable independent of the runner image: a release
+# adopts a newer compiler only when rust-toolchain.toml is
+# deliberately bumped, and never below Cargo.toml.
 #
 # Every action is pinned to a commit SHA (the ref the SHA came from is
 # kept in a trailing comment): a mutable tag on a third-party repo is
@@ -104,16 +104,20 @@ jobs:
           # (v1.2.3 -> 1.2.3), matching the asset names below.
           tag="${GITHUB_REF_NAME#v}"
           echo "tag=${tag}" >> "${GITHUB_OUTPUT}"
-      - name: Rust toolchain (preinstalled on the runner)
-        # The runner image ships rustup's stable toolchain (plus
-        # rustfmt/clippy), so no third-party action is needed (see
-        # the header). Report the exact toolchain in the log so each
-        # release is auditable down to the compiler version, and fail
-        # loudly if the image's toolchain is older than the
-        # rust-version floor in Cargo.toml (cargo would refuse the
-        # build anyway, with a less actionable message).
+      - name: Rust toolchain (pinned by rust-toolchain.toml)
+        # The runner image ships rustup, so no third-party action is
+        # needed (see the header); the pin in rust-toolchain.toml is
+        # what the release builds with — reproducible across runner
+        # image updates, which is the point of the pin. Install it
+        # explicitly (not auto-install, which rustup is deprecating),
+        # report the exact toolchain in the log so each release is
+        # auditable down to the compiler version, and fail loudly if
+        # the pin is older than the rust-version floor in Cargo.toml
+        # (cargo would refuse the build anyway, with a less actionable
+        # message).
         run: |
           set -euo pipefail
+          rustup toolchain install
           rustup --version
           rustc --version
           cargo --version

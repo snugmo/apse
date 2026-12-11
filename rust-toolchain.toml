@@ -1,0 +1,20 @@
+# The toolchain every cargo command in this repo uses — on the dev
+# machine and in CI/release alike (rustup honours this file in any
+# directory under it).
+#
+# The pin is what keeps rustfmt/clippy behaviour identical across
+# machines: an unpinned "stable" drifted between the dev box and the
+# runner image once already (LESSONS #102 — the two-file rustfmt
+# 1.11.0 drift, absorbed in a535fdb). Bump it deliberately, in its
+# own commit, and keep it at or above the `rust-version` floor in
+# Cargo.toml (the CI and release jobs check that too).
+#
+# rustup resolves the channel by *name*, so a machine whose image
+# ships a different stable downloads this one once (CI runners are
+# ephemeral: per run — accepted, CI runs on pushes to main only).
+# The workflows install the pin explicitly (`rustup toolchain
+# install`) rather than relying on auto-install, which rustup is
+# deprecating (rustup#4836).
+[toolchain]
+channel = "1.100.1"
+components = ["rustfmt", "clippy"]

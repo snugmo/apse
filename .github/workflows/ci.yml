@@ -48,12 +48,18 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Rust toolchain (preinstalled on the runner)
-        # The runner image ships rustup's stable toolchain with
-        # rustfmt and clippy (runner-images install-rust.sh), so no
-        # third-party action is needed. ubuntu-latest is a rolling
-        # image, so just record which toolchain this run used.
-        run: rustup --version && rustc --version && cargo --version
+      - name: Rust toolchain (pinned by rust-toolchain.toml)
+        # rust-toolchain.toml pins the exact toolchain (with rustfmt +
+        # clippy) so local, CI and release builds all use the same
+        # compiler and the same rustfmt/clippy behaviour — an
+        # unpinned "stable" drifted between the dev box and the runner
+        # image once already (LESSONS #102). The runner image ships
+        # rustup, so no third-party action is needed; the install is
+        # explicit (not auto-install, which rustup is deprecating) and
+        # records the exact versions in the log for auditability.
+        run: |
+          rustup toolchain install
+          rustup --version && rustc --version && cargo --version
 
       - name: Compile (extracts the registry sources the generator reads; builds the wlr tables)
         run: cargo check --all-targets --locked
