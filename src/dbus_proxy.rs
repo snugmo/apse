@@ -41,7 +41,7 @@
 //! [`xdg-dbus-proxy`]: https://github.com/flatpak/xdg-dbus-proxy
 
 use std::io::{self, Write as _};
-use std::os::fd::{AsFd, AsRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt as _;
 use std::process;
@@ -93,27 +93,10 @@ impl Default for Config {
     }
 }
 
-/// The instance name: `<app>-<instance>`.
-///
-/// Must stay in sync with `sandbox::namespaces::cgroup_name_for`
-/// (binary-only, unreachable from the library) — the instance runtime
-/// dir, cgroup and hostname all use this same form.
-fn instance_name(app_id: &str, instance_id: &str) -> String {
-    format!("{app_id}-{instance_id}")
-}
-
-/// The per-instance runtime dir on the host
-/// (`$XDG_RUNTIME_DIR/apse/<app>-<inst>`).
-pub fn host_instance_dir(app_id: &str, instance_id: &str) -> String {
-    let uid = nix::unistd::getuid().as_raw();
-    let xdg = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| format!("/run/user/{uid}"));
-    format!("{xdg}/apse/{}", instance_name(app_id, instance_id))
-}
-
 pub fn public_socket_path(cfg: &Config) -> String {
     format!(
         "{}/{}",
-        host_instance_dir(&cfg.app_id, &cfg.instance_id),
+        crate::sidecar::host_instance_dir(&cfg.app_id, &cfg.instance_id),
         cfg.socket_name
     )
 }
@@ -126,35 +109,6 @@ pub fn bus_address(cfg: &Config) -> String {
     } else {
         cfg.bus_address.clone()
     }
-}
-
-/// Ids become directory components under `$XDG_RUNTIME_DIR/apse`,
-/// so reject anything that could climb out (mirrors the sandbox's
-/// `validate_id`, which enforces the same charset for the hostname and
-/// cgroup names).
-fn validate_id(value: &str, field: &str) -> Result<()> {
-    if value.is_empty()
-        || !value
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
-    {
-        anyhow::bail!("{field} must be non-empty and contain only [A-Za-z0-9._-]: {value:?}");
-    }
-    Ok(())
-}
-
-/// The socketpair behind `--fd=3`: `(side, child)`. The sidecar keeps
-/// `side` (CLOEXEC) and parks on it; the child's `pre_exec` dups
-/// `child` onto fd 3 and *clears* CLOEXEC so `execve` keeps it. When
-/// the sidecar dies (any way) `side` is closed and the proxy's fd 3
-/// sees G_IO_HUP — its exit condition.
-fn side_socketpair() -> Result<(OwnedFd, OwnedFd)> {
-    let (side, child) =
-        crate::fds::create_socketpair().context("socketpair(2) for the proxy lifetime")?;
-    // The child's end must survive execve: remove the flag.
-    // SAFETY: our own fresh fd; F_SETFD is non-failing.
-    let _ = unsafe { libc::fcntl(child.as_fd().as_raw_fd(), libc::F_SETFD, 0) };
-    Ok((side, child))
 }
 
 /// The `xdg-dbus-proxy` command line: `BIN ADDRESS PATH --fd=3
@@ -184,34 +138,11 @@ fn proxy_argv(cfg: &Config, socket: &str) -> Vec<String> {
     argv
 }
 
-/// What a trapped signal asks the sidecar to do.
-///
-/// Deliberately *not* `proxy::interpret_signal`: its SIGCHLD arm
-/// reaps with `waitpid(None, WNOHANG)`, which would steal this
-/// sidecar's only child away from the pidfd-based reap below. Here
-/// SIGCHLD is pure "continue" (the pidfd is the reliable
-/// notification), and SIGHUP exits like SIGTERM — the sidecar has
-/// nothing to rebuild in place (no compositor connection, no
-/// re-bound listener).
-fn sidecar_action(signal: Signal) -> &'static str {
-    match signal {
-        Signal::SIGTERM | Signal::SIGINT | Signal::SIGHUP => "stop",
-        Signal::SIGCHLD => {
-            debug!("SIGCHLD: the pidfd is the authoritative notification; continuing");
-            "continue"
-        }
-        sig => {
-            debug!("ignoring {sig:?}");
-            "continue"
-        }
-    }
-}
-
 /// Run the sidecar: block signals, spawn the proxy, and park until a
 /// stop signal or the child's exit.
 pub fn run(cfg: Config) -> Result<()> {
-    validate_id(&cfg.app_id, "--app-id")?;
-    validate_id(&cfg.instance_id, "--instance-id")?;
+    crate::sidecar::validate_id(&cfg.app_id, "--app-id")?;
+    crate::sidecar::validate_id(&cfg.instance_id, "--instance-id")?;
 
     // Phase 8.2 (MCS): narrow our range to the instance's category
     // before creating anything (instance dir, bus socket), so they
@@ -221,7 +152,7 @@ pub fn run(cfg: Config) -> Result<()> {
 
     let sigfd = crate::fds::setup_signalfd().context("creating the signalfd")?;
 
-    let dir = host_instance_dir(&cfg.app_id, &cfg.instance_id);
+    let dir = crate::sidecar::host_instance_dir(&cfg.app_id, &cfg.instance_id);
     let socket = public_socket_path(&cfg);
 
     // Tight umask before creating anything: the instance dir (if new)
@@ -240,7 +171,7 @@ pub fn run(cfg: Config) -> Result<()> {
     // child binds a fresh file.
     crate::sockets::prepare_bind_path(&socket)?;
 
-    let (side_end, child_end) = side_socketpair()?;
+    let (side_end, child_end) = crate::sidecar::lifetime_socketpair("the proxy lifetime")?;
     let child_end_fd = child_end.as_fd().as_raw_fd();
 
     let argv = proxy_argv(&cfg, &socket);
@@ -361,7 +292,7 @@ pub fn run(cfg: Config) -> Result<()> {
                 .map_err(|e| anyhow::anyhow!("reading the signalfd: {e}"))?
                 .ok_or_else(|| anyhow::anyhow!("signalfd closed"))?;
             let action = match Signal::try_from(siginfo.ssi_signo as i32) {
-                Ok(signal) => sidecar_action(signal),
+                Ok(signal) => crate::sidecar::action(signal),
                 // A signal number outside nix's enum (the real-time
                 // range 34-64): blocked, routed here, ignored.
                 Err(_) => {
@@ -374,7 +305,7 @@ pub fn run(cfg: Config) -> Result<()> {
             };
             if action == "stop" {
                 info!("D-Bus proxy: stop signal; terminating the child and exiting");
-                terminate_child(&mut child);
+                crate::sidecar::terminate_child(&mut child);
                 return Ok(());
             }
         }
@@ -396,30 +327,9 @@ pub fn run(cfg: Config) -> Result<()> {
     }
 }
 
-fn terminate_child(child: &mut process::Child) {
-    let pid = child.id() as i32;
-    // SIGTERM first; SIGKILL after a grace period (the proxy may be
-    // mid-frame). The wait reaps it so nothing is left behind.
-    // SAFETY: a valid pid we own; kill(2) of our own child.
-    let _ = unsafe { libc::kill(pid, libc::SIGTERM) };
-    std::thread::sleep(std::time::Duration::from_secs(2));
-    // SAFETY: as above.
-    let _ = unsafe { libc::kill(pid, libc::SIGKILL) };
-    let _ = child.wait();
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nix::sys::signal::{SIGABRT, SIGBUS, SIGFPE, SIGILL, SIGSEGV, SIGSYS, SIGTRAP};
-
-    #[test]
-    fn instance_name_is_app_dash_instance() {
-        let dir = host_instance_dir("firefox", "1");
-        let base = dir.rsplit('/').next().unwrap();
-        assert_eq!(base, "firefox-1");
-        assert!(dir.ends_with("apse/firefox-1"));
-    }
 
     #[test]
     fn public_socket_lands_in_instance_dir() {
@@ -430,7 +340,10 @@ mod tests {
         };
         assert_eq!(
             public_socket_path(&cfg),
-            format!("{}/bus.sock", host_instance_dir("firefox", "1"))
+            format!(
+                "{}/bus.sock",
+                crate::sidecar::host_instance_dir("firefox", "1")
+            )
         );
     }
 
@@ -488,55 +401,5 @@ mod tests {
             "--fd=3".into(),
         ];
         assert_eq!(proxy_argv(&passthrough, "/p"), expected);
-    }
-
-    #[test]
-    fn id_validation_rejects_path_climbers() {
-        assert!(validate_id("firefox", "app").is_ok());
-        assert!(validate_id("app-1", "instance").is_ok());
-        assert!(validate_id("", "app").is_err());
-        assert!(validate_id("../..", "app").is_err());
-        assert!(validate_id("a/b", "app").is_err());
-    }
-
-    #[test]
-    fn side_socketpair_ends_are_connected_with_opposite_cloexec() {
-        let (side, child) = side_socketpair().unwrap();
-        // The ends are peers: a write on one arrives on the other.
-        // SAFETY: our own fds; one-byte writes/reads into valid buffers.
-        let sfd = side.as_fd().as_raw_fd();
-        let cfd = child.as_fd().as_raw_fd();
-        // SAFETY: as above.
-        let _ = unsafe { libc::write(cfd, b"x".as_ptr().cast(), 1) };
-        let mut buf = [0u8; 1];
-        // SAFETY: as above.
-        let n = unsafe { libc::read(sfd, buf.as_mut_ptr().cast(), 1) };
-        assert_eq!(n, 1);
-        assert_eq!(buf, [b'x']);
-        // Ours is CLOEXEC (never crosses a spawn); the child's end is
-        // unmarked so `execve` keeps it alive past the exec.
-        // SAFETY: F_GETFD is non-failing on our own fds.
-        let side_flags = unsafe { libc::fcntl(sfd, libc::F_GETFD, 0) };
-        let child_flags = unsafe { libc::fcntl(cfd, libc::F_GETFD, 0) };
-        assert_ne!(side_flags & libc::FD_CLOEXEC, 0);
-        assert_eq!(child_flags & libc::FD_CLOEXEC, 0);
-    }
-
-    #[test]
-    fn signal_mask_matches_the_proxy_contract() {
-        let mask = crate::fds::signal_mask();
-        // The seven kernel fatal faults must stay unblocked.
-        for sig in [SIGFPE, SIGILL, SIGSEGV, SIGBUS, SIGABRT, SIGTRAP, SIGSYS] {
-            assert!(!mask.contains(sig), "{sig:?} must stay unblocked");
-        }
-        // Everything the sidecar acts on must be blocked.
-        for sig in [
-            Signal::SIGTERM,
-            Signal::SIGINT,
-            Signal::SIGHUP,
-            Signal::SIGCHLD,
-        ] {
-            assert!(mask.contains(sig), "{sig:?} must be blocked");
-        }
     }
 }

@@ -126,42 +126,12 @@ impl Default for Config {
     }
 }
 
-/// The instance name: `<app>-<instance>`.
-///
-/// Must stay in sync with `sandbox::namespaces::cgroup_name_for`
-/// (binary-only, unreachable from the library) and
-/// `dbus_proxy::instance_name` — the instance runtime dir, cgroup and
-/// hostname all use this same form.
-fn instance_name(app_id: &str, instance_id: &str) -> String {
-    format!("{app_id}-{instance_id}")
-}
-
-/// The per-instance runtime dir on the host
-/// (`$XDG_RUNTIME_DIR/apse/<app>-<inst>`).
-pub fn host_instance_dir(app_id: &str, instance_id: &str) -> String {
-    let uid = nix::unistd::getuid().as_raw();
-    let xdg = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| format!("/run/user/{uid}"));
-    format!("{xdg}/apse/{}", instance_name(app_id, instance_id))
-}
-
-/// The per-instance runtime dir's path *inside the sandbox*: the
-/// systemd-standard location, regardless of the host's
-/// `XDG_RUNTIME_DIR` (decision #28). This is the path the app's
-/// `DISPLAY`/`XAUTHORITY` env must use.
-pub fn sandbox_instance_dir(app_id: &str, instance_id: &str) -> String {
-    let uid = nix::unistd::getuid().as_raw();
-    format!(
-        "/run/user/{uid}/apse/{}",
-        instance_name(app_id, instance_id)
-    )
-}
-
 /// The X socket's path: the instance runtime dir's `x/` subdir
 /// (decision #47) plus the (configurable) socket file name.
 pub fn listen_socket_path(cfg: &Config) -> String {
     format!(
         "{}/{}/{}",
-        host_instance_dir(&cfg.app_id, &cfg.instance_id),
+        crate::sidecar::host_instance_dir(&cfg.app_id, &cfg.instance_id),
         X_DIR,
         cfg.socket_name
     )
@@ -172,7 +142,7 @@ pub fn listen_socket_path(cfg: &Config) -> String {
 pub fn auth_path(cfg: &Config) -> String {
     format!(
         "{}/{}/{}",
-        host_instance_dir(&cfg.app_id, &cfg.instance_id),
+        crate::sidecar::host_instance_dir(&cfg.app_id, &cfg.instance_id),
         X_DIR,
         cfg.auth_name
     )
@@ -188,20 +158,6 @@ pub fn wayland_display(cfg: &Config) -> Result<String> {
     )
 }
 
-/// Ids become directory components under `$XDG_RUNTIME_DIR/apse`,
-/// so reject anything that could climb out (mirrors `dbus-proxy`'s
-/// `validate_id`, which enforces the same charset).
-fn validate_id(value: &str, field: &str) -> Result<()> {
-    if value.is_empty()
-        || !value
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
-    {
-        anyhow::bail!("{field} must be non-empty and contain only [A-Za-z0-9._-]: {value:?}");
-    }
-    Ok(())
-}
-
 /// Display numbers are conventional 0–9999; 0 is the "real" display
 /// and is what sway's auto-Xwayland takes on many setups, so the
 /// satellite requires 1–9999.
@@ -210,20 +166,6 @@ pub fn validate_display(display: u16) -> Result<()> {
         anyhow::bail!("--display must be 1..=9999 (0 is the conventional real display): {display}");
     }
     Ok(())
-}
-
-/// The socketpair behind `-displayfd`: `(side, child)`. The sidecar
-/// keeps `side` (CLOEXEC); the child's `pre_exec` dups `child` onto
-/// fd 5 and *clears* CLOEXEC so `execve` keeps it. Xwayland writes
-/// the display number there and closes it; the sidecar reads it as
-/// the readiness gate.
-fn displayfd_socketpair() -> Result<(OwnedFd, OwnedFd)> {
-    let (side, child) =
-        crate::fds::create_socketpair().context("socketpair(2) for the displayfd")?;
-    // The child's end must survive execve: remove the flag.
-    // SAFETY: our own fresh fd; F_SETFD is non-failing.
-    let _ = unsafe { libc::fcntl(child.as_fd().as_raw_fd(), libc::F_SETFD, 0) };
-    Ok((side, child))
 }
 
 /// Create, bind, *listen*, and return the X socket (owner-only from
@@ -339,34 +281,12 @@ fn xwayland_argv(cfg: &Config, auth: &str) -> Vec<String> {
     argv
 }
 
-/// What a trapped signal asks the satellite to do.
-///
-/// Deliberately *not* `proxy::interpret_signal`: its SIGCHLD arm
-/// reaps with `waitpid(None, WNOHANG)`, which would steal this
-/// sidecar's only child away from the pidfd-based reap below. Here
-/// SIGCHLD is pure "continue" (the pidfd is the reliable
-/// notification), and SIGHUP stops like SIGTERM — the satellite has
-/// nothing to rebuild in place.
-fn satellite_action(signal: Signal) -> &'static str {
-    match signal {
-        Signal::SIGTERM | Signal::SIGINT | Signal::SIGHUP => "stop",
-        Signal::SIGCHLD => {
-            debug!("SIGCHLD: the pidfd is the authoritative notification; continuing");
-            "continue"
-        }
-        sig => {
-            debug!("ignoring {sig:?}");
-            "continue"
-        }
-    }
-}
-
 /// Run the satellite: block signals, create the X socket, spawn
 /// Xwayland, gate on its display number, and park until a stop
 /// signal or the child's exit.
 pub fn run(cfg: Config) -> Result<()> {
-    validate_id(&cfg.app_id, "--app-id")?;
-    validate_id(&cfg.instance_id, "--instance-id")?;
+    crate::sidecar::validate_id(&cfg.app_id, "--app-id")?;
+    crate::sidecar::validate_id(&cfg.instance_id, "--instance-id")?;
     validate_display(cfg.display)?;
 
     // Phase 8.2 (MCS): narrow our range to the instance's category
@@ -377,7 +297,7 @@ pub fn run(cfg: Config) -> Result<()> {
 
     let sigfd = crate::fds::setup_signalfd().context("creating the signalfd")?;
 
-    let dir = host_instance_dir(&cfg.app_id, &cfg.instance_id);
+    let dir = crate::sidecar::host_instance_dir(&cfg.app_id, &cfg.instance_id);
     let socket = listen_socket_path(&cfg);
     let auth = auth_path(&cfg);
 
@@ -396,7 +316,7 @@ pub fn run(cfg: Config) -> Result<()> {
     ensure_xdir(&xdir, &cfg)?;
 
     let listen = create_listen_socket(&socket)?;
-    let (df_side, df_child) = displayfd_socketpair()?;
+    let (df_side, df_child) = crate::sidecar::lifetime_socketpair("the displayfd")?;
     let listen_fd = listen.as_fd().as_raw_fd();
     let df_child_fd = df_child.as_fd().as_raw_fd();
 
@@ -531,7 +451,7 @@ pub fn run(cfg: Config) -> Result<()> {
     let pidfd = crate::fds::pidfd_open(child.id() as i32, true)
         .with_context(|| format!("opening a pidfd for Xwayland (pid {})", child.id()))?;
 
-    let sand = sandbox_instance_dir(&cfg.app_id, &cfg.instance_id);
+    let sand = crate::sidecar::sandbox_instance_dir(&cfg.app_id, &cfg.instance_id);
     info!(
         "xwayland: ready — display :{}, socket {}, auth {} (rootless: {})",
         cfg.display, socket, auth, cfg.rootless
@@ -560,7 +480,7 @@ pub fn run(cfg: Config) -> Result<()> {
                 .map_err(|e| anyhow::anyhow!("reading the signalfd: {e}"))?
                 .ok_or_else(|| anyhow::anyhow!("signalfd closed"))?;
             let action = match Signal::try_from(siginfo.ssi_signo as i32) {
-                Ok(signal) => satellite_action(signal),
+                Ok(signal) => crate::sidecar::action(signal),
                 // A signal number outside nix's enum (the real-time
                 // range 34-64): blocked, routed here, ignored.
                 Err(_) => {
@@ -573,7 +493,7 @@ pub fn run(cfg: Config) -> Result<()> {
             };
             if action == "stop" {
                 info!("xwayland: stop signal; terminating the child and exiting");
-                terminate_child(&mut child);
+                crate::sidecar::terminate_child(&mut child);
                 return Ok(());
             }
         }
@@ -753,35 +673,9 @@ fn read_to_eof(fd: &OwnedFd) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
-fn terminate_child(child: &mut process::Child) {
-    let pid = child.id() as i32;
-    // SIGTERM first; SIGKILL after a grace period (Xwayland may be
-    // mid-frame). The wait reaps it so nothing is left behind.
-    // SAFETY: a valid pid we own; kill(2) of our own child.
-    let _ = unsafe { libc::kill(pid, libc::SIGTERM) };
-    std::thread::sleep(std::time::Duration::from_secs(2));
-    // SAFETY: as above.
-    let _ = unsafe { libc::kill(pid, libc::SIGKILL) };
-    let _ = child.wait();
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nix::sys::signal::{SIGABRT, SIGBUS, SIGFPE, SIGILL, SIGSEGV, SIGSYS, SIGTRAP};
-
-    #[test]
-    fn instance_name_is_app_dash_instance() {
-        let host = host_instance_dir("firefox", "1");
-        assert!(host.ends_with("apse/firefox-1"));
-        // The sandbox path is the systemd-standard location,
-        // regardless of the host's XDG_RUNTIME_DIR (decision #28).
-        let uid = nix::unistd::getuid().as_raw();
-        assert_eq!(
-            sandbox_instance_dir("firefox", "1"),
-            format!("/run/user/{uid}/apse/firefox-1")
-        );
-    }
 
     #[test]
     fn listen_socket_and_auth_land_in_the_x_subdir() {
@@ -797,11 +691,17 @@ mod tests {
         };
         assert_eq!(
             listen_socket_path(&cfg),
-            format!("{}/x/xwayland.sock", host_instance_dir("firefox", "1"))
+            format!(
+                "{}/x/xwayland.sock",
+                crate::sidecar::host_instance_dir("firefox", "1")
+            )
         );
         assert_eq!(
             auth_path(&cfg),
-            format!("{}/x/xwayland-auth", host_instance_dir("firefox", "1"))
+            format!(
+                "{}/x/xwayland-auth",
+                crate::sidecar::host_instance_dir("firefox", "1")
+            )
         );
     }
 
@@ -862,55 +762,6 @@ mod tests {
         let argv = xwayland_argv(&rootful, "/a/xwayland-auth");
         assert!(!argv.contains(&"-rootless".to_string()));
         assert_eq!(argv.len(), 10);
-    }
-
-    #[test]
-    fn displayfd_socketpair_ends_are_connected_with_opposite_cloexec() {
-        let (side, child) = displayfd_socketpair().unwrap();
-        // The ends are peers: a write on one arrives on the other.
-        // SAFETY: our own fds; a small write/read into valid buffers.
-        let cfd = child.as_fd().as_raw_fd();
-        // SAFETY: as above.
-        let _ = unsafe { libc::write(cfd, b"97".as_ptr().cast(), 2) };
-        let mut buf = [0u8; 2];
-        // SAFETY: as above.
-        let n = unsafe { libc::read(side.as_fd().as_raw_fd(), buf.as_mut_ptr().cast(), 2) };
-        assert_eq!(n, 2);
-        assert_eq!(buf, [b'9', b'7']);
-        // Ours is CLOEXEC (never crosses a spawn); the child's end is
-        // unmarked so `execve` keeps it alive past the exec.
-        // SAFETY: F_GETFD is non-failing on our own fds.
-        let side_flags = unsafe { libc::fcntl(side.as_fd().as_raw_fd(), libc::F_GETFD, 0) };
-        let child_flags = unsafe { libc::fcntl(cfd, libc::F_GETFD, 0) };
-        assert_ne!(side_flags & libc::FD_CLOEXEC, 0);
-        assert_eq!(child_flags & libc::FD_CLOEXEC, 0);
-    }
-
-    #[test]
-    fn signal_mask_matches_the_sidecar_contract() {
-        let mask = crate::fds::signal_mask();
-        // The seven kernel fatal faults must stay unblocked.
-        for sig in [SIGFPE, SIGILL, SIGSEGV, SIGBUS, SIGABRT, SIGTRAP, SIGSYS] {
-            assert!(!mask.contains(sig), "{sig:?} must stay unblocked");
-        }
-        // Everything the satellite acts on must be blocked.
-        for sig in [
-            Signal::SIGTERM,
-            Signal::SIGINT,
-            Signal::SIGHUP,
-            Signal::SIGCHLD,
-        ] {
-            assert!(mask.contains(sig), "{sig:?} must be blocked");
-        }
-    }
-
-    #[test]
-    fn id_validation_rejects_path_climbers() {
-        assert!(validate_id("firefox", "app").is_ok());
-        assert!(validate_id("app-1", "instance").is_ok());
-        assert!(validate_id("", "app").is_err());
-        assert!(validate_id("../..", "app").is_err());
-        assert!(validate_id("a/b", "app").is_err());
     }
 
     // Decision #50: a failed satellite start must not destroy the

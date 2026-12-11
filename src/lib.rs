@@ -24,5 +24,6 @@ pub mod fds;
 pub mod mcs;
 pub mod pdeathsig;
 pub mod proxy;
+pub mod sidecar;
 pub mod sockets;
 pub mod xwayland;

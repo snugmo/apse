@@ -422,7 +422,7 @@ The clipboard branch built the `--proxy` relay and the host-side broker as its o
 > strongest test coverage behind it, 9.4 lands last because it touches the
 > borrow-checker friction that 9.2 just reduced. 9.5/9.6 close the phase.
 
-- [ ] 9.1 Extract the shared sidecar helpers — `src/sidecar.rs` (lib crate)
+- [x] 9.1 Extract the shared sidecar helpers — `src/sidecar.rs` (lib crate)
 
   **Duplication found (verified byte-for-byte or near-identical):**
   `terminate_child` (dbus_proxy.rs:399 / xwayland.rs:756 — identical but

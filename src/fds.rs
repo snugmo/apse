@@ -99,3 +99,24 @@ pub fn create_socketpair() -> io::Result<(OwnedFd, OwnedFd)> {
     let b = unsafe { OwnedFd::from_raw_fd(fds[1]) };
     Ok((a, b))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The mask contract the two host-side sidecars and the proxy
+    // relay all rely on (see the `signal_mask` doc): the seven fatal
+    // faults unblocked, everything the event loops act on blocked.
+    #[test]
+    fn signal_mask_matches_the_event_loop_contract() {
+        let mask = signal_mask();
+        // The seven kernel fatal faults must stay unblocked.
+        for sig in [SIGFPE, SIGILL, SIGSEGV, SIGBUS, SIGABRT, SIGTRAP, SIGSYS] {
+            assert!(!mask.contains(sig), "{sig:?} must stay unblocked");
+        }
+        // Everything the event loops act on must be blocked.
+        for sig in [SIGTERM, SIGINT, SIGHUP, SIGCHLD] {
+            assert!(mask.contains(sig), "{sig:?} must be blocked");
+        }
+    }
+}
