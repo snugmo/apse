@@ -31,9 +31,15 @@ confidence-threshold = 0.8
 allow = [
     "AGPL-3.0-or-later",
     "Apache-2.0",
+    "BSD-3-Clause", # nono 0.83's sigstore-verify tree: curve25519-dalek, subtle
     "BSL-1.0",
     "ISC",
     "MIT",
+    "MIT-0", # nono 0.83's typify tree: borrow-or-share
+    "MPL-2.0", # weak file-level copyleft (OSI permissive); nono 0.83's
+    # jsonschema (dev-dep) tree: version-ranges. Combination with the
+    # AGPL binary is the standard MPL §3.1 case — the MPL files stay
+    # under MPL, the rest under AGPL.
     "Unicode-3.0",
     "Unlicense",
     "Zlib",
