@@ -537,7 +537,7 @@ apse run --app-id rustrover --wayland --network none -- /opt/rustrover/bin/rover
 ## Running the relay (per-app)
 
 Per-app proxies are **documented manual runs, not a systemd template
-unit** (decision, [PLAN.md](PLAN.md) §7.1): the public socket's path
+unit** (decision, [PLAN.md](PLAN.md) task 7.1): the public socket's path
 must match the socket the app's environment points at (`XDG_RUNTIME_DIR`
 + `WAYLAND_DISPLAY`) — per-instance coordination a template instance
 cannot derive. Two constraints on the paths:

@@ -191,8 +191,10 @@ write-up.
     live policy's class table (permissions that *compile* under checkmodule
     can fail at install); the `.pp`→CIL writer serializes an *unresolved*
     `gen_context(…)` filecon verbatim → "Bad filecon declaration". Fix:
-    embed `(filecon …)` in the module CIL. The CIL lexer has **no comment
-    rule**. — *the CIL install debug; `selinux/`.*
+    embed `(filecon …)` in the module CIL. (The CIL lexer accepts `;`
+    line comments — an earlier version of this entry claimed it had no
+    comment rule; wrong, `selinux/apse.cil` is built on them.) — *the
+    CIL install debug; `selinux/`.*
 
 26. **`/proc/self/attr/exec` is consumed by the next exec, so a "preserve
     state across re-exec" helper must not clobber a pending write.** The MCS

@@ -10,8 +10,9 @@ clients; `wayland` is the original tag-and-park mode, which with
 `--proxy` additionally runs a transparent protocol relay (an optional
 global allowlist, a clipboard/primary-selection receive-gate, a
 selection audit log) and, with `--broker-socket`, a host-side broker
-(`broker`) that serves a consent prompt (dropped *reads*) and a
-fire-and-forget copy-out notification (app *writes*,
+(`broker`) that serves a consent prompt (dropped *reads*), a
+one-shot paste-arm pre-authorization (`clipboard-arm`, decision
+#53), and a fire-and-forget copy-out notification (app *writes*,
 `--notify-copy-out`); `decide` lists/resolves the broker's pending
 prompts; `arm` pre-authorizes the next matching clipboard read into the
 focused (or named) instance, so a paste goes through without a prompt
@@ -94,7 +95,8 @@ it before non-trivial changes (the full write-ups live in
     satellite — their readiness gates genuinely differ
   - `focus.rs` — the `apse arm --focus` target resolution: a dual-dialect
     i3-IPC client (sway: 6-byte magic + u32 length + u32 type; classic:
-    u32 magic + u32 length + u16 type) that reads the GET_TREE reply by
+    u32 magic + u32 length + u16 type + u16 zero — 12-byte header) that
+    reads the GET_TREE reply by
     its declared length (sway keeps the connection open — a
     `read_to_end` blocks until the read timeout, LESSONS #94) and maps
     the focused window's node/pid to an apse instance via the window
@@ -544,7 +546,9 @@ it before non-trivial changes (the full write-ups live in
   module — see the "Per-instance MCS" fact above for what it actually
   isolates),
   8.4 (the integration test suite), 8.5 (the threat-model
-  review). Verification level: the full chain is verified at probe level
+  review), 9 (the architecture quality sweep — `sidecar.rs`,
+  `protocol.rs`, the `proxy/mod.rs` split; decision #55).
+  Verification level: the full chain is verified at probe level
   (a sandboxed `wayland-info` through the `--proxy` relay into live
   sway) and, under **enforcing mode**, with a real GUI app: `foot`
   rendered through the relay with zero denials across the whole
