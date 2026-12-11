@@ -93,8 +93,8 @@ const HOST_TREES: [&str; 7] = ["usr", "etc", "opt", "bin", "lib", "lib64", "sbin
 /// has its canonical target bound instead (that content is part
 /// of the mirror).
 const CARRIED: [&str; 14] = [
-    "usr", "etc", "opt", "bin", "lib", "lib64", "sbin", "dev", "sys", "run", "tmp", "proc",
-    "var", "home",
+    "usr", "etc", "opt", "bin", "lib", "lib64", "sbin", "dev", "sys", "run", "tmp", "proc", "var",
+    "home",
 ];
 
 /// The per-instance runtime dir on the **host**
@@ -720,7 +720,9 @@ fn new_root(root: &str, home: &str) -> Result<()> {
     std::fs::create_dir_all(root)
         .with_context(|| format!("creating the new-root mount target {root}"))?;
     mount("none", root, "tmpfs", 0, "mode=755")?;
-    for d in ["usr", "etc", "opt", "proc", "dev", "sys", "run", "tmp", "var", "home"] {
+    for d in [
+        "usr", "etc", "opt", "proc", "dev", "sys", "run", "tmp", "var", "home",
+    ] {
         std::fs::create_dir(format!("{root}/{d}"))
             .with_context(|| format!("creating {root}/{d} in the new root"))?;
     }
@@ -1225,7 +1227,11 @@ mod tests {
             let mp = p[1];
             // The root mount's prefix is "/" itself (a naive
             // `{mp}/` would read "//", which no path starts with).
-            let prefix = if mp == "/" { "/".to_string() } else { format!("{mp}/") };
+            let prefix = if mp == "/" {
+                "/".to_string()
+            } else {
+                format!("{mp}/")
+            };
             // Keep only the *longest* matching mount point: a
             // tree under its own mount is carried by that
             // mount's fstype, not the containing one.
@@ -1235,8 +1241,7 @@ mod tests {
                 best = Some((mp.len(), p[2].to_string()));
             }
         }
-        best.map(|(_, fs)| fs)
-            .unwrap_or_default()
+        best.map(|(_, fs)| fs).unwrap_or_default()
     }
 
     /// The host-side shape of a top-level tree: exists, and the
@@ -1435,7 +1440,11 @@ mod tests {
             "ABSENT",
             "no content mount at /var:\n{out}"
         );
-        assert_eq!(get("DIRS var"), "y", "/var must exist in the new root:\n{out}");
+        assert_eq!(
+            get("DIRS var"),
+            "y",
+            "/var must exist in the new root:\n{out}"
+        );
         assert_eq!(get("VAR_LS"), "run", "/var must hold only run:\n{out}");
         // The uncarried trees are **absent** (the isolation the
         // masks used to provide): a tree never mounted is simply
@@ -1463,8 +1472,7 @@ mod tests {
             let line = get(&format!("MNT {m}"));
             let got = line.split_whitespace().next().unwrap_or_default();
             assert_eq!(
-                got,
-                fstype,
+                got, fstype,
                 "wrong fstype at {m}: {line} (expected {fstype})\n{out}"
             );
         }
@@ -1614,5 +1622,4 @@ mod tests {
             "the file must be recreated with the new content"
         );
     }
-
 }

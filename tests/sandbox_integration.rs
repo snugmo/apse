@@ -488,15 +488,18 @@ fn host_containing_fstype(path: &str) -> String {
             continue;
         }
         let m = p[1];
-        let prefix = if m == "/" { "/".to_string() } else { format!("{m}/") };
+        let prefix = if m == "/" {
+            "/".to_string()
+        } else {
+            format!("{m}/")
+        };
         if (m == "/" || path == m || path.starts_with(&prefix))
             && best.as_ref().is_none_or(|(n, _)| m.len() > *n)
         {
             best = Some((m.len(), p[2].to_string()));
         }
     }
-    best.map(|(_, fs)| fs)
-        .unwrap_or_default()
+    best.map(|(_, fs)| fs).unwrap_or_default()
 }
 
 /// The host-side shape of a path: the link string (a symlink),
