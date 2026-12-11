@@ -20,8 +20,11 @@
 #    not regenerated, this step fails the build.
 #
 # 3. the usual gates: rustfmt, clippy (deny warnings), actionlint,
-#    the doc-reference check, cargo-deny (dependency policy), the
-#    test suite.
+#    cargo-deny (dependency policy), the test suite. (The doc-
+#    reference check, scripts/check_doc_refs.py, is deliberately NOT
+#    here: actions/checkout shallow-clones by default (fetch-depth 1),
+#    so the cited commit hashes don't exist in the clone and the
+#    hash-existence check can't run — it's a manual, full-clone tool.)
 #
 # The test step needs one environment tweak first: Ubuntu 24.04+
 # (the `ubuntu-latest` runner is 26.04) enables
@@ -87,12 +90,6 @@ jobs:
         run: |
           go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
           "$(go env GOPATH)/bin/actionlint"
-
-      - name: Doc references (commit hashes, repo paths, LESSONS numbers)
-        # The 2026-12-11 docs sweep found 15 dead commit hashes and
-        # stale pointers no other gate could catch; scripts/check_doc_refs.py
-        # makes that class of rot a failure. See the script's docstring.
-        run: python3 scripts/check_doc_refs.py
 
       - name: Dependency policy (cargo-deny)
         # deny.toml: license allow-list (the AGPL-3.0 policy as a

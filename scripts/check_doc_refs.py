@@ -4,7 +4,7 @@
 The 2026-12-11 docs sweep found 15 commit hashes that no longer exist
 in history, pointers at moved code, and references to sections/files
 that are not there — none of it catchable by any existing gate. This
-script makes that whole class of rot a CI failure. Three checks over
+script makes that whole class of rot a failure. Three checks over
 every markdown file (top-level + docs/ + selinux/):
 
 1. **Commit hashes** — every backticked token of 7-40 hex chars must
@@ -20,8 +20,10 @@ every markdown file (top-level + docs/ + selinux/):
    resolve to a numbered entry in LESSONS.md.
 
 Exit status: 0 clean, 1 any violation (each printed as file:line).
-Run: `python3 scripts/check_doc_refs.py` (CI: the "Doc references"
-step in .github/workflows/ci.yml).
+Run: `python3 scripts/check_doc_refs.py` — a manual, full-clone tool,
+deliberately not a CI step: actions/checkout shallow-clones by default
+(fetch-depth 1), so the commit hashes cited in the docs don't exist in
+the clone and check 1 can't run. Run it by hand after docs edits.
 """
 
 from __future__ import annotations
