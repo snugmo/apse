@@ -8,7 +8,7 @@ Underneath: **v2.33** (2026-11-13; enforcing, kernel 7.2.15). Task 8.7 — in-sa
 
 Underneath: **v2.32** (2026-11-13; enforcing, kernel 7.2.15). Task 8.8 — the dedicated-type exec world (the `ip`/`hostname` denial class): the exec grants target the base **`application_exec_type`** attribute (311 compiled members, a strict subset of `exec_type`'s 1048; it excludes the init scripts, server daemons and inetd services a real-uid app should never exec — plus the generic catch-alls `bin_t`/`shell_exec_t`/`usr_t`, which are *not* members and keep their enumerated rules). Both levels (app `apse_t`; child `apse_app_t`). No `noatsecure` at either level: a setuid exec runs setuid-stripped (secure-exec) — `su` execs but cannot authenticate (its `unix_chkpwd` helper is equally stripped), no escalation; `pkexec` (not a member) stays denied. The app transitions stay **enumerated** (a generic attribute-object `typetransition` is infeasible — the transition table is single-valued on (subject, objtype, class), and `xserver_exec_t`, a member, must keep its own `xserver_t` target): two were added (`mozilla_exec_t`, `hostname_exec_t`). The functional wave: `process:setcap` (`ip`'s self-`capset`, self-only, privilege-neutral) and a `netlink_route_socket` self-grant (RTNL: this 7.2 kernel's netlink classes carry separate `nlmsg_read`/`nlmsg_write` permissions and `getsockname` is the distinct `getattr`; the socket is born in the creator's context, so the grant is self-targeted and MCS-bounded). Deliberately left denied: `ping`/`traceroute`-class raw and ICMP sockets (packet-sniffing in a shared netns — a separate policy decision), `netlink_audit_socket` (8.7), and `journalctl`'s journal reads (the fresh `/run` carries no runtime journal; the persistent one is host data). `exec_type:file:getattr` *stays* — it is now *precisely* the stat() path to the `exec_type` remainder outside `application_exec_type` (the daemon/init trees). The module is net +4 (297 → 301: 291 allow + 10 typetransition). The broad `file_type:* map` grant (v2.25) remains dropped: A/B-verified inert on this kernel, `open()` gates file access (LESSONS #71). The v2.24/2.25 /proc closure is preserved.
 
-**Open:** **6.4** (the varlink tier) — parked until a released systemd ships `PIDs` in scope contexts (re-checked 2026-11-04: v263 still in development; Fedora 45's 262.1 has no user-bus varlink socket). **6.5.9** (the per-instance copy-out gate) — implemented and tested (v2.38); remaining: live-desktop field verification (`arm --out --focus`, the two-sandboxed-instance full chain, the notification UX) and the confined-mode SELinux treatment of the parent-level arm socket (cf. decision #48). Deferred denial classes (user's call, accepted — not sandbox use cases): fish's completion *executing* the enumerated *daemon/init* admin tools (the v2.32 `application_exec_type` grant covers the dedicated user-tool types, so only the excluded daemon/init remainder stays denied), the `find /` class, the metadata sweeps (`getfattr -R`; the python3 man readlink sweep), and the `ping`/`traceroute` raw/ICMP socket class (a sniffing capability in a shared netns — a separate policy decision if it ever becomes a use case).
+**Open:** **Phase 9** (the architecture quality sweep, proposed 2026-12-11 — four behaviour-preserving refactors from the 2026-12-11 sweep; see §7 for the task list). **6.4** (the varlink tier) — parked until a released systemd ships `PIDs` in scope contexts (re-checked 2026-11-04: v263 still in development; Fedora 45's 262.1 has no user-bus varlink socket). **6.5.9** (the per-instance copy-out gate) — implemented and tested (v2.38); remaining: live-desktop field verification (`arm --out --focus`, the two-sandboxed-instance full chain, the notification UX) and the confined-mode SELinux treatment of the parent-level arm socket (cf. decision #48). Deferred denial classes (user's call, accepted — not sandbox use cases): fish's completion *executing* the enumerated *daemon/init* admin tools (the v2.32 `application_exec_type` grant covers the dedicated user-tool types, so only the excluded daemon/init remainder stays denied), the `find /` class, the metadata sweeps (`getfattr -R`; the python3 man readlink sweep), and the `ping`/`traceroute` raw/ICMP socket class (a sniffing capability in a shared netns — a separate policy decision if it ever becomes a use case).
 
 ### Change log (newest first)
 
@@ -403,6 +403,159 @@ The clipboard branch built the `--proxy` relay and the host-side broker as its o
   **Tests:** rewrite `the_rootfs_matches_the_reference` (the mount table: `/` = tmpfs; `/usr` `/etc` `/opt` = the host's fstype (binds); the usrmerge + `/var/run` links present; `/home` holds only the app's user; the absent trees absent; a home write still lands in the state tree; the etc files still per-instance/read-only); rewrite the integration rootfs probe (the 'rebuilt, not masked' assertions become 'present vs absent'); temporarily convert `/opt` → `/usr` on the dev box (sudo, the earlier `/srv`-test pattern) to exercise the symlink rule, then restore it. Full suite single-threaded.
 
   **Verify:** the full suite; an enforcing field run on the dev VM (foot + a shell app — zero denials; the audit loop surfaces any build-side grant the prediction missed); the user's ostree machine (the 0.2.0 release round-trip: the new binary + module, then the previously-failing invocation — this exercises the ostree-specific legs the dev box cannot: `/opt` → `/usr` as a link, the `/home` → `/var/home` carry).
+
+### Phase 9 — Architecture quality sweep (proposed 2026-12-11)
+
+> From the 2026-12-11 architecture sweep. **Scope discipline:** every task
+> here is a *behaviour-preserving* move — no wire-format, semantic, or
+> policy change (9.5 is the one flagged exception, and it needs a decision
+> before it lands). Each task is a small commit (LESSONS #8: keep the diff
+> to the refactor) and the phase rule holds: every step ends with a green,
+> committed state. **Verification for every task:** `cargo fmt --check`,
+> `cargo clippy --all-targets -- -D warnings`, and the full suite
+> single-threaded (`cargo test --locked -- --test-threads=1`, LESSONS
+> #15/#16). No field run is needed except where noted — nothing user-visible
+> changes.
+>
+> **Ordering rationale:** 9.1 is fully isolated (zero protocol surface),
+> 9.2 is mechanical extraction, 9.3 is the cross-module move with the
+> strongest test coverage behind it, 9.4 lands last because it touches the
+> borrow-checker friction that 9.2 just reduced. 9.5/9.6 close the phase.
+
+- [ ] 9.1 Extract the shared sidecar helpers — `src/sidecar.rs` (lib crate)
+
+  **Duplication found (verified byte-for-byte or near-identical):**
+  `terminate_child` (dbus_proxy.rs:399 / xwayland.rs:756 — identical but
+  one comment word), `sidecar_action`/`satellite_action` (identical bodies),
+  `instance_name` + `host_instance_dir` (identical), `validate_id`
+  (identical), and the lifetime socketpair wrappers (`side_socketpair` /
+  `displayfd_socketpair` — both are `fds::create_socketpair` + clearing
+  CLOEXEC on the child's end, differing only in the context message).
+  Even the tests are duplicated (`instance_name_is_app_dash_instance` ×2,
+  the signal-mask contract test ×2, the socketpair-cloexec test ×2).
+
+  **Moves:** `terminate_child` (TERM → 2 s → KILL → wait), the signal →
+  action mapping (one `sidecar_action`), `instance_name`/`host_instance_dir`,
+  `validate_id`, and a `sidecar::lifetime_socketpair(what: &str)` wrapper
+  around `fds::create_socketpair` with the child-end CLOEXEC clear.
+  `xwayland`'s `sandbox_instance_dir` is *not* duplicated (only the satellite
+  has it) — it stays, or rides along as `sidecar::sandbox_instance_dir`.
+
+  **What stays inline on purpose:** the `poll(signalfd, pidfd)` loops. The
+  two loops differ in their readiness gates (the D-Bus sync byte vs the
+  displayfd cross-check) and their post-exit behaviour; a generic loop would
+  need callbacks — that is over-abstraction for two call sites. Extract the
+  helpers, not the loop.
+
+  **Note:** `sandbox/namespaces.rs` has a third `validate_id` (binary
+  crate). Leave it — the lib crate cannot depend on a binary module, and
+  folding it in would mean moving id validation into the lib crate; not
+  worth the churn now.
+
+  **Commit:** `♻️ refactor: the sidecars share their helpers (src/sidecar.rs)`
+
+- [ ] 9.2 Split `proxy/mod.rs` (2674 lines → the event loop + Relay only)
+
+  The submodules exist (audit, clipboard, objects, policy, wire, interfaces),
+  but mod.rs still hosts three clusters that belong in their own files:
+
+  - [ ] 9.2a **`src/proxy/copy_out_gate.rs`**: `CopyOutGate`, `HeldWrite`,
+    `gate_socketpair`, the `POKE_CLIPBOARD`/`POKE_PRIMARY` constants and the
+    probe/TTL constants, plus their tests (~250 lines incl. tests). While
+    moving, fix the `CopyOutGate::note` static (a free function wearing an
+    associated-function costume — it takes `(clipboard, broker, selection)`,
+    not `self`): make it a free function in the new module.
+  - [ ] 9.2b **`src/proxy/signals.rs`**: the signalfd cluster —
+    `run_signal_loop`, `interpret_signal`/`handle_signal`/`interpret_*`,
+    `re_exec`, `osstring_bytes_to_cstring`, `SignalAction`. Re-export
+    `LoopEnd` and `run_signal_loop` from mod.rs so `main.rs` is untouched.
+    (Phase 0.3's `wayland/signals.rs` was deleted; this is the proxy's, not
+    a revival of that.)
+  - [ ] 9.2c The arm handler (`handle_arm_request`, `arm_socket_name`, the
+    `ARM_*_TIMEOUT`s) **stays in mod.rs** for now — it is the event loop's
+    serving side; 9.3 only changes its imports.
+
+  Two commits (one per extraction). `cargo doc` must still resolve — the
+  intra-doc links in mod.rs's module doc point at these items.
+
+  **Commit:** `♻️ refactor: the copy-out gate and the signal loop leave proxy/mod.rs`
+
+- [ ] 9.3 Move the N-D-JSON wire protocol out of `broker.rs` — `src/protocol.rs`
+
+  **The problem:** the protocol structs and codec live in the *daemon*
+  module, but `ArmRelease`/`ArmReleaseAck` are never served by the daemon —
+  `proxy/mod.rs::handle_arm_request` decodes them and `main.rs` (`ndjson_roundtrip`,
+  `run_decide`, `run_arm`) speaks them. AGENTS.md already flags the oddity
+  ("encoded here but served by the relay's event loop, not this daemon").
+  `src/protocol.rs` (crate root, lib crate) makes ownership honest; the
+  name is unambiguous next to `proxy::wire` (the *Wayland* wire codec —
+  a different protocol entirely).
+
+  **Moves:** `PROTOCOL_VERSION`, the `*_KIND` constants, the `REASON_*`
+  constants, the 13 message structs + `Envelope`, the codec
+  (`encode`/`decode`/`check_version`/`check_kind` + the per-kind decoders),
+  `read_line`, `DECIDER_READ_TIMEOUT`, and the roundtrip tests (they belong
+  with the protocol, not the daemon).
+
+  **Drops:** the seven pass-through `encode_x` wrappers (`encode_request`,
+  `encode_notification`, `encode_arm_request`, …) — every one is a one-line
+  delegate to `encode`; callers use `protocol::encode` directly. The
+  decoders keep their version/kind checks — that is where the real work is.
+
+  **Stays in broker.rs:** `BrokerCore`/`Queue`/`PendingPrompt`/`ArmToken`,
+  the daemon loop (`run`, `handle_connection`, `handle_decider`,
+  `decide_interactive`, `announce*`), and the core-behaviour tests.
+  **Pure move, zero format change** — the bytes on the wire are identical;
+  `tests/broker_integration.rs` + `tests/proxy_integration.rs` are the gate.
+
+  **Commit:** `♻️ refactor: the wire protocol moves out of the broker module`
+
+- [ ] 9.4 Thin the relay's message helpers (after 9.2 has shrunk mod.rs)
+
+  The sweep found the borrow-splitting pattern (`Relay` → `RelayContext`,
+  rebuilt per message) leaking into high-arity signatures:
+
+  - [ ] 9.4a **`ParsedMessage`** — a small struct `{dir, sender, desc, msg,
+    raw}` replacing the 5–8-arg lists of `forward`, `observe_selection_write`,
+    `intercept`, `intercept_registry`. `down` stays a parameter (it is the
+    socket for error injection, not message state). Borrow lifetimes: the
+    struct holds references only, never owns — `RelayContext`'s disjoint-
+    borrow property is unchanged.
+  - [ ] 9.4b **Group the gate trio** for `expire_held`/`release_held`/
+    `clear_release_map_entry` (currently 6–7 loose field references each).
+    These were written with explicit args so the tests drive them without a
+    full `Relay` — keep that property with a small `HoldCtx`-style struct
+    (or a test-only constructor), don't lose it by folding them into
+    `&mut self` methods.
+  - [ ] 9.4c The `if let (true, Some(g)) = (!matches!(selection, "drag"),
+    self.gate.as_mut())` tuple pattern in `observe_selection_write` →
+    a plain nested `if let`.
+
+  One commit per sub-task; the borrow checker is the referee — if 9.4b fights
+  back, stop and leave it (the sweep flagged it, not the compiler).
+
+- [ ] 9.5 ReleaseMap poison guard — **needs a decision before landing**
+
+  `map.lock().unwrap()` appears in the relay threads *and* in
+  `handle_arm_request` on the event-loop thread. A panicking relay (e.g. the
+  guarded `slot_mut(...).unwrap()`) poisons the shared map, and the next
+  `apse arm --out` then panics the *event loop* — taking down the whole
+  proxy. Options: (a) `unwrap_or_else(|e| e.into_inner())` at the sites —
+  the map's invariant is weak (a name → fd map; a stale entry is already
+  handled: the poke fails, the caller re-copies); (b) keep fail-closed (the
+  project's model) and document the failure mode. **Recommend (a)**, but it
+  is a behaviour change — record it as a decision (#55+) if accepted.
+
+  **Parked with it:** splitting `tests/proxy_integration.rs` (4766 lines,
+  three embedded harnesses) — high churn, low value while it works; revisit
+  only if it starts getting in the way.
+
+- [ ] 9.6 Docs follow-through
+
+  AGENTS.md layout (the new modules: `sidecar.rs`, `proxy/copy_out_gate.rs`,
+  `proxy/signals.rs`, `protocol.rs`), the PLAN.md status/change-log line,
+  LESSONS.md if anything durable surfaced, README if its module map names
+  these. Repo pattern: the docs commit follows the code commit.
 
 ## 8. Risks / things to watch
 
