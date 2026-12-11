@@ -47,6 +47,17 @@
 # to the exact action code that ran. Re-pinning is a deliberate,
 # reviewed change.
 #
+# The SBOM follows the cert-manager-webhook-hostup pattern: the release
+# job workspace-scans the checkout with anchore/sbom-action (syft),
+# which reads Cargo.lock via its rust-cargo-lock cataloger — the SBOM
+# is the dependency graph Cargo resolved (exact versions, PURLs),
+# not the compiled binary; license fields are NOASSERTION there (the
+# cataloger does not resolve per-crate licenses — cargo-deny in CI is
+# the license gate). The SBOM ships as a release asset and gets an
+# in-toto attestation (actions/attest --sbom-path) under the workflow's
+# OIDC identity, stored in GitHub's attestation store like the SLSA
+# provenance.
+#
 # The checkouts use persist-credentials: false: no job pushes to the
 # git remote (the release job's tag fetch works unauthenticated — the
 # repo is public), so the GITHUB_TOKEN never sits in .git/config
@@ -172,8 +183,13 @@ jobs:
       actions: read
       # Publish the release and upload the assets.
       contents: write
-      # Mint the OIDC token cosign's keyless (fulcio) signing needs.
+      # Mint the OIDC token cosign's keyless (fulcio) signing needs,
+      # and the one the SBOM attestation is made under.
       id-token: write
+      # Persist the SBOM attestation in GitHub's attestation store.
+      attestations: write
+      # actions/attest records the attestation's build metadata too.
+      artifact-metadata: write
     steps:
       # The tag's commit — and, via the fetch in the next step, the
       # annotated tag's message: the release body comes from the tag.
@@ -201,6 +217,28 @@ jobs:
           path: artifacts
       - name: Flatten
         run: find artifacts -type f -exec mv {} . \;
+      # The SBOM documents the Cargo.lock dependency graph this release
+      # was built from (syft's rust-cargo-lock cataloger; see the header
+      # for what that does and does not cover). Written to the
+      # workspace, uploaded as a release asset below, and attested after
+      # this. The SHA is the same v0.24.4 pin as cert-manager-webhook-
+      # hostup's release workflow — one syft version across both repos.
+      - name: Generate SBOM
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          output-file: sbom.spdx.json
+          format: spdx-json
+          upload-release-assets: false
+          upload-artifact: false
+      # Attest the SBOM with a Sigstore-signed in-toto attestation bound
+      # to this workflow's OIDC identity, stored in GitHub's
+      # attestations API (the same store as the build job's SLSA
+      # provenance — queryable via `gh attestation`) and deliberately
+      # not a separate asset; the SPDX file itself is the release asset.
+      - name: Attest the SBOM
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          sbom-path: sbom.spdx.json
       # The SHA is cosign-installer v4.1.4 (newest; the installer just
       # downloads the cosign release pinned below).
       - name: Install cosign
@@ -223,14 +261,18 @@ jobs:
           done
       # After signing, so the sums cover the bundles as well.
       - name: Generate SHA256SUMS
-        run: sha256sum apse_* > SHA256SUMS
+        # apse_* covers the binaries and their .sigstore.json bundles;
+        # the SBOM joins the sums as well (it ships in the release too).
+        run: sha256sum apse_* sbom.spdx.json > SHA256SUMS
       - name: Publish release
         uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           # apse_* covers the built binaries (one for now) and their
-          # .sigstore.json bundles (the sums cover both).
+          # .sigstore.json bundles (the sums cover both), plus the
+          # SBOM.
           files: |
             apse_*
+            sbom.spdx.json
             SHA256SUMS
           # The body is the tag's curated notes when the tag is
           # annotated; with a lightweight tag (no notes file written)
