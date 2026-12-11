@@ -54,7 +54,8 @@ it before non-trivial changes (the full write-ups live in
     (convention-adaptive ID layout), interface tables (generated),
     global allowlist policy, the selection receive-gate (detects app
     writes/clears via `ClipboardGate::set_selection` and rate-limits the
-    copy-out notification), the copy-out gate (6.5.9, `CopyOutGate` —
+    copy-out notification), the copy-out gate (6.5.9, `copy_out_gate.rs`:
+    `CopyOutGate` —
     the app's `set_selection` is held per selection, audited
     `gate=held`, replaced/expired (source destroy, 30 s TTL), and
     released on a poke over the per-relay release socketpair — the
@@ -65,16 +66,31 @@ it before non-trivial changes (the full write-ups live in
     broker client, `audit.rs` (one size-only
     `key=value` record per `set`/`read`/`clear`/`serve` under the
     `audit` log target), and the signalfd loop
-    (`run_signal_loop`/`re_exec`; SIGHUP → rebuild)
+    (`signals.rs`: `run_signal_loop`/`re_exec`; SIGHUP → rebuild)
   - `broker.rs` — the broker daemon: N-D-JSON, one consent
     `clipboard-read` request/response *and* one one-way
     `clipboard-write` notification *and* one one-shot `clipboard-arm`
-    pre-authorization per connection (decision #53); also home to the
-    `clipboard-arm-release` request/ack (6.5.9) — encoded here but
-    served by the relay's event loop over its per-instance arm socket,
-    not by this daemon; in interactive mode a session decision socket
-    (`decision.sock`, bound once for the life of the session) carries
-    `decide`'s list/decide requests over a poll(2) main loop
+    pre-authorization per connection (decision #53); the wire grammar
+    — including the 6.5.9 `clipboard-arm-release` request/ack, which
+    the relay's event loop serves over its per-instance arm socket
+    rather than this daemon — lives in `src/protocol.rs` (task 9.3);
+    the daemon keeps the core + loop. In interactive mode a session
+    decision socket (`decision.sock`, bound once for the life of the
+    session) carries `decide`'s list/decide requests over a poll(2)
+    main loop
+  - `protocol.rs` — the N-D-JSON consent wire protocol (task 9.3):
+    the message structs (`clipboard-read`/`clipboard-write`/
+    `clipboard-arm` + the arm-release request/ack + the decision-
+    socket grammar), the versioned codec (every decoder runs the
+    `v`/`kind` envelope check), and the roundtrip tests; shared by
+    the relay's broker client, the broker daemon, the `decide`/`arm`
+    CLI, and the relay's arm-socket handler
+  - `sidecar.rs` — the helpers the `dbus-proxy` + `xwayland` sidecars
+    share (task 9.1): the instance-naming trio, `validate_id`, the
+    signal → action map, `terminate_child` (TERM → 2 s → KILL), and
+    the lifetime socketpair (`fds::create_socketpair` + the child-end
+    CLOEXEC clear). The `poll(signalfd, pidfd)` loops stay in each
+    satellite — their readiness gates genuinely differ
   - `focus.rs` — the `apse arm --focus` target resolution: a dual-dialect
     i3-IPC client (sway: 6-byte magic + u32 length + u32 type; classic:
     u32 magic + u32 length + u16 type) that reads the GET_TREE reply by
@@ -440,8 +456,9 @@ it before non-trivial changes (the full write-ups live in
   `SigSet::all()` (sigfillset, all 64 bits) minus those seven — never by
   iterating nix's `Signal` enum, which stops at 31 and would leave the
   real-time range (34-64) at its default-terminate disposition, letting
-  a same-uid process kill apse with `kill -34` (see
-  `proxy::proxy_signal_mask`).
+  a same-uid process kill apse with `kill -34` (the builder is
+  `fds::signal_mask`, shared by every loop; the contract tests live
+  in `src/fds.rs` and `src/proxy/signals.rs`).
 - **`unsafe` hygiene convention:** every `unsafe` block whose
   safety rests on something this code does — an fd/file
   ownership handoff (`from_raw_fd`/`borrow_raw`, a close whose

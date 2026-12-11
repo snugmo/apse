@@ -1323,3 +1323,22 @@ write-up.
     inside `$(…)` inside a double-quoted `bash -c` string breaks
     the parse and aborts the *rest* of the script — keep probe
     scripts awk-free.
+
+102. **`cargo fmt` on the dev machine rewrites two committed-clean
+    files.** The local rustfmt 1.11.0 drifts from the toolchain that
+    formatted `src/sandbox/mounts.rs` + `tests/sandbox_integration.rs`
+    (the `1954071` era): a blanket `cargo fmt` during a refactor
+    sweeps them, and CI's runner toolchain does *not* agree with the
+    local one. In an in-scope refactor: `cargo fmt`, then
+    `git checkout` those two files if the sweep touched them — never
+    commit the drift (LESSONS #8). — *phase-9 refactors, 2026-12-11.*
+
+103. **This container's sandbox-test baseline is 23 env failures.**
+    No session bus + read-only `/sys/fs/cgroup` → 23 sandbox tests
+    fail here regardless of the diff (they need the dev VM — AGENTS.md
+    "CI runs on a headless runner"). Verify refactors with
+    `cargo test --locked --no-fail-fast -- --test-threads=1` (plain
+    `cargo test` fail-fasts after the first failing binary and hides
+    the later targets) and prove zero new failures by diffing the
+    failure list against a stashed-HEAD run. — *phase-9 refactors,
+    2026-12-11.*

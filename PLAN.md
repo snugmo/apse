@@ -8,7 +8,7 @@ Underneath: **v2.33** (2026-11-13; enforcing, kernel 7.2.15). Task 8.7 — in-sa
 
 Underneath: **v2.32** (2026-11-13; enforcing, kernel 7.2.15). Task 8.8 — the dedicated-type exec world (the `ip`/`hostname` denial class): the exec grants target the base **`application_exec_type`** attribute (311 compiled members, a strict subset of `exec_type`'s 1048; it excludes the init scripts, server daemons and inetd services a real-uid app should never exec — plus the generic catch-alls `bin_t`/`shell_exec_t`/`usr_t`, which are *not* members and keep their enumerated rules). Both levels (app `apse_t`; child `apse_app_t`). No `noatsecure` at either level: a setuid exec runs setuid-stripped (secure-exec) — `su` execs but cannot authenticate (its `unix_chkpwd` helper is equally stripped), no escalation; `pkexec` (not a member) stays denied. The app transitions stay **enumerated** (a generic attribute-object `typetransition` is infeasible — the transition table is single-valued on (subject, objtype, class), and `xserver_exec_t`, a member, must keep its own `xserver_t` target): two were added (`mozilla_exec_t`, `hostname_exec_t`). The functional wave: `process:setcap` (`ip`'s self-`capset`, self-only, privilege-neutral) and a `netlink_route_socket` self-grant (RTNL: this 7.2 kernel's netlink classes carry separate `nlmsg_read`/`nlmsg_write` permissions and `getsockname` is the distinct `getattr`; the socket is born in the creator's context, so the grant is self-targeted and MCS-bounded). Deliberately left denied: `ping`/`traceroute`-class raw and ICMP sockets (packet-sniffing in a shared netns — a separate policy decision), `netlink_audit_socket` (8.7), and `journalctl`'s journal reads (the fresh `/run` carries no runtime journal; the persistent one is host data). `exec_type:file:getattr` *stays* — it is now *precisely* the stat() path to the `exec_type` remainder outside `application_exec_type` (the daemon/init trees). The module is net +4 (297 → 301: 291 allow + 10 typetransition). The broad `file_type:* map` grant (v2.25) remains dropped: A/B-verified inert on this kernel, `open()` gates file access (LESSONS #71). The v2.24/2.25 /proc closure is preserved.
 
-**Open:** **Phase 9** (the architecture quality sweep, proposed 2026-12-11 — four behaviour-preserving refactors from the 2026-12-11 sweep; see §7 for the task list). **6.4** (the varlink tier) — parked until a released systemd ships `PIDs` in scope contexts (re-checked 2026-11-04: v263 still in development; Fedora 45's 262.1 has no user-bus varlink socket). **6.5.9** (the per-instance copy-out gate) — implemented and tested (v2.38); remaining: live-desktop field verification (`arm --out --focus`, the two-sandboxed-instance full chain, the notification UX) and the confined-mode SELinux treatment of the parent-level arm socket (cf. decision #48). Deferred denial classes (user's call, accepted — not sandbox use cases): fish's completion *executing* the enumerated *daemon/init* admin tools (the v2.32 `application_exec_type` grant covers the dedicated user-tool types, so only the excluded daemon/init remainder stays denied), the `find /` class, the metadata sweeps (`getfattr -R`; the python3 man readlink sweep), and the `ping`/`traceroute` raw/ICMP socket class (a sniffing capability in a shared netns — a separate policy decision if it ever becomes a use case).
+**Open:** **Phase 9** (the architecture quality sweep — 9.1–9.4 + 9.6 landed 2026-12-11: `21b659d`, `766470e`+`7605d1d`, `9ba02e0`, `b9e61da`+`abd6386`, docs follow-through; **9.5 parked** — the ReleaseMap poison guard awaits a decision; see §7). **6.4** (the varlink tier) — parked until a released systemd ships `PIDs` in scope contexts (re-checked 2026-11-04: v263 still in development; Fedora 45's 262.1 has no user-bus varlink socket). **6.5.9** (the per-instance copy-out gate) — implemented and tested (v2.38); remaining: live-desktop field verification (`arm --out --focus`, the two-sandboxed-instance full chain, the notification UX) and the confined-mode SELinux treatment of the parent-level arm socket (cf. decision #48). Deferred denial classes (user's call, accepted — not sandbox use cases): fish's completion *executing* the enumerated *daemon/init* admin tools (the v2.32 `application_exec_type` grant covers the dedicated user-tool types, so only the excluded daemon/init remainder stays denied), the `find /` class, the metadata sweeps (`getfattr -R`; the python3 man readlink sweep), and the `ping`/`traceroute` raw/ICMP socket class (a sniffing capability in a shared netns — a separate policy decision if it ever becomes a use case).
 
 ### Change log (newest first)
 
@@ -404,7 +404,7 @@ The clipboard branch built the `--proxy` relay and the host-side broker as its o
 
   **Verify:** the full suite; an enforcing field run on the dev VM (foot + a shell app — zero denials; the audit loop surfaces any build-side grant the prediction missed); the user's ostree machine (the 0.2.0 release round-trip: the new binary + module, then the previously-failing invocation — this exercises the ostree-specific legs the dev box cannot: `/opt` → `/usr` as a link, the `/home` → `/var/home` carry).
 
-### Phase 9 — Architecture quality sweep (proposed 2026-12-11)
+### Phase 9 — Architecture quality sweep (2026-12-11; 9.1–9.4 + 9.6 landed, 9.5 parked)
 
 > From the 2026-12-11 architecture sweep. **Scope discipline:** every task
 > here is a *behaviour-preserving* move — no wire-format, semantic, or
@@ -454,18 +454,18 @@ The clipboard branch built the `--proxy` relay and the host-side broker as its o
 
   **Commit:** `♻️ refactor: the sidecars share their helpers (src/sidecar.rs)`
 
-- [x] 9.2 Split `proxy/mod.rs` (2674 lines → the event loop + Relay only)
+- [x] 9.2 Split `proxy/mod.rs` (2674 lines → the event loop + Relay only) (done 2026-12-11, `766470e` + `7605d1d`; mod.rs 2674 → 1994)
 
   The submodules exist (audit, clipboard, objects, policy, wire, interfaces),
   but mod.rs still hosts three clusters that belong in their own files:
 
-  - [x] 9.2a **`src/proxy/copy_out_gate.rs`**: `CopyOutGate`, `HeldWrite`,
+  - [x] 9.2a (`766470e`) **`src/proxy/copy_out_gate.rs`**: `CopyOutGate`, `HeldWrite`,
     `gate_socketpair`, the `POKE_CLIPBOARD`/`POKE_PRIMARY` constants and the
     probe/TTL constants, plus their tests (~250 lines incl. tests). While
     moving, fix the `CopyOutGate::note` static (a free function wearing an
     associated-function costume — it takes `(clipboard, broker, selection)`,
     not `self`): make it a free function in the new module.
-  - [x] 9.2b **`src/proxy/signals.rs`**: the signalfd cluster —
+  - [x] 9.2b (`7605d1d`) **`src/proxy/signals.rs`**: the signalfd cluster —
     `run_signal_loop`, `interpret_signal`/`handle_signal`/`interpret_*`,
     `re_exec`, `osstring_bytes_to_cstring`, `SignalAction`. Re-export
     `LoopEnd` and `run_signal_loop` from mod.rs so `main.rs` is untouched.
@@ -480,7 +480,7 @@ The clipboard branch built the `--proxy` relay and the host-side broker as its o
 
   **Commit:** `♻️ refactor: the copy-out gate and the signal loop leave proxy/mod.rs`
 
-- [x] 9.3 Move the N-D-JSON wire protocol out of `broker.rs` — `src/protocol.rs`
+- [x] 9.3 Move the N-D-JSON wire protocol out of `broker.rs` — `src/protocol.rs` (done 2026-12-11, `9ba02e0`)
 
   **The problem:** the protocol structs and codec live in the *daemon*
   module, but `ArmRelease`/`ArmReleaseAck` are never served by the daemon —
@@ -510,7 +510,7 @@ The clipboard branch built the `--proxy` relay and the host-side broker as its o
 
   **Commit:** `♻️ refactor: the wire protocol moves out of the broker module`
 
-- [x] 9.4 Thin the relay's message helpers (after 9.2 has shrunk mod.rs)
+- [x] 9.4 Thin the relay's message helpers (after 9.2 has shrunk mod.rs) (done 2026-12-11, `b9e61da` + `abd6386`)
 
   The sweep found the borrow-splitting pattern (`Relay` → `RelayContext`,
   rebuilt per message) leaking into high-arity signatures:
@@ -520,7 +520,7 @@ The clipboard branch built the `--proxy` relay and the host-side broker as its o
     `intercept`, `intercept_registry`. `down` stays a parameter (it is the
     socket for error injection, not message state). Borrow lifetimes: the
     struct holds references only, never owns — `RelayContext`'s disjoint-
-    borrow property is unchanged. (done 2026-12-11; `sender`/`desc` verified
+    borrow property is unchanged. (done 2026-12-11, `b9e61da`; `sender`/`desc` verified
     `&'static` — `sender_interface`/`match_desc` resolve against the shared
     protocol tables; 9.4c folded into this commit.)
   - [x] 9.4b **Group the gate trio** for `expire_held`/`release_held`/
@@ -528,7 +528,7 @@ The clipboard branch built the `--proxy` relay and the host-side broker as its o
     These were written with explicit args so the tests drive them without a
     full `Relay` — keep that property with a small `HoldCtx`-style struct
     (or a test-only constructor), don't lose it by folding them into
-    `&mut self` methods. (done 2026-12-11 as `HeldCtx` — but only for
+    `&mut self` methods. (done 2026-12-11, `abd6386`, as `HeldCtx` — but only for
     `expire_held`/`release_held`. `clear_release_map_entry` stays a
     three-argument primitive: it needs only `release_map` + `release_write`,
     and three of its four call sites — the destroy expiry in
@@ -563,7 +563,7 @@ The clipboard branch built the `--proxy` relay and the host-side broker as its o
   three embedded harnesses) — high churn, low value while it works; revisit
   only if it starts getting in the way.
 
-- [ ] 9.6 Docs follow-through
+- [x] 9.6 Docs follow-through (done 2026-12-11, with the commit recording the phase's hashes)
 
   AGENTS.md layout (the new modules: `sidecar.rs`, `proxy/copy_out_gate.rs`,
   `proxy/signals.rs`, `protocol.rs`), the PLAN.md status/change-log line,

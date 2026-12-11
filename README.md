@@ -374,8 +374,8 @@ cross-instance leak the prompt exists to close).
 ## The `apse` binary
 
 Seven subcommands (the relay logic lives in `src/proxy/`, the broker in
-`src/broker.rs`, the `--focus` resolution in `src/focus.rs`, the
-sandbox in `src/sandbox/`):
+`src/broker.rs`, the wire protocol in `src/protocol.rs`, the `--focus`
+resolution in `src/focus.rs`, the sandbox in `src/sandbox/`):
 1. **`run`** — run a command inside the sandbox (the `S → A → B`
    pipeline above). Options: `--app-id` / `--instance-id` (default `app`
    / `1`; feed the UTS hostname (`apse-<app>-<instance>`) and the
