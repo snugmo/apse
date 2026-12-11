@@ -8,9 +8,9 @@
 #
 # Socket-activated by apse-broker.socket: systemd passes the
 # listening socket via LISTEN_FDS and this service consumes it with
-# --socket-activation. Any request from a proxy (a dropped read,
-# a copy-out notification, an arm) wakes it; when none has asked
-# for a while it stays dormant.
+# --socket-activation. Any request wakes it — a dropped read or a
+# copy-out notification (both from a proxy), or an arm (from the
+# `apse arm` CLI); when none has asked for a while it stays dormant.
 #
 # The binary is expected at /usr/local/bin/apse (build it with
 # `cargo build --release`); override ExecStart in a drop-in if yours

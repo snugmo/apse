@@ -32,8 +32,6 @@
 Description=apse prompt broker socket
 PartOf=graphical-session.target
 After=graphical-session.target
-Conflicts=wayland-session-shutdown.target
-Before=wayland-session-shutdown.target
 PropagatesStopTo=%N.service
 
 [Socket]
