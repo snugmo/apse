@@ -241,14 +241,21 @@ it before non-trivial changes (the full write-ups live in
   nesting-aware contour winding check plus a per-group pixel comparison
   of the RSVG render against FreeType at the baker's exact geometry
   (tolerances calibrated against the `all_cubic=False` failure).
+  `scripts/check_doc_refs.py` checks the docs' references against the
+  repo (cited commit hashes exist, anchored repo paths exist,
+  `LESSONS #N` references resolve) — CI runs it; external commits and
+  justified false positives go in the script's lists.
 - `.github/workflows/ci.yml` — the full CI gate, run on pushes to `main`
   only (single-developer repo, so `main` is the merge point and the gate
   for it): compile + the two table sync-checks (`wlr_tables.rs` is
   rebuilt by the compiler from the vendored protocol XMLs,
   `interfaces.rs` is diffed against the generator output), `rustfmt`,
   `clippy` (deny warnings), `actionlint` (version-pinned
-  `go install`, config auto-detected), and the full test suite, run
-  single-threaded — all on the `rust-toolchain.toml`-pinned toolchain
+  `go install`, config auto-detected), the doc-reference check
+  (`scripts/check_doc_refs.py`: cited commit hashes exist, cited repo
+  paths exist, `LESSONS #N` references resolve), and the full test
+  suite, run single-threaded — all on the `rust-toolchain.toml`-pinned
+  toolchain
   (the pin is what keeps rustfmt/clippy identical across machines,
   LESSONS #102). It runs on `ubuntu-latest` (Ubuntu 26.04), a headless
   runner: the workflow first disables Ubuntu's default AppArmor
