@@ -246,7 +246,8 @@ it before non-trivial changes (the full write-ups live in
   for it): compile + the two table sync-checks (`wlr_tables.rs` is
   rebuilt by the compiler from the vendored protocol XMLs,
   `interfaces.rs` is diffed against the generator output), `rustfmt`,
-  `clippy` (deny warnings), and the full test suite, run
+  `clippy` (deny warnings), `actionlint` (version-pinned
+  `go install`, config auto-detected), and the full test suite, run
   single-threaded — all on the `rust-toolchain.toml`-pinned toolchain
   (the pin is what keeps rustfmt/clippy identical across machines,
   LESSONS #102). It runs on `ubuntu-latest` (Ubuntu 26.04), a headless
@@ -284,8 +285,8 @@ it before non-trivial changes (the full write-ups live in
   Adapted from flue's `release.yaml` (a Go/image workflow); the
   signing/provenance pattern (cosign bundles in the release, SLSA
   attestation in the store) follows it.
-- `.github/actionlint.yaml` — the actionlint config (local dev lint
-  only — CI does not run it): declares `ubuntu-26.04` as a known
+- `.github/actionlint.yaml` — the actionlint config (CI runs it — the
+  "Actionlint" step in `ci.yml`): declares `ubuntu-26.04` as a known
   runner label, since the actionlint release in use predates the
   2026-10-19 `ubuntu-latest` migration and its built-in label table
   does not list it

@@ -19,7 +19,8 @@
 #    under protocols/) adds or renames an interface and the table is
 #    not regenerated, this step fails the build.
 #
-# 3. the usual gates: rustfmt, clippy (deny warnings), the test suite.
+# 3. the usual gates: rustfmt, clippy (deny warnings), actionlint,
+#    the test suite.
 #
 # The test step needs one environment tweak first: Ubuntu 24.04+
 # (the `ubuntu-latest` runner is 26.04) enables
@@ -75,6 +76,16 @@ jobs:
 
       - name: Clippy
         run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Actionlint (workflow lint)
+        # The config (.github/actionlint.yaml — the runner labels this
+        # actionlint release's table predates) is read automatically.
+        # Version-pinned `go install`: the module proxy verifies via
+        # the checksum DB, no third-party action — the release
+        # workflow's policy applied to CI.
+        run: |
+          go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
+          "$(go env GOPATH)/bin/actionlint"
 
       - name: Enable unprivileged user namespaces for the sandbox tests
         # Ubuntu's AppArmor restriction (on by default since 24.04)
