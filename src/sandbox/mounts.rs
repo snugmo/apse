@@ -161,7 +161,7 @@ pub(crate) fn app_state_dir(cfg: &SandboxConfig) -> Result<String> {
 /// Create the app's private state tree (decision #43): the state
 /// root, its five content subdirs, and — for every home/XDG target
 /// that sits under the home — the matching subpath *inside the
-/// private home* (the bind targets of step 7), all mode 0700. Runs
+/// private home* (the bind targets of step 5), all mode 0700. Runs
 /// in S on the host, before any fork; idempotent (the tree is
 /// persistent app state and a run never removes it). In confined
 /// mode it also runs the one-time migration of the whole
@@ -517,7 +517,7 @@ pub(crate) fn etc_hosts_content(hostname: &str) -> String {
 /// (LESSONS #91). Recreating the file is always safe: a fresh
 /// inode takes the filetrans result for whichever mode creates it,
 /// and a concurrent reader (the sandbox binds the file by inode at
-/// step 7.5) keeps the old inode regardless.
+/// step 6) keeps the old inode regardless.
 fn write_etc_file(path: &str, content: &str) -> Result<()> {
     match std::fs::write(path, content) {
         Ok(()) => Ok(()),

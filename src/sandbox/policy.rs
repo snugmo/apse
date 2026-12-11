@@ -100,7 +100,7 @@ pub(crate) fn capability_set(config: &SandboxConfig, instance_dir: &Path) -> Res
     // matches the inode chain of the resolved path — a submount is
     // an extra step between the granted ancestor and the file). Only
     // existing targets are granted: a missing custom XDG dir is not
-    // bind-mounted either (step 7), so granting it would be dead
+    // bind-mounted either (step 5), so granting it would be dead
     // weight (and a hard error, since `allow_path` needs a path).
     let home = std::env::var("HOME").context("HOME is required for the home grant")?;
     for b in mounts::home_xdg_targets(&home) {

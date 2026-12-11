@@ -509,7 +509,8 @@ pub(crate) struct XwaylandArgs {
     #[arg(long, value_name = "BIN")]
     pub(crate) xwayland_bin: Option<String>,
     /// Run rootless (the default: the window integrates with the
-    /// desktop) or as a framed window (`--no-rootless`).
+    /// desktop). Rootless is the only mode — no flag requests a
+    /// framed window.
     #[arg(long, default_value_t = true)]
     pub(crate) rootless: bool,
 }

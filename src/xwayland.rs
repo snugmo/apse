@@ -107,7 +107,7 @@ pub struct Config {
     pub wayland_display: String,
     /// The Xwayland binary (default `Xwayland`, resolved on `PATH`).
     pub xwayland_bin: String,
-    /// Run rootless (the default) or as a framed window.
+    /// Run rootless (the only mode the CLI exposes).
     pub rootless: bool,
 }
 
