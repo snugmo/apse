@@ -318,6 +318,14 @@ it before non-trivial changes (the full write-ups live in
 
 ## Facts
 
+*(Canonical split: README.md is the architecture/behavior doc. The
+facts below keep the agent-operational detail — test commands, CI
+quirks, conventions — and may restate architecture facts; where the
+two disagree, README.md + PLAN.md win. Several facts are currently
+stated in both places (SIGHUP semantics, the signal-mask contract,
+the broker kinds, the MCS story, the copy-out gate) — duplication
+pending canonicalization; when editing one, update the other.)*
+
 - Target: Fedora 45, user-level systemd, sway/wlroots desktop. No
   containers: the sandbox is created by `apse` itself (namespaces,
   private rootfs, landlock+seccomp via `nono`) — see PLAN.md. The

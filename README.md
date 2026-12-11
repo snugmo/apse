@@ -570,9 +570,10 @@ apse arm --out --app-id rustrover --instance-id 1   # or: --out --focus
 ```
 
 — which forwards the stored `set_selection` (audited `gate=released`)
-and answers with the ack. The relay binds the per-instance arm socket
-under `$XDG_RUNTIME_DIR/apse/` for as long as it runs (the path is
-*outside* the instance dir, so the sandboxed app cannot reach it).
+and answers with the ack. The arm socket lives under
+`$XDG_RUNTIME_DIR/apse/`, deliberately *outside* the instance dir so
+the sandboxed app cannot reach it — the full hold/release mechanics
+and the self-arm rationale are in the copy-out-gate bullet above.
 
 Then point the app at the public socket from its profile and start it
 **without** `--wayland` (the relay owns the tagged socket — `run` must
