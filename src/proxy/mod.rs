@@ -374,6 +374,32 @@ struct Relay {
     release_map: Option<ReleaseMap>,
 }
 
+/// One parsed message as the per-message helpers see it: the
+/// message-scoped data (direction, sender, descriptor, parsed args,
+/// raw bytes) gathered into a single value, so the helpers take one
+/// argument instead of 5–8 loose ones. References only, never owns:
+/// `sender`/`desc` are `&'static` (the interface tables live for the
+/// process), and `msg`/`raw` borrow the parse locals of
+/// [`RelayContext::forward`] — nothing here borrows the [`Relay`],
+/// so [`RelayContext`]'s disjoint-borrow property is unchanged.
+struct ParsedMessage<'a> {
+    /// Which way the message travels (app → proxy → compositor, or
+    /// the reverse).
+    dir: Dir,
+    /// The interface the message was sent on (a `&'static` table
+    /// entry — `sender_interface` resolves against the shared
+    /// protocol tables).
+    sender: &'static Interface,
+    /// The request/event descriptor the opcode names (also
+    /// `&'static` — `match_desc` reads the same shared tables).
+    desc: &'static MessageDesc,
+    /// The parsed arguments (borrowed from the parse in `forward`).
+    msg: &'a Message<u32, OwnedFd>,
+    /// The original wire bytes (borrowed from `forward`'s parameter;
+    /// a held write stores a copy, a forwarded message sends these).
+    raw: &'a [u8],
+}
+
 /// The per-message view of a relay's shared state: the disjoint
 /// borrows [`Relay::pump`] hands to [`RelayContext::forward`] and its
 /// two helpers (the selection-write observer and the interceptor).
@@ -967,12 +993,19 @@ impl<'a> RelayContext<'a> {
         self.clipboard.observe(dir, sender, desc, &msg);
 
         // ---- Phase 6 + 9: a selection write or clear (the app's
-        if self.observe_selection_write(dir, sender, desc, &msg, raw) {
+        let parsed = ParsedMessage {
+            dir,
+            sender,
+            desc,
+            msg: &msg,
+            raw,
+        };
+        if self.observe_selection_write(&parsed) {
             return Ok(());
         }
 
         // ---- Phase 2 + 3 (+ 5): the interceptors. ----
-        let action = self.intercept(down, dir, desc, sender, &msg)?;
+        let action = self.intercept(down, &parsed)?;
 
         if matches!(action, ForwardAction::Drop) {
             // `scratch` (any fds belonging to this message) is dropped
@@ -1028,21 +1061,16 @@ impl<'a> RelayContext<'a> {
     // to release. A `set` that was *held* is the only write the
     // relay never forwarded, so the source object is still alive
     // (the compositor never learned of it) and can be destroyed.
-    fn observe_selection_write(
-        &mut self,
-        dir: Dir,
-        sender: &Interface,
-        desc: &MessageDesc,
-        msg: &Message<u32, OwnedFd>,
-        raw: &[u8],
-    ) -> bool {
-        if let Some((selection, write)) = ClipboardGate::set_selection(dir, sender, desc, msg) {
+    fn observe_selection_write(&mut self, parsed: &ParsedMessage) -> bool {
+        if let Some((selection, write)) =
+            ClipboardGate::set_selection(parsed.dir, parsed.sender, parsed.desc, parsed.msg)
+        {
             match write {
                 SelectionWrite::Set => {
                     // The app's source the selection is set to (the
                     // first argument; the bookkeeping guarantees the
                     // object is one this client created).
-                    let source_id = match msg.args.first() {
+                    let source_id = match parsed.msg.args.first() {
                         Some(Argument::Object(id)) => *id,
                         _ => 0,
                     };
@@ -1056,12 +1084,13 @@ impl<'a> RelayContext<'a> {
                     // The tripwire still fires on the hold. A `drag`
                     // `set` (a `start_drag`) is out of scope and
                     // stays pass-through.
-                    let held = if let (true, Some(g)) =
-                        (!matches!(selection, "drag"), self.gate.as_mut())
+                    let mut held = false;
+                    if !matches!(selection, "drag")
+                        && let Some(g) = self.gate.as_mut()
                     {
                         let now = Instant::now();
                         *g.slot_mut(selection).unwrap() = Some(HeldWrite {
-                            raw: raw.to_vec(),
+                            raw: parsed.raw.to_vec(),
                             source_id,
                             expires_at: now + g.ttl,
                         });
@@ -1075,8 +1104,9 @@ impl<'a> RelayContext<'a> {
                             payload_bytes: None,
                         });
                         fire_copy_out_notification(self.clipboard, self.broker, selection);
-                        true
-                    } else {
+                        held = true;
+                    }
+                    if !held {
                         self.audit.audit(&AuditRecord {
                             selection,
                             action: "set",
@@ -1087,8 +1117,7 @@ impl<'a> RelayContext<'a> {
                             payload_bytes: None,
                         });
                         fire_copy_out_notification(self.clipboard, self.broker, selection);
-                        false
-                    };
+                    }
                     if held {
                         // The held write is not forwarded (the
                         // compositor never sees it), so undo the
@@ -1134,14 +1163,14 @@ impl<'a> RelayContext<'a> {
             }
         }
 
-        if dir == Dir::ClientToServer
-            && desc.name == "destroy"
+        if parsed.dir == Dir::ClientToServer
+            && parsed.desc.name == "destroy"
             && matches!(
-                sender.name,
+                parsed.sender.name,
                 "wl_data_source" | "zwp_primary_selection_source_v1"
             )
             && let Some(g) = self.gate.as_mut()
-            && let Some(selection) = g.expire_source(msg.sender_id)
+            && let Some(selection) = g.expire_source(parsed.msg.sender_id)
         {
             debug!(
                 "{selection} gate: the app destroyed the source of the held write; \
@@ -1192,33 +1221,32 @@ impl<'a> RelayContext<'a> {
     // closed.
     /// The interceptors (Phase 2+3+5+6+9): the selection read gate,
     /// the serve audit (the copy-out), and the global allowlist.
-    /// Everything not matched is forwarded.
+    /// Everything not matched is forwarded. (`down` is the socket
+    /// the injected `wl_display.error` of a rejected `bind` goes
+    /// back on; it is the connection, not message state.)
     fn intercept(
         &mut self,
         down: &ProxySocket,
-        dir: Dir,
-        desc: &MessageDesc,
-        sender: &Interface,
-        msg: &Message<u32, OwnedFd>,
+        parsed: &ParsedMessage,
     ) -> Result<ForwardAction, RelayEnd> {
-        if dir == Dir::ClientToServer
-            && desc.name == "receive"
+        if parsed.dir == Dir::ClientToServer
+            && parsed.desc.name == "receive"
             && matches!(
-                sender.name,
+                parsed.sender.name,
                 "wl_data_offer" | "zwp_primary_selection_offer_v1"
             )
         {
-            self.intercept_selection_read(sender, msg)
-        } else if dir == Dir::ServerToClient
-            && desc.name == "send"
+            self.intercept_selection_read(parsed.sender, parsed.msg)
+        } else if parsed.dir == Dir::ServerToClient
+            && parsed.desc.name == "send"
             && matches!(
-                sender.name,
+                parsed.sender.name,
                 "wl_data_source" | "zwp_primary_selection_source_v1"
             )
         {
-            self.intercept_selection_serve(sender, msg)
-        } else if sender.name == "wl_registry" {
-            self.intercept_registry(down, dir, desc, msg)
+            self.intercept_selection_serve(parsed.sender, parsed.msg)
+        } else if parsed.sender.name == "wl_registry" {
+            self.intercept_registry(down, parsed)
         } else {
             Ok(ForwardAction::Forward)
         }
@@ -1402,13 +1430,11 @@ impl<'a> RelayContext<'a> {
     fn intercept_registry(
         &mut self,
         down: &ProxySocket,
-        dir: Dir,
-        desc: &MessageDesc,
-        msg: &Message<u32, OwnedFd>,
+        parsed: &ParsedMessage,
     ) -> Result<ForwardAction, RelayEnd> {
-        let action = match (dir, desc.name) {
+        let action = match (parsed.dir, parsed.desc.name) {
             (Dir::ServerToClient, "global") => {
-                let (name, iface) = match (&msg.args[0], &msg.args[1]) {
+                let (name, iface) = match (&parsed.msg.args[0], &parsed.msg.args[1]) {
                     (Argument::Uint(n), Argument::Str(Some(s))) => {
                         (*n, s.to_string_lossy().into_owned())
                     }
@@ -1428,7 +1454,7 @@ impl<'a> RelayContext<'a> {
                 }
             }
             (Dir::ServerToClient, "global_remove") => {
-                let name = match &msg.args[0] {
+                let name = match &parsed.msg.args[0] {
                     Argument::Uint(n) => *n,
                     _ => {
                         return Err(RelayEnd::Protocol(
@@ -1449,7 +1475,7 @@ impl<'a> RelayContext<'a> {
                 }
             }
             (Dir::ClientToServer, "bind") => {
-                let name = match &msg.args[0] {
+                let name = match &parsed.msg.args[0] {
                     Argument::Uint(n) => *n,
                     _ => {
                         return Err(RelayEnd::Protocol(

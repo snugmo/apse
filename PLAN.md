@@ -515,21 +515,26 @@ The clipboard branch built the `--proxy` relay and the host-side broker as its o
   The sweep found the borrow-splitting pattern (`Relay` → `RelayContext`,
   rebuilt per message) leaking into high-arity signatures:
 
-  - [ ] 9.4a **`ParsedMessage`** — a small struct `{dir, sender, desc, msg,
+  - [x] 9.4a **`ParsedMessage`** — a small struct `{dir, sender, desc, msg,
     raw}` replacing the 5–8-arg lists of `forward`, `observe_selection_write`,
     `intercept`, `intercept_registry`. `down` stays a parameter (it is the
     socket for error injection, not message state). Borrow lifetimes: the
     struct holds references only, never owns — `RelayContext`'s disjoint-
-    borrow property is unchanged.
+    borrow property is unchanged. (done 2026-12-11; `sender`/`desc` verified
+    `&'static` — `sender_interface`/`match_desc` resolve against the shared
+    protocol tables; 9.4c folded into this commit.)
   - [ ] 9.4b **Group the gate trio** for `expire_held`/`release_held`/
     `clear_release_map_entry` (currently 6–7 loose field references each).
     These were written with explicit args so the tests drive them without a
     full `Relay` — keep that property with a small `HoldCtx`-style struct
     (or a test-only constructor), don't lose it by folding them into
     `&mut self` methods.
-  - [ ] 9.4c The `if let (true, Some(g)) = (!matches!(selection, "drag"),
+  - [x] 9.4c The `if let (true, Some(g)) = (!matches!(selection, "drag"),
     self.gate.as_mut())` tuple pattern in `observe_selection_write` →
-    a plain nested `if let`.
+    a plain nested `if let`. (done with 9.4a's commit; it landed as a
+    let-chain, not a literal nested `if let`: clippy's `collapsible_if`
+    rejects the nesting under `-D warnings`, and the let-chain is the
+    idiom the destroy branch below already uses. Same semantics.)
 
   One commit per sub-task; the borrow checker is the referee — if 9.4b fights
   back, stop and leave it (the sweep flagged it, not the compiler).
