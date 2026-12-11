@@ -253,9 +253,10 @@ it before non-trivial changes (the full write-ups live in
   `clippy` (deny warnings), `actionlint` (version-pinned
   `go install`, config auto-detected), the doc-reference check
   (`scripts/check_doc_refs.py`: cited commit hashes exist, cited repo
-  paths exist, `LESSONS #N` references resolve), and the full test
-  suite, run single-threaded — all on the `rust-toolchain.toml`-pinned
-  toolchain
+  paths exist, `LESSONS #N` references resolve), `cargo-deny`
+  (`deny.toml`: license allow-list, RUSTSEC advisories, version bans,
+  sources), and the full test suite, run single-threaded — all on the
+  `rust-toolchain.toml`-pinned toolchain
   (the pin is what keeps rustfmt/clippy identical across machines,
   LESSONS #102). It runs on `ubuntu-latest` (Ubuntu 26.04), a headless
   runner: the workflow first disables Ubuntu's default AppArmor

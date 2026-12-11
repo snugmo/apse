@@ -2,6 +2,10 @@
 name = "apse"
 version = "0.1.0"
 edition = "2024"
+# Matches the LICENSE file (cargo-deny's licenses check reads it; the
+# field silences the no-license-field warning and states the policy in
+# the metadata).
+license = "AGPL-3.0-or-later"
 # The minimum toolchain for a release: the release build job fails
 # if the runner image's Rust is older than this (the Rust analogue of
 # flue's go.mod `go` directive, read by .github/workflows/release.yml).

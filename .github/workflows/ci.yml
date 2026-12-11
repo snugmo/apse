@@ -20,7 +20,8 @@
 #    not regenerated, this step fails the build.
 #
 # 3. the usual gates: rustfmt, clippy (deny warnings), actionlint,
-#    the doc-reference check, the test suite.
+#    the doc-reference check, cargo-deny (dependency policy), the
+#    test suite.
 #
 # The test step needs one environment tweak first: Ubuntu 24.04+
 # (the `ubuntu-latest` runner is 26.04) enables
@@ -92,6 +93,17 @@ jobs:
         # stale pointers no other gate could catch; scripts/check_doc_refs.py
         # makes that class of rot a failure. See the script's docstring.
         run: python3 scripts/check_doc_refs.py
+
+      - name: Dependency policy (cargo-deny)
+        # deny.toml: license allow-list (the AGPL-3.0 policy as a
+        # checked fact), RUSTSEC advisories, version bans, sources.
+        # It paid for itself immediately — the first run caught
+        # RUSTSEC-2026-0649 in the pinned serde_json (fixed in
+        # 3349ad1). Version-pinned `cargo install --locked`: crates.io
+        # + the lockfile, no third-party action.
+        run: |
+          cargo install cargo-deny --locked --version 0.22.3
+          cargo deny check
 
       - name: Enable unprivileged user namespaces for the sandbox tests
         # Ubuntu's AppArmor restriction (on by default since 24.04)
