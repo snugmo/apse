@@ -459,7 +459,7 @@ The clipboard branch built the `--proxy` relay and the host-side broker as its o
   The submodules exist (audit, clipboard, objects, policy, wire, interfaces),
   but mod.rs still hosts three clusters that belong in their own files:
 
-  - [ ] 9.2a **`src/proxy/copy_out_gate.rs`**: `CopyOutGate`, `HeldWrite`,
+  - [x] 9.2a **`src/proxy/copy_out_gate.rs`**: `CopyOutGate`, `HeldWrite`,
     `gate_socketpair`, the `POKE_CLIPBOARD`/`POKE_PRIMARY` constants and the
     probe/TTL constants, plus their tests (~250 lines incl. tests). While
     moving, fix the `CopyOutGate::note` static (a free function wearing an
