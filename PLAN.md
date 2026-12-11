@@ -454,7 +454,7 @@ The clipboard branch built the `--proxy` relay and the host-side broker as its o
 
   **Commit:** `♻️ refactor: the sidecars share their helpers (src/sidecar.rs)`
 
-- [ ] 9.2 Split `proxy/mod.rs` (2674 lines → the event loop + Relay only)
+- [x] 9.2 Split `proxy/mod.rs` (2674 lines → the event loop + Relay only)
 
   The submodules exist (audit, clipboard, objects, policy, wire, interfaces),
   but mod.rs still hosts three clusters that belong in their own files:
@@ -465,7 +465,7 @@ The clipboard branch built the `--proxy` relay and the host-side broker as its o
     moving, fix the `CopyOutGate::note` static (a free function wearing an
     associated-function costume — it takes `(clipboard, broker, selection)`,
     not `self`): make it a free function in the new module.
-  - [ ] 9.2b **`src/proxy/signals.rs`**: the signalfd cluster —
+  - [x] 9.2b **`src/proxy/signals.rs`**: the signalfd cluster —
     `run_signal_loop`, `interpret_signal`/`handle_signal`/`interpret_*`,
     `re_exec`, `osstring_bytes_to_cstring`, `SignalAction`. Re-export
     `LoopEnd` and `run_signal_loop` from mod.rs so `main.rs` is untouched.
