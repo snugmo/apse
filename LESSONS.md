@@ -1344,7 +1344,12 @@ write-up.
     sweeps them, and CI's runner toolchain does *not* agree with the
     local one. In an in-scope refactor: `cargo fmt`, then
     `git checkout` those two files if the sweep touched them — never
-    commit the drift (LESSONS #8). — *phase-9 refactors, 2026-12-11.*
+    commit the drift (LESSONS #8). **Resolved 2026-12-11:** the drift
+    was absorbed in `a535fdb` (a standalone rustfmt commit, checked
+    clean), so `cargo fmt` is now a no-op tree-wide and
+    `cargo fmt --check` passes; the revert step only applies again if
+    a future toolchain bump re-drifts the tree. — *phase-9 refactors,
+    2026-12-11.*
 
 103. **This container's sandbox-test baseline is 23 env failures.**
     No session bus + read-only `/sys/fs/cgroup` → 23 sandbox tests
