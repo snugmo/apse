@@ -480,7 +480,7 @@ The clipboard branch built the `--proxy` relay and the host-side broker as its o
 
   **Commit:** `♻️ refactor: the copy-out gate and the signal loop leave proxy/mod.rs`
 
-- [ ] 9.3 Move the N-D-JSON wire protocol out of `broker.rs` — `src/protocol.rs`
+- [x] 9.3 Move the N-D-JSON wire protocol out of `broker.rs` — `src/protocol.rs`
 
   **The problem:** the protocol structs and codec live in the *daemon*
   module, but `ArmRelease`/`ArmReleaseAck` are never served by the daemon —

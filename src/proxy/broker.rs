@@ -4,8 +4,7 @@
 //!
 //! **The consent ask** ([`BrokerConfig::ask`]): a fresh Unix
 //! connection to the host broker, one request line, one answer line
-//! (the wire contract is documented on the daemon side,
-//! [`crate::broker`]). An answer of `allow` makes the relay call
+//! (the wire contract is documented in [`crate::protocol`]). An answer of `allow` makes the relay call
 //! [`ClipboardGate::unlock`](super::clipboard::ClipboardGate::unlock)
 //! with the answer's intent window and forward the read; anything else
 //! — `deny`, a timeout, an unreachable broker, a malformed answer —
@@ -36,9 +35,10 @@ use std::time::Duration;
 
 use log::warn;
 
-use crate::broker::{
+use crate::broker::VIA_ARMED;
+use crate::protocol::{
     ClipboardRead, ClipboardWrite, Decision, NOTIFY_KIND, PROTOCOL_VERSION, REQUEST_KIND,
-    VIA_ARMED, encode_notification, encode_request,
+    decode_decision, encode, read_line,
 };
 
 /// The broker's answer to a dropped read.
@@ -131,11 +131,11 @@ impl BrokerConfig {
             selection: selection.to_string(),
         };
         stream
-            .write_all(encode_request(&req).map_err(|e| e.to_string())?.as_bytes())
+            .write_all(encode(&req).map_err(|e| e.to_string())?.as_bytes())
             .map_err(|e| format!("writing the request to the broker: {e}"))?;
 
         let mut line = String::new();
-        crate::broker::read_line(&mut stream, &mut line).map_err(|e| match e.kind() {
+        read_line(&mut stream, &mut line).map_err(|e| match e.kind() {
             // SO_RCVTIMEO expiry on a blocking stream surfaces as
             // WouldBlock: the user (or the broker) did not answer in
             // time.
@@ -145,7 +145,7 @@ impl BrokerConfig {
             ),
             other => format!("reading the broker's answer: {other}"),
         })?;
-        let decision: Decision = crate::broker::decode_decision(&line)?;
+        let decision: Decision = decode_decision(&line)?;
         match decision {
             Decision::Allow { via, .. } => {
                 // A `via` the relay does not recognize (a future
@@ -198,11 +198,7 @@ impl BrokerConfig {
             selection: selection.to_string(),
         };
         stream
-            .write_all(
-                encode_notification(&note)
-                    .map_err(|e| e.to_string())?
-                    .as_bytes(),
-            )
+            .write_all(encode(&note).map_err(|e| e.to_string())?.as_bytes())
             .map_err(|e| format!("writing the copy-out notification to the broker: {e}"))?;
         // The connection closes here (the OwnedFd/stream drops). No
         // reply is expected or read.

@@ -248,13 +248,13 @@ fn ndjson_roundtrip(
     let mut stream = std::os::unix::net::UnixStream::connect(socket)
         .with_context(|| format!("connecting to the {name} {socket:?} failed ({connect_hint})"))?;
     stream
-        .set_read_timeout(Some(apse::broker::DECIDER_READ_TIMEOUT))
+        .set_read_timeout(Some(apse::protocol::DECIDER_READ_TIMEOUT))
         .with_context(|| format!("setting the read timeout on the {name} {socket:?} failed"))?;
     stream
         .write_all(request.as_bytes())
         .with_context(|| format!("writing the request to the {name} {socket:?} failed"))?;
     let mut line = String::new();
-    apse::broker::read_line(&mut stream, &mut line)
+    apse::protocol::read_line(&mut stream, &mut line)
         .with_context(|| format!("reading the reply on the {name} {socket:?} failed"))?;
     if line.is_empty() {
         anyhow::bail!("the {name} {socket:?} closed without a reply");
@@ -502,9 +502,9 @@ fn run_broker(args: &BrokerArgs) -> Result<()> {
         runtime_dir: xdg.join("apse"),
         auto_decide: args.auto_decide.as_deref().and_then(|s| {
             // validate() already rejected a bad value.
-            apse::broker::parse_decision(s).ok().map(|d| match d {
-                apse::broker::UserDecision::Allow => apse::broker::AutoDecide::Allow,
-                apse::broker::UserDecision::Deny => apse::broker::AutoDecide::Deny,
+            apse::protocol::parse_decision(s).ok().map(|d| match d {
+                apse::protocol::UserDecision::Allow => apse::broker::AutoDecide::Allow,
+                apse::protocol::UserDecision::Deny => apse::broker::AutoDecide::Deny,
             })
         }),
         timeout: Duration::from_millis(args.broker_timeout_millis),
@@ -527,12 +527,13 @@ fn run_decide(args: &DecideArgs) -> Result<()> {
 
     let listing = args.decision.is_none();
     let request = if listing {
-        apse::broker::encode_list_request()?
+        apse::protocol::encode_list_request()?
     } else {
-        let d =
-            apse::broker::parse_decision(args.decision.as_deref().expect("checked by validate()"))
-                .map_err(|e| anyhow::anyhow!("{e}"))?;
-        apse::broker::encode_decide_request(&d, args.prompt)?
+        let d = apse::protocol::parse_decision(
+            args.decision.as_deref().expect("checked by validate()"),
+        )
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+        apse::protocol::encode_decide_request(&d, args.prompt)?
     };
     info!(
         "decide: {} on the decision socket {socket:?}",
@@ -554,9 +555,9 @@ fn run_decide(args: &DecideArgs) -> Result<()> {
     // the version and its own kind, so trying them in order
     // dispatches.
     match (
-        apse::broker::decode_pending_list(&line),
-        apse::broker::decode_resolution(&line),
-        apse::broker::decode_error_reply(&line),
+        apse::protocol::decode_pending_list(&line),
+        apse::protocol::decode_resolution(&line),
+        apse::protocol::decode_error_reply(&line),
     ) {
         (Ok(list), _, _) => {
             if list.prompts.is_empty() {
@@ -586,10 +587,10 @@ fn run_decide(args: &DecideArgs) -> Result<()> {
         }
         (_, _, Ok(err)) => {
             let msg = match err.reason.as_str() {
-                apse::broker::REASON_NO_PENDING => {
+                apse::protocol::REASON_NO_PENDING => {
                     "no pending broker prompt (it may have timed out already)"
                 }
-                apse::broker::REASON_UNKNOWN_PROMPT => {
+                apse::protocol::REASON_UNKNOWN_PROMPT => {
                     "unknown prompt (already resolved or expired)"
                 }
                 other => other,
@@ -641,9 +642,9 @@ fn run_arm(args: &ArmArgs) -> Result<()> {
         // the pending write exists only on that relay).
         let arm_dir = xdg.join("apse");
         let arm_path = arm_dir.join(apse::proxy::arm_socket_name(&app, &instance));
-        let request = apse::broker::encode_arm_release(&apse::broker::ArmRelease {
-            v: apse::broker::PROTOCOL_VERSION,
-            kind: apse::broker::ARM_RELEASE_KIND.to_owned(),
+        let request = apse::protocol::encode(&apse::protocol::ArmRelease {
+            v: apse::protocol::PROTOCOL_VERSION,
+            kind: apse::protocol::ARM_RELEASE_KIND.to_owned(),
             app: app.clone(),
             instance: instance.clone(),
             selection: args.selection.clone(),
@@ -654,7 +655,7 @@ fn run_arm(args: &ArmArgs) -> Result<()> {
             &format!("is a `--proxy` relay running with --copy-out-gate for {app} / {instance}?"),
             &request,
         )?;
-        let ack = apse::broker::decode_arm_release_ack(&line)
+        let ack = apse::protocol::decode_arm_release_ack(&line)
             .map_err(|e| anyhow::anyhow!("{e}"))
             .with_context(|| format!("malformed reply from the arm socket: {line:?}"))?;
         if ack.released {
@@ -679,9 +680,9 @@ fn run_arm(args: &ArmArgs) -> Result<()> {
         .clone()
         .unwrap_or_else(|| xdg.join("apse-broker"));
 
-    let request = apse::broker::encode_arm_request(&apse::broker::ClipboardArm {
-        v: apse::broker::PROTOCOL_VERSION,
-        kind: apse::broker::ARM_KIND.to_string(),
+    let request = apse::protocol::encode(&apse::protocol::ClipboardArm {
+        v: apse::protocol::PROTOCOL_VERSION,
+        kind: apse::protocol::ARM_KIND.to_string(),
         app,
         instance,
         selection: args.selection.clone(),
@@ -697,8 +698,8 @@ fn run_arm(args: &ArmArgs) -> Result<()> {
     )?;
 
     match (
-        apse::broker::decode_arm_ack(&line),
-        apse::broker::decode_error_reply(&line),
+        apse::protocol::decode_arm_ack(&line),
+        apse::protocol::decode_error_reply(&line),
     ) {
         (Ok(ack), _) => {
             let expiry = std::time::SystemTime::UNIX_EPOCH
@@ -722,7 +723,7 @@ fn run_arm(args: &ArmArgs) -> Result<()> {
         }
         (_, Ok(err)) => {
             let msg = match err.reason.as_str() {
-                apse::broker::REASON_ARM_AUTO_DECIDE => {
+                apse::protocol::REASON_ARM_AUTO_DECIDE => {
                     "the broker runs with --auto-decide and refuses arms (it \
                      answers prompts itself; an arm would be inert)"
                 }

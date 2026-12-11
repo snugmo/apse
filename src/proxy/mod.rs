@@ -1593,7 +1593,7 @@ fn handle_arm_request(mut stream: UnixStream, release_map: Option<&ReleaseMap>) 
             format!("the arm request is not UTF-8: {e}"),
         )
     })?;
-    let request = crate::broker::decode_arm_release(line.trim())
+    let request = crate::protocol::decode_arm_release(line.trim())
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("bad arm request: {e}")))?;
     // Which held selection to poke: the named one, or — unnamed — the
     // first pending one, clipboard preferred (the release map's keys
@@ -1687,9 +1687,9 @@ fn handle_arm_request(mut stream: UnixStream, release_map: Option<&ReleaseMap>) 
             None => (false, None),
         }
     };
-    let ack = crate::broker::encode_arm_release_ack(&crate::broker::ArmReleaseAck {
-        v: crate::broker::PROTOCOL_VERSION,
-        kind: crate::broker::ARM_RELEASE_ACK_KIND.to_owned(),
+    let ack = crate::protocol::encode(&crate::protocol::ArmReleaseAck {
+        v: crate::protocol::PROTOCOL_VERSION,
+        kind: crate::protocol::ARM_RELEASE_ACK_KIND.to_owned(),
         released,
         selection,
     })?;

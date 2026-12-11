@@ -23,6 +23,7 @@ pub mod dbus_proxy;
 pub mod fds;
 pub mod mcs;
 pub mod pdeathsig;
+pub mod protocol;
 pub mod proxy;
 pub mod sidecar;
 pub mod sockets;

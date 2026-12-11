@@ -1985,7 +1985,7 @@ fn arm_release_after(
     lines: &Arc<Mutex<Vec<String>>>,
     held: usize,
     selection: Option<&str>,
-) -> apse::broker::ArmReleaseAck {
+) -> apse::protocol::ArmReleaseAck {
     wait_until(
         || {
             lines
@@ -1999,21 +1999,21 @@ fn arm_release_after(
         10,
     );
     let mut stream = UnixStream::connect(arm_path).expect("connect the arm socket");
-    let _ = stream.set_read_timeout(Some(apse::broker::DECIDER_READ_TIMEOUT));
-    let req = apse::broker::ArmRelease {
-        v: apse::broker::PROTOCOL_VERSION,
-        kind: apse::broker::ARM_RELEASE_KIND.to_string(),
+    let _ = stream.set_read_timeout(Some(apse::protocol::DECIDER_READ_TIMEOUT));
+    let req = apse::protocol::ArmRelease {
+        v: apse::protocol::PROTOCOL_VERSION,
+        kind: apse::protocol::ARM_RELEASE_KIND.to_string(),
         app: "testapp".into(),
         instance: "inst".into(),
         selection: selection.map(str::to_string),
     };
-    let line = apse::broker::encode_arm_release(&req).expect("encode the release request");
+    let line = apse::protocol::encode(&req).expect("encode the release request");
     stream
         .write_all(line.as_bytes())
         .expect("send the release request");
     let mut ack_line = String::new();
-    apse::broker::read_line(&mut stream, &mut ack_line).expect("read the release ack");
-    apse::broker::decode_arm_release_ack(&ack_line).expect("decode the release ack")
+    apse::protocol::read_line(&mut stream, &mut ack_line).expect("read the release ack");
+    apse::protocol::decode_arm_release_ack(&ack_line).expect("decode the release ack")
 }
 
 /// The hold: the app's `set_selection` is stored by the relay and
@@ -4086,7 +4086,7 @@ fn run_broker_session(
                 }
                 BrokerOutcome::AutoDeny => {
                     queries_c.fetch_add(1, Ordering::SeqCst);
-                    let line = apse::broker::encode_decision(&apse::broker::Decision::Deny {
+                    let line = apse::protocol::encode(&apse::protocol::Decision::Deny {
                         reason: "auto".into(),
                     })
                     .unwrap();
@@ -4099,7 +4099,7 @@ fn run_broker_session(
                     // moot (the decision is gone over there) but
                     // proves the stand-in behaved like a slow user.
                     thread::sleep(Duration::from_secs(2));
-                    let line = apse::broker::encode_decision(&apse::broker::Decision::Allow {
+                    let line = apse::protocol::encode(&apse::protocol::Decision::Allow {
                         window_ms: apse::broker::INTENT_WINDOW_MS,
                         via: None,
                     })
@@ -4114,10 +4114,10 @@ fn run_broker_session(
                     // the daemon's, not a reimplementation.
                     let core = apse::broker::BrokerCore::new();
                     let mut arm_line = String::new();
-                    apse::broker::read_line(&mut stream, &mut arm_line).unwrap();
-                    let arm_req = apse::broker::decode_arm_request(&arm_line).unwrap();
+                    apse::protocol::read_line(&mut stream, &mut arm_line).unwrap();
+                    let arm_req = apse::protocol::decode_arm_request(&arm_line).unwrap();
                     let ack = core.arm(&arm_req);
-                    let ack_line = apse::broker::encode_arm_ack(&ack).unwrap();
+                    let ack_line = apse::protocol::encode(&ack).unwrap();
                     let _ = stream.write_all(ack_line.as_bytes());
                     // Second connection: the gate's ask about the
                     // foreign read. The arm (sent before the session)
@@ -4127,19 +4127,19 @@ fn run_broker_session(
                     let (mut ask, _) = listener.accept().unwrap();
                     queries_c.fetch_add(1, Ordering::SeqCst);
                     let mut req_line = String::new();
-                    apse::broker::read_line(&mut ask, &mut req_line).unwrap();
-                    let req = apse::broker::decode_request(&req_line).unwrap();
+                    apse::protocol::read_line(&mut ask, &mut req_line).unwrap();
+                    let req = apse::protocol::decode_request(&req_line).unwrap();
                     let decision = if core.consume_arm(&req) {
-                        apse::broker::Decision::Allow {
+                        apse::protocol::Decision::Allow {
                             window_ms: apse::broker::INTENT_WINDOW_MS,
                             via: Some(apse::broker::VIA_ARMED.to_string()),
                         }
                     } else {
-                        apse::broker::Decision::Deny {
+                        apse::protocol::Decision::Deny {
                             reason: "not-armed".into(),
                         }
                     };
-                    let line = apse::broker::encode_decision(&decision).unwrap();
+                    let line = apse::protocol::encode(&decision).unwrap();
                     let _ = ask.write_all(line.as_bytes());
                 }
             }
@@ -4156,23 +4156,23 @@ fn run_broker_session(
         // ask is the one that consumes the token.
         wait_until(|| broker_path.exists(), 10);
         let mut arm_stream = UnixStream::connect(&broker_path).unwrap();
-        let arm_req = apse::broker::ClipboardArm {
-            v: apse::broker::PROTOCOL_VERSION,
-            kind: apse::broker::ARM_KIND.to_string(),
+        let arm_req = apse::protocol::ClipboardArm {
+            v: apse::protocol::PROTOCOL_VERSION,
+            kind: apse::protocol::ARM_KIND.to_string(),
             app: "testapp".into(),
             instance: "inst".into(),
             selection: Some("clipboard".into()),
             mime: None,
             ttl_ms: None,
         };
-        let arm_line = apse::broker::encode_arm_request(&arm_req).unwrap();
+        let arm_line = apse::protocol::encode(&arm_req).unwrap();
         arm_stream.write_all(arm_line.as_bytes()).unwrap();
         let mut ack_line = String::new();
-        apse::broker::read_line(&mut arm_stream, &mut ack_line).unwrap();
-        let ack = apse::broker::decode_arm_ack(&ack_line).unwrap();
+        apse::protocol::read_line(&mut arm_stream, &mut ack_line).unwrap();
+        let ack = apse::protocol::decode_arm_ack(&ack_line).unwrap();
         assert_eq!(
             ack.kind,
-            apse::broker::ARM_ACK_KIND,
+            apse::protocol::ARM_ACK_KIND,
             "the arm request must be answered with the arm ack"
         );
         assert!(ack.one_shot, "arms are one-shot");
@@ -4450,9 +4450,9 @@ fn run_copy_out_session(broker_reachable: bool) {
                     Ok((mut stream, _)) => {
                         let _ = stream.set_nonblocking(false);
                         let mut line = String::new();
-                        if apse::broker::read_line(&mut stream, &mut line).is_ok()
+                        if apse::protocol::read_line(&mut stream, &mut line).is_ok()
                             && !line.is_empty()
-                            && let Ok(note) = apse::broker::decode_notification(&line)
+                            && let Ok(note) = apse::protocol::decode_notification(&line)
                         {
                             notifs_c.lock().unwrap().push((
                                 note.app,
@@ -4690,9 +4690,9 @@ fn run_copy_out_burst_session(broker_reachable: bool) {
                     Ok((mut stream, _)) => {
                         let _ = stream.set_nonblocking(false);
                         let mut line = String::new();
-                        if apse::broker::read_line(&mut stream, &mut line).is_ok()
+                        if apse::protocol::read_line(&mut stream, &mut line).is_ok()
                             && !line.is_empty()
-                            && let Ok(note) = apse::broker::decode_notification(&line)
+                            && let Ok(note) = apse::protocol::decode_notification(&line)
                         {
                             notifs_c.lock().unwrap().push((
                                 note.app,

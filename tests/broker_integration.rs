@@ -30,10 +30,9 @@ use std::time::{Duration, Instant};
 
 use tempfile::TempDir;
 
-use apse::broker::{
+use apse::protocol::{
     ClipboardRead, Decision, UserDecision, decode_arm_ack, decode_decision, decode_error_reply,
-    decode_pending_list, decode_resolution, encode_arm_request, encode_decide_request,
-    encode_request, read_line,
+    decode_pending_list, decode_resolution, encode, encode_decide_request, read_line,
 };
 
 /// A spawned broker the tests can't outlive (killed on drop, even on
@@ -109,8 +108,8 @@ fn decider_request(xdg: &Path, request: &str) -> String {
     line
 }
 
-fn pending_prompts(xdg: &Path) -> Vec<apse::broker::PendingPromptView> {
-    let reply = decider_request(xdg, &apse::broker::encode_list_request().unwrap());
+fn pending_prompts(xdg: &Path) -> Vec<apse::protocol::PendingPromptView> {
+    let reply = decider_request(xdg, &apse::protocol::encode_list_request().unwrap());
     decode_pending_list(&reply)
         .expect("the list reply should decode")
         .prompts
@@ -131,16 +130,14 @@ fn proxy_read_request_with_selection(
     mime: &str,
 ) {
     let req = ClipboardRead {
-        v: apse::broker::PROTOCOL_VERSION,
-        kind: apse::broker::REQUEST_KIND.to_string(),
+        v: apse::protocol::PROTOCOL_VERSION,
+        kind: apse::protocol::REQUEST_KIND.to_string(),
         app: app.into(),
         instance: instance.into(),
         mime: mime.into(),
         selection: selection.into(),
     };
-    stream
-        .write_all(encode_request(&req).unwrap().as_bytes())
-        .unwrap();
+    stream.write_all(encode(&req).unwrap().as_bytes()).unwrap();
 }
 
 /// Read the broker's answer to a consent request (the connection
@@ -172,9 +169,9 @@ fn broker_arm(
     mime: Option<&str>,
     ttl_ms: Option<u64>,
 ) -> String {
-    let req = apse::broker::ClipboardArm {
-        v: apse::broker::PROTOCOL_VERSION,
-        kind: apse::broker::ARM_KIND.to_string(),
+    let req = apse::protocol::ClipboardArm {
+        v: apse::protocol::PROTOCOL_VERSION,
+        kind: apse::protocol::ARM_KIND.to_string(),
         app: app.into(),
         instance: instance.into(),
         selection: selection.map(str::to_string),
@@ -184,14 +181,14 @@ fn broker_arm(
     let mut stream =
         UnixStream::connect(broker_socket(xdg)).expect("connecting to the broker socket");
     stream
-        .write_all(encode_arm_request(&req).unwrap().as_bytes())
+        .write_all(encode(&req).unwrap().as_bytes())
         .expect("writing the arm request");
     let mut line = String::new();
     read_line(&mut stream, &mut line).expect("reading the arm reply");
     line
 }
 
-fn arm(xdg: &Path, app: &str, instance: &str, selection: Option<&str>) -> apse::broker::ArmAck {
+fn arm(xdg: &Path, app: &str, instance: &str, selection: Option<&str>) -> apse::protocol::ArmAck {
     decode_arm_ack(&broker_arm(xdg, app, instance, selection, None, None))
         .expect("an interactive broker must ack the arm")
 }
@@ -320,13 +317,13 @@ fn multi_prompt_session_is_listed_and_decided() {
         &encode_decide_request(&UserDecision::Allow, None).unwrap(),
     );
     let err = decode_error_reply(&reply).unwrap();
-    assert_eq!(err.reason, apse::broker::REASON_NO_PENDING);
+    assert_eq!(err.reason, apse::protocol::REASON_NO_PENDING);
     let reply = decider_request(
         dir,
         &encode_decide_request(&UserDecision::Allow, Some(9)).unwrap(),
     );
     let err = decode_error_reply(&reply).unwrap();
-    assert_eq!(err.reason, apse::broker::REASON_UNKNOWN_PROMPT);
+    assert_eq!(err.reason, apse::protocol::REASON_UNKNOWN_PROMPT);
     assert_eq!(err.prompt, Some(9));
 }
 
@@ -371,13 +368,13 @@ fn decides_before_any_prompt_are_refused() {
         &encode_decide_request(&UserDecision::Allow, None).unwrap(),
     );
     let err = decode_error_reply(&reply).unwrap();
-    assert_eq!(err.reason, apse::broker::REASON_NO_PENDING);
+    assert_eq!(err.reason, apse::protocol::REASON_NO_PENDING);
     let reply = decider_request(
         dir,
         &encode_decide_request(&UserDecision::Allow, Some(3)).unwrap(),
     );
     let err = decode_error_reply(&reply).unwrap();
-    assert_eq!(err.reason, apse::broker::REASON_UNKNOWN_PROMPT);
+    assert_eq!(err.reason, apse::protocol::REASON_UNKNOWN_PROMPT);
     assert_eq!(err.prompt, Some(3));
 }
 
@@ -577,5 +574,5 @@ fn an_auto_decide_broker_refuses_arms() {
 
     let reply = broker_arm(dir, "app-a", "inst-1", Some("clipboard"), None, None);
     let err = decode_error_reply(&reply).expect("the reply should be an error");
-    assert_eq!(err.reason, apse::broker::REASON_ARM_AUTO_DECIDE);
+    assert_eq!(err.reason, apse::protocol::REASON_ARM_AUTO_DECIDE);
 }

@@ -124,12 +124,12 @@ impl Cli {
             }
             Command::Broker(b) => {
                 if let Some(s) = &b.auto_decide {
-                    apse::broker::parse_decision(s).map_err(|e| anyhow::anyhow!("{e}"))?;
+                    apse::protocol::parse_decision(s).map_err(|e| anyhow::anyhow!("{e}"))?;
                 }
             }
             Command::Decide(d) => {
                 if let Some(s) = &d.decision {
-                    apse::broker::parse_decision(s).map_err(|e| anyhow::anyhow!("{e}"))?;
+                    apse::protocol::parse_decision(s).map_err(|e| anyhow::anyhow!("{e}"))?;
                 }
             }
             Command::Arm(a) => {
