@@ -78,12 +78,13 @@
 ; `apse_t` creates under the `user_tmp_t` instance dir) makes
 ; the subdir born `apse_xsocket_t`, and everything beneath it
 ; inherits the label (the no-rule default is the parent's own
-; type). The *socket file* is the one exception: on bind(2),
-; the kernel's `selinux_sock_graft` (PF_UNIX) copies the socket
-; object's SID — the creator's, `apse_t` — onto the bound
-; inode, and the socket object keeps that SID for its life, so
-; the socket-file and every socket-class check on it land on
-; `apse_t`, not here (LESSONS #86). The auth file stays here
+; type) — the socket file included: on kernel 7.3
+; `unix_bind_bsd` does *not* call `selinux_sock_graft` (that is the
+; accept path only, decision #48), so the bound socket inode keeps
+; this dir's label and level (`cN` — the satellite relabels the dir).
+; The 7.2.15 kernel did graft the creator's SID onto it, so the socket
+; file used to land on `apse_t` (LESSONS #86 records that era, with
+; its correction). The auth file stays here
 ; (Xwayland creates it under this dir) and takes this dir's
 ; label — the auth file has *no* filetrans of its own, so its
 ; type falls back to the parent's and its level to the
@@ -377,8 +378,8 @@
 (typetransition apse_t gconf_home_t dir "apse" apse_state_t)
 ; task 8.10: the per-instance /etc files. A generates
 ; `hosts`/`hostname` in the per-instance runtime dir (a
-; `user_tmp_t` tree under $XDG_RUNTIME_DIR/apse) and step 7.5
-; binds them over the self-bind /etc. Same five-field named
+; `user_tmp_t` tree under $XDG_RUNTIME_DIR/apse) and step 6
+; binds them over the bound /etc tree. Same five-field named
 ; filetrans as the `apse` dir above: the inodes are born
 ; `apse_etc_t`, so the 0644 chmod by A, the read by the app,
 ; and the unlink at teardown all check against this type,
@@ -615,7 +616,7 @@
 ; writes are possible anyway.
 (allow apse_t sysfs_t (dir (getattr search)))
 (allow apse_t etc_t (dir (getattr search)))
-; task 8.10: step 7.5 binds the generated files over the host's
+; task 8.10: step 6 binds the generated files over the host's
 ; /etc/hosts (`net_conf_t`) and /etc/hostname (`hostname_etc_t`):
 ; the bind's only MAC check is FILE__MOUNTON on the target
 ; inode (`selinux_mount` — the source's label is not part of it);
@@ -726,7 +727,7 @@
 ; `apse_exec_t`/`apse_shim_t`: `fs_t` is the seclabel home fs,
 ; the `tmpfs_t`/`unlabeled_t` pair the shim's (a custom XDG on a
 ; tmpfs).
-; `mounton`: A's private-home binds (step 7) land on the tree's
+; `mounton`: A's private-home binds (step 5) land on the tree's
 ; own dirs — once the home bind has replaced `/home/user` with the
 ; tree's `home` subdir, every later XDG bind target
 ; (`.config`, `.cache`, …) resolves to a `home/…` subdir of the

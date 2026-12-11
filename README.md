@@ -439,8 +439,8 @@ resolution in `src/focus.rs`, the sandbox in `src/sandbox/`):
    (default `app` / `1`), `--display` (default `97`), `--socket-name`
    (default `xwayland.sock`), `--auth-name` (default `xwayland-auth`),
    `--wayland-display` (default the `WAYLAND_DISPLAY` environment
-   variable), `--xwayland-bin` (default `Xwayland`), `--no-rootless`
-   (rootless is the default).
+   variable), `--xwayland-bin` (default `Xwayland`), `--rootless`
+   (default true — there is no `--no-rootless` flag).
 
 ## Install
 
@@ -626,18 +626,19 @@ LogDriver=passthrough
   labelling), and must not re-expose the manager to a tagged client (the
   nesting guard).
 
-**Verify:** install a Wayland inspector (e.g. `wlsinfo` from
-`wayland-utils`, or `wayland-info`) and diff what a sandboxed client
-sees against the host:
+**Verify:** install a Wayland inspector (`wayland-info` from
+`wayland-utils`) and diff what a sandboxed client sees against the
+host:
 
 ```sh
 # on the host:
-wlsinfo          # globals the unconfined client sees
-wlsinfo -t       # staging globals — wp_security_context_manager_v1
-                 # must be present here
+wayland-info          # globals the unconfined client sees
+                      # wp_security_context_manager_v1 must be present
+                      # here (a staging global — enable the inspector's
+                      # staging-globals flag if its build has one)
 
 # the sandboxed view (a `run` of the inspector against the tagged socket):
-apse run --app-id probe --instance-id 1 --wayland -- /usr/bin/wlsinfo
+apse run --app-id probe --instance-id 1 --wayland -- /usr/bin/wayland-info
 ```
 
 Diff the two global lists. Privileged globals **should be absent** from

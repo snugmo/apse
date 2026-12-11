@@ -97,7 +97,7 @@ write-up.
     *interior* NUL and rejects it; `from_vec_with_nul` requires the last
     byte to already be NUL and never appends one. To convert NUL-free bytes,
     append the NUL first, then call `from_vec_with_nul`.
-    — *`src/proxy/mod.rs` (`osstring_bytes_to_cstring`).*
+    — *`src/proxy/signals.rs` (`osstring_bytes_to_cstring`).*
 
 15. **A forked child must inherit no live OS threads — from any runtime,
     global *or* local.** (a) `zbus::blocking` (v5) drives futures on a
@@ -1041,8 +1041,19 @@ write-up.
     deliberately does not grant), and the static-half filecon
     (`/run/user/%{USERID}/…` → the type; `%{USERID}` → `[0-9]+` in 3.11's
     `file_contexts.homedirs`) registers the *expected* label for
-    `matchpathcon`/`restorecon`, which the filetrans alone never does. —
-    *`apse_xsocket_t` design (2026-11-15, decision #47); the 7.2.15 kernel
+    `matchpathcon`/`restorecon`, which the filetrans alone never does.
+
+    **Correction (2026-12-11, docs sweep; decision #48):** this entry is
+    7.2.15-era history and two claims above are superseded: on kernel 7.3
+    `unix_bind_bsd` does *not* call `selinux_sock_graft` (that is the
+    accept path only), so the bound socket file keeps the dir's label —
+    `apse_xsocket_t` at the dir's level (`cN`; the satellite relabels the
+    `x/` dir to its instance category) — and the module *does* grant
+    `relabelto`/`relabelfrom` on `apse_t → apse_xsocket_t` plus the
+    `sock_file`/`file` ops the dir lifecycle and chmods need. The current
+    description lives in `selinux/README.md`.
+
+    — *`apse_xsocket_t` design (2026-11-15, decision #47); the 7.2.15 kernel
     source (`selinux_sock_graft`) and the installed 3.11 filecon table.*
 
 87. **nix 0.32 gated `getuid`/`getgid`/`getgroups` behind a new `user`

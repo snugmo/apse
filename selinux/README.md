@@ -144,19 +144,19 @@ table alone (the filetrans is invisible to them); without one, a
   static filecon (`/run/user/%{USERID}/apse/[^/]+/x(/.*)?` — `%{USERID}`
   is the 3.11 template keyword the store expands per user into `[0-9]+`,
   the same route as the dbus/gnome modules' own `/run/user` entries; the
-  deeper path beats any broader `/run/user` catch-all). The *socket file*
-  is the one exception: on `bind(2)` the kernel's `selinux_sock_graft`
-  (PF_UNIX) copies the socket object's SID — the creator's, `apse_t` —
-  onto the bound inode, and the object keeps that SID for its life, so the
-  file and every socket-class check on it land on `apse_t`, not here;
-  `xserver_t` therefore holds the listener purely by fd (`fd:use` on
-  `apse_t`, an existing rule) and never opens the socket by path — no
-  `sock_file`/`unix_stream_socket` grant on `apse_xsocket_t` at all. A
-  stale pre-filetrans `x/` (new binary, old module) is healed by the
-  satellite: it liveness-probes the socket (a live X server is never
-  disturbed) and remove+recreates the dir, so the filetrans labels the
-  replacement — no `relabelto` grant needed. Access: `apse_t` (creation,
-  the 0700 chmod, the stale-dir remove+recreate, teardown), `xserver_t`
+  deeper path beats any broader `/run/user` catch-all). The socket file
+  carries this dir's label too: on kernel 7.3 `unix_bind_bsd` does
+  *not* call `selinux_sock_graft` (that is the accept path only —
+  decision #48's 7.3 correction), so the bound socket inode keeps the
+  parent's type-fallback label, `apse_xsocket_t`, at the dir's own level
+  (`cN` — the satellite relabels the `x/` dir to its instance category,
+  and every child object inherits the level for free). On 7.2.15 the
+  kernel *did* graft the creator's SID onto the bound inode, so the
+  socket file used to land on `apse_t` — LESSONS #86 records that era,
+  with its correction. Access: `apse_t` (creation, the 0700 chmod, the
+  dir relabel and its stale-label self-heal, teardown — the module
+  grants `relabelto`/`relabelfrom` and the `sock_file`/`file` ops the
+  lifecycle and the chmods need), `xserver_t`
   (the auth file only: create/write — module→module), `apse_app_t`
   (read-only: dir traversal and reading the auth file; the app reaches the
   socket by path — `connectto` on the existing `apse_app_t → apse_t`),
@@ -165,12 +165,11 @@ table alone (the filetrans is invisible to them); without one, a
   `xserver_exec_t`; in confined mode the satellite is `apse_t`, so the
   module adds the `apse_t → xserver_t` transition plus `xserver_t` access
   to the X socket and MIT auth file it places in the `x/` subdir
-  (decision #47): the auth file is `apse_xsocket_t` (a module→module
-  grant — the point of the dedicated type; the pre-change rules hit
-  `user_tmp_t`), and the socket file is `apse_t` (the
-  `selinux_sock_graft` above), held purely by fd (`fd:use` /
-  `unix_stream_socket` on `apse_t`, existing rules). Precautionary — the
-  Phase 7.3 e2e logged no denials.
+  (decision #47): the auth file and the socket file are both
+  `apse_xsocket_t` (a module→module grant — the point of the dedicated
+  type; the pre-change rules hit `user_tmp_t`; the socket file keeps the
+  dir's label on kernel 7.3, decision #48 — the 7.2.15 graft era is
+  LESSONS #86). Precautionary — the Phase 7.3 e2e logged no denials.
 
 **Roles:** both `apse_t` and `apse_app_t` are associated with
 `unconfined_r` (the spawner's role, as container-selinux does with

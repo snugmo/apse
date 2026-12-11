@@ -48,7 +48,8 @@ it before non-trivial changes (the full write-ups live in
   `--see`/`--talk`/`--own`/`--call`/`--broadcast`, `--proxy-bin`),
   `xwayland` (`--app-id`, `--instance-id`, `--display` (default 97),
   `--socket-name`, `--auth-name`, `--wayland-display`, `--xwayland-bin`,
-  `--no-rootless`); cross-field checks live in `validate()`
+  `--rootless` (default true — there is no `--no-rootless` flag));
+  cross-field checks live in `validate()`
 - `src/lib.rs` — library modules used by the binary:
   - `proxy/` — the `--proxy` relay: wire parser, object bookkeeping
     (convention-adaptive ID layout), interface tables (generated),
@@ -97,7 +98,8 @@ it before non-trivial changes (the full write-ups live in
     its declared length (sway keeps the connection open — a
     `read_to_end` blocks until the read timeout, LESSONS #94) and maps
     the focused window's node/pid to an apse instance via the window
-    pid's `APSE_APP`/`APSE_INSTANCE` env (refusing to guess when it
+    pid's in-sandbox `XDG_RUNTIME_DIR` (`/proc/<pid>/environ`, with a
+    `/proc/net/unix` socket-inode fallback; refusing to guess when it
     isn't an apse process, decision #53)
   - `dbus_proxy.rs` — the Phase-7.2 D-Bus sidecar: owns an
     `xdg-dbus-proxy` child (signalfd + pidfd `poll(2)` loop; stops it on
@@ -451,7 +453,8 @@ it before non-trivial changes (the full write-ups live in
   connection and tag), or a clean exit for a systemd restart when
   socket-activated (the activated fd may not survive an `execve`). See
   `proxy::run_signal_loop` / `proxy::re_exec`.
-- The proxy/broker signalfd loops block **every** signal except the
+- The signalfd loops (the proxy relay and the phase-7.2/7.3 satellites;
+  the broker has none — it is a `poll(2)` main loop) block **every** signal except the
   seven kernel-generated fatal faults. The mask must be built from
   `SigSet::all()` (sigfillset, all 64 bits) minus those seven — never by
   iterating nix's `Signal` enum, which stops at 31 and would leave the
