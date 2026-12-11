@@ -17,7 +17,7 @@ write-up.
    `n..len`; to consume the first N in arrival order the primitive is
    `drain(0..take)`. The fd-misrouting bug was invisible in single-fd tests
    where `take == len` made the wrong call accidentally correct.
-   — *`docs/postmortems/fd-swap-fix-plan.md` §1, §5; commit `88d237e`.*
+   — *`docs/postmortems/fd-swap-fix-plan.md` §1, §5; commit `03613f6`.*
 
 2. **In a security-sensitive path, name the category of the bug before
    fixing or reporting it.** The fd mispairing sat in the clipboard path but
@@ -35,7 +35,7 @@ write-up.
     would suppress itself forever; anchoring on the emission gives one event
     per window. The copy-out rate limit does this; the audit log keeps the
     suppressed ones on record.
-    — *commit `3931f52` (the Phase 6 follow-up).*
+    — *commit `f80a12d` (the Phase 6 follow-up).*
 
 11. **A daemon with a long-lived control channel plus many short-lived
     clients: run the control channel in the main thread and the client work
@@ -43,7 +43,7 @@ write-up.
     loop in the 30-second consent wait, making a second pending prompt
     structurally impossible. Fix: main owns the decision socket on `poll(2)`;
     each connection parks on a per-prompt condvar; decision and queue removal
-    stay under one lock. — *commits `6365ae5`, `b186c13`.*
+    stay under one lock. — *commits `4350f92`, `5222ad9`.*
 
 ## Writing tests
 
@@ -83,14 +83,14 @@ write-up.
     `required_unless_present = "socket_activation"`, so the `--decide`
     one-shot demanded a fake listen path. Keep such arguments optional at
     parse time; enforce in `validate()` for the specific modes that bind.
-    — *commit `26f54c6`.*
+    — *commit `8658067`.*
 
 13. **Don't re-exec a socket-activated process to "reload" it.** The
     activated fd may carry `FD_CLOEXEC` (`execve` closes it), and where the
     security context is stamped *on* that fd the compositor may refuse to
     re-stamp it. The SIGHUP rebuild branches: `--listen` re-execs in place;
     socket-activated exits cleanly for a systemd restart. — *commits
-    `e390b32`, `6923ea5`.*
+    `489ddb2`, `d8e316a`.*
 
 14. **`CString::new` and `CString::from_vec_with_nul` have opposite
     conventions about the trailing NUL.** `new` treats a trailing NUL as an
@@ -147,7 +147,7 @@ write-up.
     3-line `LD_PRELOAD` shim whose constructor re-sets
     `PR_SET_PDEATHSIG(SIGTERM)` after the transition. Xwayland's `-once` is
     *XDMCP-session* semantics (a no-op for non-XDMCP rootless). — *the
-    Phase 7.3 verification; `src/xwayland.rs` (`ensure_shim`), decision #37.*
+    Phase 7.3 verification; `src/pdeathsig.rs` (`ensure_shim`), decision #37.*
 
 21. **checkpolicy 3.11 (Fedora 45): module compilation is `checkmodule`, not
     `checkpolicy`.** A module `.te` must start with `module <name> <ver>;`

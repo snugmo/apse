@@ -312,7 +312,7 @@ it before non-trivial changes (the full write-ups live in
   glyph, no `<text>` anywhere — so regenerate it with
   `scripts/bake_header.py` rather than hand-editing glyph paths
   (`scripts/verify_header.py` checks the result; the `wlsctx`→`apse`
-  rename in feb3f76 missed exactly this; LESSONS.md #49/#50)
+  rename missed exactly this (fixed in `af21ab6`); LESSONS.md #49/#50)
 
 ## Facts
 

@@ -1,8 +1,8 @@
 # Handoff plan — fd misrouting in `Relay::forward()` (critical,
 # LANDED — kept as a post-mortem)
 
-**Status: fixed.** Landed in commit `88d237e`
-(`apse: fix fd misrouting when a datagram carries several
+**Status: fixed.** Landed in commit `03613f6`
+(`wlsctx: fix fd misrouting when a datagram carries several
 fd-bearing messages`): the `drain(0..take)` front-slice fix in
 `forward()` plus the regression test
 `two_fd_messages_in_one_datagram_keep_their_fds` (verified to fail
@@ -10,8 +10,9 @@ with swapped sentinels pre-fix, to pass with it). The
 `TASKS.md` "Critical (open defect)" section and the `AGENTS.md`
 pointer are removed; this file is kept as the post-mortem record.
 
-Found in the Phase 1–9 clipboard-feature code review (2026-10-15,
-HEAD `fa4eee8`).
+Found in the clipboard-feature code review (2026-10-15; the phase
+numbering is the wlsctx-era one — not today's Phase 9 — and the HEAD
+this draft cited no longer exists in history).
 
 ## 1. What is wrong, in one paragraph
 
@@ -204,7 +205,7 @@ they start failing, investigate before adjusting them.
 - Commit style follows the repo convention `apse: <what>` (the
   landed subject is in the header).
 
-## 9. Key locations (HEAD `fa4eee8`)
+## 9. Key locations (line numbers as of the pre-fix tree)
 
 All cited inline above: `src/proxy/mod.rs` — `forward`
 (~628–642), `recv` (~230), `pump` (~549), `out_fds` rebuild +

@@ -20,6 +20,16 @@ or Dockerfile, built by `buildah` over the release base image, and
 mounted read-only — the §3.1 set table survives only as the pure-RPM
 reference case.
 
+**Superseded in places (2026-12-11, docs sweep).** Written against the
+pre-#54 build: the step-2 self-bind layer and the mask subsystem it
+composed with were deleted by decision #54 / task 8.11, so the
+build-step numbers below are historical, and §10.4's runtime-overlay
+design (the self-bind as a lowerdir) is **structurally invalidated** —
+there is no self-bind layer to compose over; the per-target overlay
+composes over the *binds* instead (PLAN.md task 8.11's Toolchains
+note). Kept as the exploration record: the recommendation's shape
+survives, its step references do not.
+
 The question: how does a sandboxed app get **build tools** (compilers,
 `make`, …) **not installed on the host** (no `dnf install`/root) while
 keeping its existing isolation (namespaces, rebuilt rootfs,
@@ -456,7 +466,7 @@ needs none of this.
    in step 1) vs. non-home. The workdir constraint (same real filesystem
    as the upper) is satisfied on this target by scratch (`/` and `/home`
    are one btrfs), and dissolves in the §10.4 no-upper shape. —
-   *Resolved by §10.3 (2026-11-15): the store lives in the §28 scratch.*
+   *Resolved by §10.3 (2026-11-15): the store lives in the decision #28 scratch.*
 2. **CLI surface.** A first-class `apse toolchain` subcommand
    (list/add/remove, driving `dnf5 download` + extraction; sets
    immutable) vs. a profile field plus a hand-run `dnf5` recipe. —
@@ -635,7 +645,7 @@ Build-time rather than runtime, for four reasons:
 
 ### 10.3 Store, cache, CLI
 
-- **Store:** `/var/tmp/.apse/toolchains/<name>/` (the §28 scratch
+- **Store:** `/var/tmp/.apse/toolchains/<name>/` (the decision #28 scratch
   convention — on `/var/tmp`, hidden from the sandbox by the `/var` mask
   and the landlock floor, mode 0700): the OCI dir image, the expanded
   root, and a `manifest` recording the name, definition hash, base
