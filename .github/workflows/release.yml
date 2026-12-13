@@ -66,14 +66,35 @@
 # Signing and provenance follow flue's pattern: the release job
 # Sigstore-keyless-signs each binary (cosign sign-blob under the
 # GitHub OIDC identity), and one sigstore bundle file per binary
-# (signature, certificate, chain) ships in the release and is
-# covered by SHA256SUMS, so a consumer verifies offline with
-# cosign verify-blob --bundle — no registry or network lookup. The
-# build job SLSA-attests the binary (actions/attest with no
-# predicate: the SLSA v1 provenance predicate is generated from the
-# workflow's OIDC claims) into GitHub's attestation store; that
-# attestation is queryable via `gh attestation` / the API and is
-# deliberately not a release asset.
+# (signature, certificate, chain, and the Rekor transparency-log
+# entry) ships in the release and is covered by SHA256SUMS, so a
+# consumer verifies offline with cosign verify-blob --bundle — no
+# registry or network lookup. The build job SLSA-attests the binary
+# (actions/attest with no predicate: the SLSA v1 provenance predicate
+# is generated from the workflow's OIDC claims) into GitHub's
+# attestation store; that attestation is queryable via
+# `gh attestation` / the API and is deliberately not a release asset.
+#
+# The full trust chain, end to end:
+#
+#   build job    SLSA v1 provenance, subject = the release binary
+#                (actions/attest, no predicate → auto-generated).
+#   release job  SBOM (SPDX from Cargo.lock) attested with the binary
+#                as a *second* subject — the attestation binds the
+#                SBOM to the exact artifact it describes, not just to
+#                this workflow (the SBOM and the binary are both
+#                subjects of one in-toto statement).
+#   release job  cosign keyless blob signatures per binary + per
+#                SHA256SUMS, each with its bundle shipped as an
+#                asset; the SHA256SUMS signature covers the whole
+#                asset set (binaries, bundles, SBOM) as a unit.
+#   release job  the signatures are *verified* before publish
+#                (cosign verify-blob against the bundle + this
+#                workflow's OIDC identity), so a broken signing setup
+#                fails the run instead of shipping.
+#
+# Verification recipes for consumers live in docs/verifying.md —
+# identity, issuer, and the exact commands, copy-pasteable.
 
 name: Release
 
@@ -174,6 +195,12 @@ jobs:
         with:
           name: apse_${{ steps.refs.outputs.tag }}_linux_${{ matrix.arch }}
           path: dist/apse_${{ steps.refs.outputs.tag }}_linux_${{ matrix.arch }}
+    outputs:
+      # The release job attests the SBOM against this binary and names
+      # its assets; the tag (sans the leading v) is what the asset
+      # names are built from, so it is passed down rather than
+      # re-derived.
+      tag: ${{ steps.refs.outputs.tag }}
 
   release:
     needs: [build]
@@ -217,6 +244,14 @@ jobs:
           path: artifacts
       - name: Flatten
         run: find artifacts -type f -exec mv {} . \;
+      # The build job's tag output, for the asset names below (the
+      # attestation's subject-path needs them; the tag is the same
+      # string the build job stamped its artifact with).
+      - name: Release refs
+        id: refs
+        run: |
+          set -euo pipefail
+          echo "tag=${GITHUB_REF_NAME#v}" >> "${GITHUB_OUTPUT}"
       # The SBOM documents the Cargo.lock dependency graph this release
       # was built from (syft's rust-cargo-lock cataloger; see the header
       # for what that does and does not cover). Written to the
@@ -235,45 +270,94 @@ jobs:
       # attestations API (the same store as the build job's SLSA
       # provenance — queryable via `gh attestation`) and deliberately
       # not a separate asset; the SPDX file itself is the release asset.
-      - name: Attest the SBOM
+      # The release binary (downloaded above) joins as a second
+      # subject: one statement then binds the SBOM to the exact
+      # artifact it describes — the SBOM↔binary link the workflow-
+      # only attestation left open (see the header's trust-chain
+      # diagram). The binary is attested in the build job too (SLSA
+      # provenance, subject = the binary alone); the two attestations
+      # are complementary, not redundant.
+      - name: Attest the SBOM (bound to the release binary)
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           sbom-path: sbom.spdx.json
+          # The binary joins as a second subject: one statement then
+          # binds the SBOM to the exact artifact it describes.
+          subject-path: ${{ github.workspace }}/apse_${{ needs.build.outputs.tag }}_linux_amd64
       # The SHA is cosign-installer v4.1.4 (newest; the installer just
       # downloads the cosign release pinned below).
       - name: Install cosign
         uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
         with:
           cosign-release: v3.1.6
-      # One sigstore bundle per binary, next to it: the bundle carries
-      # the signature, certificate, and chain, so a consumer verifies
-      # offline with cosign verify-blob <file> --bundle <file>.sigstore.json
-      # — no registry or network lookup needed. The identity is this
+      # One sigstore bundle per signed file, next to it: the bundle
+      # carries the signature, the Fulcio certificate, and the Rekor
+      # transparency-log entry, so a consumer verifies offline with
+      # cosign verify-blob <file> --bundle <file>.sigstore.json — no
+      # registry or network lookup needed. The identity is this
       # workflow at the pushed ref, under the GitHub Actions OIDC
-      # issuer. The glob expands once, so the .sigstore.json files
-      # created here are not iterated.
+      # issuer. The glob excludes *.sigstore.json, so the bundles
+      # created here are not iterated; SHA256SUMS is signed after it
+      # is generated (below), so the whole asset set is covered by a
+      # signature of its own.
       - name: Sign the release binaries (Sigstore keyless)
         run: |
           set -euo pipefail
           for f in apse_*; do
             [[ -f "$f" ]] || continue
+            [[ "$f" == *.sigstore.json ]] && continue
             cosign sign-blob --yes --bundle "${f}.sigstore.json" "$f"
           done
-      # After signing, so the sums cover the bundles as well.
+      # After signing, so the sums cover the bundles as well. The
+      # sums file itself is signed right after (its own bundle ships
+      # with the release).
       - name: Generate SHA256SUMS
         # apse_* covers the binaries and their .sigstore.json bundles;
         # the SBOM joins the sums as well (it ships in the release too).
         run: sha256sum apse_* sbom.spdx.json > SHA256SUMS
+      # SHA256SUMS gets its own bundle: the sums cover binaries,
+      # bundles, and the SBOM, and this signature makes the *set*
+      # verifiable as a unit — a consumer trusts one signature over
+      # the whole asset list instead of hashing each file by hand.
+      - name: Sign SHA256SUMS (Sigstore keyless)
+        run: |
+          set -euo pipefail
+          cosign sign-blob --yes --bundle SHA256SUMS.sigstore.json SHA256SUMS
+      # Verify every signature this job just made, before anything is
+      # published: each bundle must verify against the binary/sums it
+      # was made from, under this workflow's OIDC identity (the
+      # certificate-identity is the workflow file at the pushed ref —
+      # the same string cosign's keyless certificate carries). A
+      # mismatch (broken signing setup, wrong identity) fails the run
+      # here, not in a consumer's hands. The recipes for consumers
+      # are in docs/verifying.md.
+      - name: Verify the signatures (self-check before publish)
+        run: |
+          set -euo pipefail
+          identity="https://github.com/${GITHUB_REPOSITORY}/.github/workflows/${GITHUB_WORKFLOW}@${GITHUB_REF}"
+          issuer="https://token.actions.githubusercontent.com"
+          for f in apse_*; do
+            [[ -f "$f" ]] || continue
+            [[ "$f" == *.sigstore.json ]] && continue
+            cosign verify-blob --bundle "${f}.sigstore.json" \
+              --certificate-identity="${identity}" \
+              --certificate-oidc-issuer="${issuer}" "$f"
+          done
+          cosign verify-blob --bundle SHA256SUMS.sigstore.json \
+            --certificate-identity="${identity}" \
+            --certificate-oidc-issuer="${issuer}" SHA256SUMS
+          echo "all signatures verified"
       - name: Publish release
         uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
-          # apse_* covers the built binaries (one for now) and their
-          # .sigstore.json bundles (the sums cover both), plus the
-          # SBOM.
+          # apse_* covers the built binaries (one for now), their
+          # .sigstore.json bundles, and SHA256SUMS.sigstore.json; the
+          # SBOM and the sums file join explicitly.
           files: |
             apse_*
             sbom.spdx.json
             SHA256SUMS
+            SHA256SUMS.sigstore.json
           # The body is the tag's curated notes when the tag is
           # annotated; with a lightweight tag (no notes file written)
           # fall back to GitHub's auto-generated notes, which

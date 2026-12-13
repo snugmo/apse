@@ -278,12 +278,19 @@ it before non-trivial changes (the full write-ups live in
   is native for that arch), SLSA-attests the binary into GitHub's
   attestation store (`actions/attest`, no predicate — the SLSA v1
   provenance comes from the workflow's OIDC claims), and uploads the
-  artifact. The release job then downloads it, Sigstore-keyless-signs
-  it (`cosign sign-blob`; the `.sigstore.json` bundle — signature,
-  certificate, chain — is a release asset next to the binary), writes
-  `SHA256SUMS` (covering the bundles too), and publishes the GitHub
-  Release with the annotated tag's message as the body (falling back
-  to GitHub's auto-notes for a lightweight tag). Runners and every
+  artifact. The release job then downloads it, workspace-scans the
+  checkout for the SPDX SBOM (`anchore/sbom-action`/syft, the
+  `rust-cargo-lock` cataloger reads `Cargo.lock`), attests the SBOM
+  with the release binary as a second subject (`actions/attest`
+  `sbom-path` + `subject-path` — the SBOM↔binary link), Sigstore-
+  keyless-signs the binary **and `SHA256SUMS`** (`cosign
+  sign-blob`; the `.sigstore.json` bundles — signature, certificate,
+  Rekor entry — are release assets), **verifies every signature it
+  just made** before publishing (a broken signing setup fails the run,
+  not a consumer), writes `SHA256SUMS` (covering the bundles and the
+  SBOM), and publishes the GitHub Release with the annotated tag's
+  message as the body (falling back to GitHub's auto-notes for a
+  lightweight tag). Runners and every
   action are pinned (SHA-pinned, `persist-credentials: false`) for a
   reproducible, auditable release — see the file header for the
   rationale. The build job is a one-entry matrix (amd64 only) on
@@ -312,6 +319,10 @@ it before non-trivial changes (the full write-ups live in
 - `docs/postmortems/` — full write-ups of significant bugs/fixes (one
   per incident), referenced from `LESSONS.md`; currently the
   fd-misrouting post-mortem
+- `docs/verifying.md` — the consumer-side verification recipes for
+  release assets (cosign verify-blob with the pinned identity/issuer,
+  SHA256SUMS, `gh attestation verify` for the SLSA provenance and the
+  SBOM attestation); the release workflow's header points here
 - `docs/apparmor.md` — design sketch for an AppArmor confinement layer
   (the no-SELinux analogue of `selinux/`): parked future item; the
   unconfined baseline already works on AppArmor machines (CI's ubuntu
