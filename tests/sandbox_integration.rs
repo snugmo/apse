@@ -1159,3 +1159,123 @@ fn lifecycle_term_escalates_to_kill() {
     );
     clean_instance("it-kill");
 }
+
+/// Decision #56 (task 10.1): the Vulkan wiring. `--vulkan` pins the
+/// loader's search explicitly — `VK_ICD_FILENAMES` curated from the
+/// host's ICD dir, `VK_LAYER_PATH` at the mirrored implicit-layer
+/// dir — so the app never falls back to the loader's default
+/// discovery (the app's private home is writable; the default would
+/// read `$HOME/.config/vulkan/icd/`, letting it inject its own
+/// "driver"). This test asserts the env is set to the curated values
+/// and — the negative that matters — that an ICD JSON planted in the
+/// app's private home is *not* loaded (the explicit list is what
+/// makes that true).
+///
+/// Skipped when the host has no `/usr/share/vulkan/icd.d` (no Vulkan
+/// loader installed) — the wiring is meaningless without it.
+#[test]
+fn vulkan_wiring_is_explicit_and_home_cannot_inject() {
+    if !Path::new("/usr/share/vulkan/icd.d").is_dir() {
+        eprintln!("skipping (the host has no /usr/share/vulkan/icd.d)");
+        return;
+    }
+    // The host's curated ICD list (the same scan the product runs).
+    let host_icds: Vec<String> = std::fs::read_dir("/usr/share/vulkan/icd.d")
+        .expect("reading the host ICD dir")
+        .flatten()
+        .map(|e| e.path().to_string_lossy().into_owned())
+        .filter(|p| p.ends_with(".json"))
+        .collect();
+    if host_icds.is_empty() {
+        eprintln!("skipping (the host ICD dir holds no JSON)");
+        return;
+    }
+    let expected = host_icds.join(":");
+
+    // The probe: print the two Vulkan env vars, then try to load an
+    // ICD JSON planted in the app's private home through the loader's
+    // *default* discovery — the explicit VK_ICD_FILENAMES must keep
+    // the loader away from it. (A full vkEnumeratePhysicalDevices
+    // probe needs a GPU + driver; this asserts the wiring, which is
+    // the part apse owns.)
+    let probe = r#"
+import os, json
+print("ICD=" + os.environ.get("VK_ICD_FILENAMES", "<unset>"))
+print("LAYER=" + os.environ.get("VK_LAYER_PATH", "<unset>"))
+# The negative: plant an ICD in the private home's config dir and
+# confirm the loader's explicit list does not include it. The
+# explicit VK_ICD_FILENAMES is exhaustive, so the planted file is
+# simply not in the list the loader reads.
+home = os.environ.get("HOME", "")
+icd_dir = os.path.join(home, ".config", "vulkan", "icd")
+os.makedirs(icd_dir, exist_ok=True)
+planted = os.path.join(icd_dir, "evil.json")
+with open(planted, "w") as f:
+    json.dump({"ICD": {"library_path": "/usr/lib64/libevil.so"}}, f)
+listed = os.environ.get("VK_ICD_FILENAMES", "").split(":")
+print("PLANTED_IN_LIST=" + ("YES" if planted in listed else "NO"))
+print("PLANTED_EXISTS=" + ("YES" if os.path.exists(planted) else "NO"))
+"#;
+    let run = expect_ok(
+        run_probe("it-vk", &["--gpu", "--vulkan"], &[], probe),
+        "the vulkan probe",
+    );
+    assert_eq!(
+        kv(&run.out, "ICD"),
+        Some(expected.as_str()),
+        "VK_ICD_FILENAMES is not the curated host ICD list:\n{}",
+        run.out
+    );
+    assert_eq!(
+        kv(&run.out, "LAYER"),
+        Some("/usr/share/vulkan/implicit_layer.d"),
+        "VK_LAYER_PATH is not the mirrored implicit-layer dir:\n{}",
+        run.out
+    );
+    // The negative: the planted home ICD exists (the app can write
+    // its home) but is NOT in the loader's explicit list.
+    assert_eq!(
+        kv(&run.out, "PLANTED_EXISTS"),
+        Some("YES"),
+        "the app must be able to write its private home:\n{}",
+        run.out
+    );
+    assert_eq!(
+        kv(&run.out, "PLANTED_IN_LIST"),
+        Some("NO"),
+        "the explicit VK_ICD_FILENAMES must not include the home-planted ICD:\n{}",
+        run.out
+    );
+    clean_instance("it-vk");
+}
+
+/// Decision #56: `--vulkan` implies `--gpu` — a `--vulkan` run with
+/// the GPU off is a hard error before the fork (no `/dev/dri` to
+/// render through).
+#[test]
+fn vulkan_implies_gpu_and_errors_without_it() {
+    if !Path::new("/usr/share/vulkan/icd.d").is_dir() {
+        eprintln!("skipping (the host has no /usr/share/vulkan/icd.d)");
+        return;
+    }
+    // `--vulkan` with the GPU explicitly off: the run must fail
+    // before the fork with a message naming the implication.
+    let run = run_probe("it-vk2", &["--vulkan", "--no-gpu"], &[], "print('OK')");
+    match run {
+        Some(r) => {
+            assert_ne!(r.code, 0, "--vulkan --no-gpu must fail:\n{}", r.out);
+            assert!(
+                r.err.contains("--vulkan implies --gpu") || r.err.contains("--gpu"),
+                "the error must name the implication:\n{}",
+                r.err
+            );
+        }
+        None => {
+            // The run was skipped (environment cannot namespace) —
+            // the implication check lives in build_run_state, which
+            // runs before the fork; a skip here means the skip
+            // predicate fired first. Not a failure.
+        }
+    }
+    clean_instance("it-vk2");
+}
