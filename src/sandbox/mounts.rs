@@ -27,7 +27,7 @@
 //! 4. The volatile trees on the new root are rebuilt as fresh
 //!    tmpfs + binds (never `mknod` — decision #19): `/dev` (+ a
 //!    fresh devpts instance and `/dev/shm`), `/sys` (`devices/` +
-//!    `class/`), `/run` (carrying **only** the per-instance dir),
+//!    `class/` + `dev/`), `/run` (carrying **only** the per-instance dir),
 //!    `/tmp` (sized by the profile).
 //! 5. The app's **home and XDG dirs** (decision #43): the per-app
 //!    state tree (carried in step 1) is bound over `$HOME` and the
@@ -577,7 +577,7 @@ pub(crate) fn build_rootfs(cfg: &SandboxConfig) -> Result<()> {
     host_trees(&root)?;
     // 4) The volatile trees on the new root: /dev (+ a fresh
     //    devpts instance, /dev/shm, the GPU), /sys (devices/ +
-    //    class/), /run (**only** the per-instance dir), /tmp
+    //    class/ + dev/), /run (**only** the per-instance dir), /tmp
     //    (sized by the profile).
     rebuild_dev(&root, &scratch, cfg.gpu)?;
     rebuild_sys(&root, &scratch)?;
@@ -623,6 +623,7 @@ fn scratch_and_carry(
         format!("{scratch}/dev"),
         format!("{scratch}/sys/devices"),
         format!("{scratch}/sys/class"),
+        format!("{scratch}/sys/dev"),
         format!("{scratch}/runtime"),
         format!("{scratch}/state"),
     ] {
@@ -654,6 +655,22 @@ fn scratch_and_carry(
     mount(
         "/sys/class",
         &format!("{scratch}/sys/class"),
+        "none",
+        libc::MS_BIND,
+        "",
+    )?;
+    // `/sys/dev` — the char/block device major:minor tree. The GPU
+    // path needs it: libdrm's device matching probes
+    // `/sys/dev/char/<major>:<minor>/device/drm` to correlate a
+    // `/dev/dri/*` node (read from its `st_rdev`) back to its DRM
+    // device and driver name; without it a Vulkan ICD never finds a
+    // physical device (decision #56's field finding — the RADV/
+    // llvmpipe fallback). Its `device` symlinks resolve through the
+    // `/sys/devices` and `/sys/class` binds above, so carrying the
+    // tree is enough — no further binds.
+    mount(
+        "/sys/dev",
+        &format!("{scratch}/sys/dev"),
         "none",
         libc::MS_BIND,
         "",
@@ -910,13 +927,20 @@ fn rebuild_dev(root: &str, scratch: &str, gpu: bool) -> Result<()> {
 fn rebuild_sys(root: &str, scratch: &str) -> Result<()> {
     // 4b) /sys: a fresh tmpfs with binds of the subpaths. The sysfs
     //     mount root itself cannot be bound unprivileged (decision
-    //     #18), and `devices/` + `class/` are all the app needs
-    //     (PCI/DRM discovery). The binds are not ro (decision #21).
-    //     `/sys/fs` is left empty: on 7.2 the cgroup2 filesystem is
-    //     not re-rooted by the cgroup ns (decision #12), so there is
-    //     no clean view to mount.
+    //     #18), and `devices/` + `class/` + `dev/` are what the app
+    //     needs (PCI/DRM discovery). `dev/` matters for the GPU path:
+    //     libdrm's device matching (the `drmParseDeviceName`/
+    //     `st_rdev` correlation a Vulkan ICD runs over `/dev/dri/*`)
+    //     probes `/sys/dev/char/<major>:<minor>/device/drm` to map a
+    //     device node back to its DRM device and read the driver
+    //     name — without it the node is never correlated and the
+    //     driver reports "no physical devices" (the RADV/llvmpipe
+    //     fallback, decision #56's field finding). The binds are not
+    //     ro (decision #21). `/sys/fs` is left empty: on 7.2 the
+    //     cgroup2 filesystem is not re-rooted by the cgroup ns
+    //     (decision #12), so there is no clean view to mount.
     mount("none", &format!("{root}/sys"), "tmpfs", 0, "mode=755")?;
-    for sub in ["devices", "class", "fs"] {
+    for sub in ["devices", "class", "dev", "fs"] {
         std::fs::create_dir(format!("{root}/sys/{sub}"))
             .with_context(|| format!("creating {root}/sys/{sub}"))?;
     }
@@ -930,6 +954,13 @@ fn rebuild_sys(root: &str, scratch: &str) -> Result<()> {
     mount(
         &format!("{scratch}/sys/class"),
         &format!("{root}/sys/class"),
+        "none",
+        libc::MS_BIND,
+        "",
+    )?;
+    mount(
+        &format!("{scratch}/sys/dev"),
+        &format!("{root}/sys/dev"),
         "none",
         libc::MS_BIND,
         "",

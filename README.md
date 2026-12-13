@@ -112,7 +112,7 @@ assembles:
 1. A **build scratch** on `/var/tmp/.apse/<app>-<instance>` (a `0700`
    dir, decision #28) — the only place outside the new root. It carries
    the pieces the rebuild would destroy — the `/dev` nodes, the
-   `sys/devices` and `sys/class` trees, the per-instance runtime dir
+   `sys/devices`, `sys/class` and `sys/dev` trees, the per-instance runtime dir
    (item 6), and the per-app state tree (item 8) — out to the side
    first; the per-instance `etc/` files (item 9) are written into the
    runtime dir here.
@@ -148,9 +148,12 @@ assembles:
    pty master), a **fresh private `/dev/shm`** (a `tmpfs`, mode 1777 —
    the `wl_shm` shared-memory path), and — with GPU on — `/dev/dri`
    bound from the host.
-5. `/sys` — a fresh tmpfs with binds of `devices/` and `class/` (the
-   sysfs *mount root* cannot be bound unprivileged — decision #18): all
-   a GUI app needs for PCI/DRM discovery.
+5. `/sys` — a fresh tmpfs with binds of `devices/`, `class/` and `dev/`
+   (the sysfs *mount root* cannot be bound unprivileged — decision #18):
+   what a GUI app needs for PCI/DRM discovery. `dev/` is the char/block
+   major:minor tree libdrm's device matching uses to map a `/dev/dri`
+   node back to its DRM device (`/sys/dev/char/<major>:<minor>/device/drm`)
+   — without it a Vulkan ICD finds no physical device (decision #56).
 6. `/run` — a fresh tmpfs carrying **only** the per-instance dir
    (`/run/user/<uid>/apse/<app>-<instance>`), whose contents arrive from
    the build scratch (item 1, decision #28): the tagged Wayland

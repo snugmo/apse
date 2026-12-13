@@ -1155,7 +1155,7 @@
 ; `mmap`s the passed fd (the path is gone by then), so this is
 ; `map` (plus the plain file reads for completeness).
 (allow apse_app_t user_tmp_t (file (getattr open read map)))
-(allow apse_app_t dri_device_t (chr_file (open read write getattr)))
+(allow apse_app_t dri_device_t (chr_file (open read write getattr ioctl)))
 ; `ps` lists the process table: `open` for the `opendir` call and
 ; `read` (readdir) for the enumeration of /proc. The /proc/<pid>
 ; entries themselves take the target process's own context (on this

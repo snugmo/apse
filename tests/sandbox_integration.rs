@@ -186,6 +186,10 @@ for n in ["root", "srv", "media", "mnt", "boot"]:
 print("DEV_NODES=" + "|".join(sorted(os.path.basename(x) for x in glob.glob("/dev/*"))))
 print("SYS_FS=" + "|".join(sorted(os.listdir("/sys/fs"))))
 print("SYS_NET=" + "|" .join(sorted(os.listdir("/sys/class/net"))))
+# The GPU device-correlation tree (decision #56): /sys/dev must be
+# present so libdrm can map a /dev/dri node's st_rdev to its DRM
+# device via /sys/dev/char/<major>:<minor>/device/drm.
+print("SYS_DEV=" + ("DIR" if os.path.isdir("/sys/dev/char") else "ABSENT"))
 ru = "/run/user/%d" % os.getuid()
 print("RUN_USER=" + "|".join(sorted(os.listdir(ru))))
 inst = ru + "/apse/" + os.environ["APSE_TEST_INST"]
@@ -696,6 +700,15 @@ fn rootfs_is_a_whitelist() {
         kv(&run.out, "SYS_FS"),
         Some(""),
         "/sys/fs is not empty (the cgroup2 filesystem must stay out of the sandbox):\n{}",
+        run.out
+    );
+    // The GPU device-correlation tree (decision #56): /sys/dev/char
+    // must be present, or a Vulkan ICD cannot map a /dev/dri node to
+    // its DRM device and reports "no physical devices".
+    assert_eq!(
+        kv(&run.out, "SYS_DEV"),
+        Some("DIR"),
+        "/sys/dev/char is absent (libdrm's device correlation would fail — the RADV/llvmpipe fallback):\n{}",
         run.out
     );
     assert!(
