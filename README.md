@@ -382,6 +382,9 @@ resolution in `src/focus.rs`, the sandbox in `src/sandbox/`):
    per-instance cgroup name (`<app>-<instance>`); only
    `[A-Za-z0-9._-]`); `--network shared|none` (default `shared`);
    `--gpu` / `--no-gpu` (override the profile's GPU setting);
+   `--vulkan` / `--no-vulkan` (override the profile's Vulkan
+   setting; `--vulkan` implies `--gpu` and wires the Vulkan
+   loader's ICD/layer search explicitly — decision #56);
    `--wayland` (tagged socket for the app — see the Wayland side);
    `--listen <path>` (absolute as given, relative in the per-instance
    dir; implies `--wayland`) or `--socket-activation` (adopt the tagged
@@ -508,6 +511,7 @@ absolute (`~` is not expanded — profiles are data, not shell).
 # ~/.config/apse/apps/rustrover.toml
 
 gpu = true                 # build /dev/dri in the sandbox (CLI --no-gpu overrides)
+vulkan = false             # wire the Vulkan loader's ICD/layer search (CLI --vulkan overrides; implies gpu)
 tmp_size_mib = 2048        # size of the fresh /tmp (0 = kernel default)
 
 # Explicit read-only binds into the whitelist root (decision #54):

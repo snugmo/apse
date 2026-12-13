@@ -183,6 +183,10 @@ it before non-trivial changes (the full write-ups live in
   sync), `context` (the `wp_security_context_v1` exchange)
 - `src/sandbox/` — the in-process sandbox: `userns`, `namespaces`
   (mount/pid/cgroup/ipc/uts/net), `mounts` (private rootfs builder),
+  `vulkan` (the `--vulkan` ICD/layer wiring — decision #56: the
+  host-side scan of `/usr/share/vulkan/icd.d` that produces the
+  app's explicit `VK_ICD_FILENAMES`/`VK_LAYER_PATH`, each manifest's
+  `library_path` validated inside the mirrored `/usr`),
   `policy` (the nono `CapabilitySet` + three-stage apply, #27),
   `supervise` (notify-fd handoff, app-pid report, verdict pipe, the
   S-side supervisor loop, #23/#25/#26), `mod` (S→A→B pipeline,
