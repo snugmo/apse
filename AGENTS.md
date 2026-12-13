@@ -575,8 +575,15 @@ pending canonicalization; when editing one, update the other.)*
   module — see the "Per-instance MCS" fact above for what it actually
   isolates),
   8.4 (the integration test suite), 8.5 (the threat-model
-  review), 9 (the architecture quality sweep — `sidecar.rs`,
-  `protocol.rs`, the `proxy/mod.rs` split; decision #55).
+  review), 8.6 (`--no-selinux` / `APSE_NO_SELINUX` — the per-
+  invocation unconfined self re-exec), 8.7 (in-sandbox debugging —
+  the `--debug` seccomp gate + the `apse_app_ptrace` boolean),
+  8.8 (the dedicated-type exec grant — `application_exec_type`),
+  8.10 (the per-instance `/etc` files), 8.11 (the whitelist rootfs —
+  decision #54), 9 (the architecture quality sweep — `sidecar.rs`,
+  `protocol.rs`, the `proxy/mod.rs` split; decision #55), and the
+  0.2.0/0.2.1 release round (the SBOM + attestation loop, the
+  version-metadata fix — LESSONS #104).
   Verification level: the full chain is verified at probe level
   (a sandboxed `wayland-info` through the `--proxy` relay into live
   sway) and, under **enforcing mode**, with a real GUI app: `foot`

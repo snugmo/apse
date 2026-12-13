@@ -85,8 +85,11 @@ jobs:
         # The config (.github/actionlint.yaml — the runner labels this
         # actionlint release's table predates) is read automatically.
         # Version-pinned `go install`: the module proxy verifies via
-        # the checksum DB, no third-party action — the release
-        # workflow's policy applied to CI.
+        # the checksum DB, so no third-party *action* runs here (the
+        # release workflow's SHA-pinning policy applies to its own
+        # actions; CI runs on the mutable ubuntu-latest label and
+        # uses actions/checkout@v7 by tag — a deliberate CI/deviator
+        # from that policy, documented in AGENTS.md).
         run: |
           go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
           "$(go env GOPATH)/bin/actionlint"

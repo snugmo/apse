@@ -325,16 +325,18 @@ jobs:
           cosign sign-blob --yes --bundle SHA256SUMS.sigstore.json SHA256SUMS
       # Verify every signature this job just made, before anything is
       # published: each bundle must verify against the binary/sums it
-      # was made from, under this workflow's OIDC identity (the
-      # certificate-identity is the workflow file at the pushed ref —
-      # the same string cosign's keyless certificate carries). A
-      # mismatch (broken signing setup, wrong identity) fails the run
-      # here, not in a consumer's hands. The recipes for consumers
-      # are in docs/verifying.md.
+      # was made from, under this workflow's OIDC identity. The
+      # certificate's identity is the workflow *file path* at the
+      # pushed ref (verified against the v0.2.0 bundle's Fulcio SAN:
+      # .../workflows/release.yml@refs/tags/v0.2.0) — NOT
+      # ${GITHUB_WORKFLOW}, which is the workflow's *name* ("Release")
+      # and would never match. The same string docs/verifying.md pins
+      # for consumers. A mismatch (broken signing setup, wrong
+      # identity) fails the run here, not in a consumer's hands.
       - name: Verify the signatures (self-check before publish)
         run: |
           set -euo pipefail
-          identity="https://github.com/${GITHUB_REPOSITORY}/.github/workflows/${GITHUB_WORKFLOW}@${GITHUB_REF}"
+          identity="https://github.com/${GITHUB_REPOSITORY}/.github/workflows/release.yml@${GITHUB_REF}"
           issuer="https://token.actions.githubusercontent.com"
           for f in apse_*; do
             [[ -f "$f" ]] || continue
