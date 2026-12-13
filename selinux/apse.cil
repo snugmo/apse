@@ -161,6 +161,20 @@
 (typeattributeset cil_gen_require mozilla_exec_t)
 (typeattributeset cil_gen_require hostname_exec_t)
 (typeattributeset cil_gen_require init_t)
+(typeattributeset cil_gen_require init_var_run_t)
+; The systemd user-identity services the confined supervisor's glibc
+; NSS resolution reaches (decision #57): Fedora's `nsswitch.conf`
+; carries `passwd: files systemd` / `group: files systemd`, so the
+; supervisor's `getgrnam("render")` (the render-group precheck, run
+; in S before the fork) resolves through the `systemd` NSS backend,
+; which talks to these services over the session bus. The types are
+; declared so the `connectto`/sock_file grants below can name them.
+(typeattributeset cil_gen_require systemd_userdbd_t)
+(typeattributeset cil_gen_require systemd_userdbd_runtime_t)
+(typeattributeset cil_gen_require systemd_homed_t)
+(typeattributeset cil_gen_require systemd_machined_t)
+(typeattributeset cil_gen_require systemd_nsresourced_t)
+(typeattributeset cil_gen_require systemd_nsresourced_runtime_t)
 (typeattributeset cil_gen_require selinux_config_t)
 (typeattributeset cil_gen_require security_t)
 (typeattributeset cil_gen_require devpts_t)
@@ -616,6 +630,39 @@
 ; writes are possible anyway.
 (allow apse_t sysfs_t (dir (getattr search)))
 (allow apse_t etc_t (dir (getattr search)))
+; The confined supervisor's glibc NSS resolution (decision #57): the
+; render-group precheck (`getgrnam("render")`, run in S before the
+; fork) resolves through Fedora's `nsswitch.conf` (`group: files
+; systemd`), which reads the group/passwd files and reaches the
+; `systemd` NSS backend's identity services over the session bus.
+; These are the file-side reads of that resolution — the same set
+; the app domain already carries for its own NSS lookups.
+(allow apse_t etc_t (file (open read getattr)))
+(allow apse_t etc_t (lnk_file (read)))
+(allow apse_t passwd_file_t (file (open read getattr)))
+(allow apse_t usr_t (file (open read getattr)))
+(allow apse_t sysctl_t (dir (search)))
+(allow apse_t sysctl_kernel_t (dir (search)))
+(allow apse_t sysctl_kernel_t (file (open read)))
+(allow apse_t data_home_t (dir (search)))
+(allow apse_t init_var_run_t (dir (search)))
+; The `systemd` NSS backend's session-bus identity services (the
+; `connectto` half of the same resolution): userdbd (the user/group
+; database), homed/machined/nsresourced (the adjacent user-identity
+; services the backend and the session-bus bootstrap touch), and
+; their runtime sockets. apse itself never names these services —
+; its only D-Bus peer is `org.freedesktop.systemd1` (the transient
+; scope) — these connections are glibc NSS dragging them in on the
+; confined supervisor's behalf.
+(allow apse_t systemd_userdbd_t (unix_stream_socket (connectto)))
+(allow apse_t systemd_userdbd_runtime_t (dir (search open read getattr)))
+(allow apse_t systemd_userdbd_runtime_t (lnk_file (read)))
+(allow apse_t systemd_userdbd_runtime_t (sock_file (write)))
+(allow apse_t systemd_homed_t (unix_stream_socket (connectto)))
+(allow apse_t systemd_machined_t (unix_stream_socket (connectto)))
+(allow apse_t systemd_nsresourced_t (unix_stream_socket (connectto)))
+(allow apse_t systemd_nsresourced_runtime_t (sock_file (write)))
+(allow apse_t init_t (unix_stream_socket (connectto)))
 ; task 8.10: step 6 binds the generated files over the host's
 ; /etc/hosts (`net_conf_t`) and /etc/hostname (`hostname_etc_t`):
 ; the bind's only MAC check is FILE__MOUNTON on the target
@@ -842,7 +889,7 @@
 (allow apse_t user_devpts_t (chr_file (ioctl read write)))
 (allow apse_t dri_device_t (chr_file (open read write getattr)))
 (allow apse_t device_t (dir (getattr open search read)))
-(allow apse_app_t apse_app_t (process (fork getcap getattr signal sigkill signull sigstop getsched getsession getrlimit setpgid setcurrent setexec setfscreate setkeycreate setsockcreate noatsecure rlimitinh siginh sigchld)))
+(allow apse_app_t apse_app_t (process (fork getcap getattr signal sigkill signull sigstop getsched setsched getsession getrlimit setpgid setcurrent setexec setfscreate setkeycreate setsockcreate noatsecure rlimitinh siginh sigchld)))
 ; task 8.7: in-sandbox debugging, the confined-mode half of the
 ; two-layer gate. The per-sandbox half is seccomp (B installs a
 ; second, stacked filter that rejects `ptrace` for every non-debug
@@ -1155,7 +1202,17 @@
 ; `mmap`s the passed fd (the path is gone by then), so this is
 ; `map` (plus the plain file reads for completeness).
 (allow apse_app_t user_tmp_t (file (getattr open read map)))
-(allow apse_app_t dri_device_t (chr_file (open read write getattr ioctl)))
+; The GPU nodes: `open read write getattr ioctl` (the DRM ioctls a
+; Vulkan ICD drives) plus `map` — the app `mmap`s the device (the
+; RADV/amdgpu buffer path). `map` here is one specific type, not the
+; broad `file_type:map` v2.28 dropped; the self rule already carries
+; `map` on the app's own files, this extends it to the GPU device.
+(allow apse_app_t dri_device_t (chr_file (open read write getattr ioctl map)))
+; `/dev` itself (the `device_t` dir): the app reads the device
+; directory (the `/dev/dri` enumeration a Vulkan ICD runs). The
+; supervisor (`apse_t`) already has this grant; the app needs it too
+; now that `--gpu`/`--vulkan` builds `/dev/dri` into the sandbox.
+(allow apse_app_t device_t (dir (getattr open search read)))
 ; `ps` lists the process table: `open` for the `opendir` call and
 ; `read` (readdir) for the enumeration of /proc. The /proc/<pid>
 ; entries themselves take the target process's own context (on this
@@ -1357,7 +1414,7 @@
 ; re-execing such a file (they stay `apse_app_t` — no transition
 ; rule from the app type).
 (allow apse_app_t apse_state_t (dir (create getattr open search read write add_name remove_name lock watch watch_reads)))
-(allow apse_app_t apse_state_t (file (append create entrypoint execute execute_no_trans getattr ioctl map open read write setattr rename unlink)))
+(allow apse_app_t apse_state_t (file (append create entrypoint execute execute_no_trans getattr ioctl lock map open read write setattr rename unlink)))
 ; task 8.9 tuning (the zero-denial loop on the `ensure_shim`
 ; compile): the on-demand shim compiler is vforked by S (the
 ; `cc` itself stays `apse_t` under the pinned exec context —
