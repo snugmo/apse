@@ -690,6 +690,7 @@ pub(crate) mod tests {
             network: crate::sandbox::namespaces::NetworkMode::Shared,
             profile: crate::profile::Profile::adhoc(),
             gpu: false,
+            vulkan: false,
             wayland: None,
             debug: false,
         };

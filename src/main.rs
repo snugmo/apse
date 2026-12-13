@@ -105,6 +105,19 @@ fn main() -> Result<()> {
             } else {
                 profile.gpu
             };
+            // The final Vulkan decision (decision #56): the
+            // profile's value unless overridden by
+            // `--vulkan`/`--no-vulkan`. `--vulkan` implies
+            // `--gpu` — checked in `build_run_state` (the
+            // precheck lives there, with the other host-side
+            // checks).
+            let vulkan = if args.vulkan {
+                true
+            } else if args.no_vulkan {
+                false
+            } else {
+                profile.vulkan
+            };
             // The tagged Wayland socket (Phase 5.1).
             let wayland = if args.wayland || args.listen.is_some() || args.socket_activation {
                 Some(sandbox::WaylandSpec {
@@ -124,6 +137,7 @@ fn main() -> Result<()> {
                 },
                 profile,
                 gpu,
+                vulkan,
                 wayland,
                 debug: args.debug,
             };

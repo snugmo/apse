@@ -23,6 +23,12 @@ pub(crate) struct Profile {
     /// GPU access: build `/dev/dri` in the sandbox (`true`) or skip
     /// it entirely (`false`; the CLI's `--no-gpu` overrides this).
     pub gpu: bool,
+    /// Vulkan support: wire the Vulkan loader's ICD/layer search
+    /// explicitly (`true`) or leave it alone (`false`; the CLI's
+    /// `--vulkan`/`--no-vulkan` override this). Implies `gpu` — a
+    /// `--vulkan` run with the GPU off is a hard error (decision
+    /// #56). Default `false`: explicit opt-in for a new surface.
+    pub vulkan: bool,
     /// Size of the fresh `/tmp` in MiB (`0` = the kernel default).
     pub tmp_size_mib: u64,
     /// Read-only paths the app may read: explicit binds into the
@@ -53,6 +59,7 @@ impl Default for Profile {
     fn default() -> Self {
         Self {
             gpu: true,
+            vulkan: false,
             tmp_size_mib: 2048,
             ro_binds: Vec::new(),
             rw_binds: Vec::new(),
@@ -70,6 +77,7 @@ impl Profile {
     pub(crate) fn adhoc() -> Self {
         Self {
             gpu: false,
+            vulkan: false,
             ..Self::default()
         }
     }

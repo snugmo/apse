@@ -17,6 +17,7 @@ pub(crate) mod namespaces;
 pub(crate) mod policy;
 pub(crate) mod supervise;
 pub(crate) mod userns;
+pub(crate) mod vulkan;
 
 use anyhow::{Context, Result, anyhow, bail};
 use log::{debug, error, info, warn};
@@ -63,6 +64,11 @@ pub(crate) struct SandboxConfig {
     /// The final GPU decision: the profile's value unless overridden
     /// by `--gpu`/`--no-gpu`.
     pub gpu: bool,
+    /// The final Vulkan decision (decision #56): the profile's value
+    /// unless overridden by `--vulkan`/`--no-vulkan`. Always implies
+    /// `gpu` (checked in `build_run_state`); when `true`, the app's
+    /// env carries the curated `VK_ICD_FILENAMES`/`VK_LAYER_PATH`.
+    pub vulkan: bool,
     /// The tagged Wayland socket (Phase 5.1); `None` = none.
     pub wayland: Option<WaylandSpec>,
     /// In-sandbox debugging (task 8.7): when `false` (the
@@ -90,6 +96,10 @@ struct RunState<'a> {
     sub_cgroup: String,
     runtime_dir: String,
     runtime_dir_preexisting: bool,
+    /// The curated Vulkan ICD list (decision #56), empty when the
+    /// run has no Vulkan. Computed in `build_run_state` (the
+    /// host-side scan) and carried into the app's env at B's exec.
+    vulkan_icds: Vec<String>,
     shim: Option<std::path::PathBuf>,
     sandbox_runtime: String,
     tagged: Option<crate::wayland::TaggedWayland>,
@@ -221,6 +231,19 @@ fn build_run_state<'a>(command: &'a [OsString], config: &'a SandboxConfig) -> Re
     if config.gpu {
         mounts::precheck_gpu()?;
     }
+    // The Vulkan precheck (decision #56): the curated ICD list is
+    // computed here (host-side scan + validation) and carried into
+    // the app's env; `--vulkan` implies `--gpu` (no `/dev/dri` to
+    // render through).
+    let vulkan_icds = if config.vulkan {
+        if !config.gpu {
+            bail!("--vulkan implies --gpu: the GPU is off (pass --gpu, or --no-vulkan)");
+        }
+        vulkan::precheck_vulkan()?;
+        vulkan::collect_icds()?
+    } else {
+        Vec::new()
+    };
     // The per-instance runtime dir on the host: created before the
     // fork, so A can bind it into the fresh `/run` (it is also the
     // home of the tagged Wayland socket).
@@ -357,6 +380,7 @@ fn build_run_state<'a>(command: &'a [OsString], config: &'a SandboxConfig) -> Re
         sub_cgroup,
         runtime_dir,
         runtime_dir_preexisting,
+        vulkan_icds,
         shim,
         sandbox_runtime,
         tagged,
@@ -772,7 +796,7 @@ fn b_branch(state: RunState) -> ! {
         let e = std::io::Error::last_os_error();
         warn!("B: re-arming the pdeathsig failed: {e}");
     }
-    let mut env = app_env(state.config, &state.runtime_dir);
+    let mut env = app_env(state.config, &state.runtime_dir, &state.vulkan_icds);
     if let Some(shim) = &state.shim {
         let shim_in = std::path::Path::new(&state.sandbox_runtime)
             .join(shim.file_name().expect("the shim path has a file name"));
@@ -1551,9 +1575,17 @@ fn arm_signal_forwarder(
 /// step-5 location, decision #28), so the bare socket name
 /// resolves inside the sandbox even when the host's XDG is not
 /// systemd's default.
+///
+/// Vulkan (decision #56): when `vulkan_icds` is non-empty, the
+/// curated `VK_ICD_FILENAMES`/`VK_LAYER_PATH` are added — the
+/// loader's search is *pinned* (the app's private home is writable;
+/// the loader's default discovery would read `$HOME/.config/vulkan/
+/// icd/`, letting the app inject its own "driver"). The profile's
+/// `env` map layers on top, so a user override still wins.
 fn app_env(
     config: &SandboxConfig,
     runtime_dir: &str,
+    vulkan_icds: &[String],
 ) -> std::collections::BTreeMap<String, String> {
     let mut env = config.profile.env.clone();
     if let Some(spec) = &config.wayland {
@@ -1564,6 +1596,9 @@ fn app_env(
             mounts::sandbox_instance_dir(config),
         );
         env.insert("WAYLAND_DISPLAY".into(), name.to_string());
+    }
+    for (k, v) in vulkan::vulkan_env(vulkan_icds) {
+        env.insert(k, v);
     }
     env
 }
@@ -1853,6 +1888,7 @@ mod tests {
             network: NetworkMode::Shared,
             profile: crate::profile::Profile::adhoc(),
             gpu: false,
+            vulkan: false,
             wayland: Some(WaylandSpec {
                 listen: Some("wl-probe".to_string()),
                 socket_activation: false,
@@ -2038,6 +2074,7 @@ print('CONNECT-OK')";
                             network: NetworkMode::Shared,
                             profile: crate::profile::Profile::adhoc(),
                             gpu: false,
+                            vulkan: false,
                             wayland: None,
                             debug: false,
                         })
@@ -2046,6 +2083,7 @@ print('CONNECT-OK')";
                 p
             },
             gpu: false,
+            vulkan: false,
             wayland: None,
             debug: false,
         };
@@ -2123,6 +2161,7 @@ print('CONNECT-OK')";
             network: NetworkMode::Shared,
             profile: crate::profile::Profile::adhoc(),
             gpu: false,
+            vulkan: false,
             wayland: None,
             debug: false,
         };
@@ -2169,6 +2208,7 @@ print('CONNECT-OK')";
             network: NetworkMode::Shared,
             profile: crate::profile::Profile::adhoc(),
             gpu: false,
+            vulkan: false,
             wayland: None,
             debug: false,
         };

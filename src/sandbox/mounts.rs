@@ -1159,6 +1159,7 @@ mod tests {
             instance_id: inst.to_string(),
             network: NetworkMode::Shared,
             gpu,
+            vulkan: false,
             profile: p,
             wayland: None,
             debug: false,

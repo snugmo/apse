@@ -261,6 +261,7 @@ mod tests {
             // Phase 2 tests run without the GPU: the precheck and the
             // `/dev/dri` build are skipped.
             gpu: false,
+            vulkan: false,
             profile: crate::profile::Profile::adhoc(),
             wayland: None,
             debug: false,

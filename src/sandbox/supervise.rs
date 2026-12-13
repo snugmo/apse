@@ -643,6 +643,7 @@ mod tests {
             instance_id: inst.to_string(),
             network: net,
             gpu: false,
+            vulkan: false,
             profile: crate::profile::Profile::adhoc(),
             wayland: None,
             debug: false,

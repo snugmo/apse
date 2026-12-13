@@ -188,6 +188,19 @@ pub(crate) struct RunArgs {
     /// Skip the GPU even if the app profile enables it
     #[arg(long, overrides_with = "gpu")]
     pub(crate) no_gpu: bool,
+    /// Enable Vulkan rendering: wire the Vulkan loader's ICD/layer
+    /// search explicitly (`VK_ICD_FILENAMES` curated from the host's
+    /// `/usr/share/vulkan/icd.d`, `VK_LAYER_PATH` at the mirrored
+    /// implicit-layer dir) so the app never falls back to the
+    /// loader's default discovery — the app's private home is
+    /// writable, and `$HOME/.config/vulkan/icd/` would let it inject
+    /// its own "driver". Implies `--gpu` (a `--vulkan` run with the
+    /// GPU off is a hard error). Default off (decision #56)
+    #[arg(long, overrides_with = "no_vulkan")]
+    pub(crate) vulkan: bool,
+    /// Skip Vulkan even if the app profile enables it
+    #[arg(long, overrides_with = "vulkan")]
+    pub(crate) no_vulkan: bool,
     /// Create a tagged Wayland socket for the app (default name
     /// `wayland-1` in the per-instance runtime dir; the app's
     /// `WAYLAND_DISPLAY` points at it and it never sees the host's
