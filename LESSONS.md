@@ -1371,3 +1371,25 @@ write-up.
     Checklist per release: bump `version` in Cargo.toml (+ `cargo
     update -p apse` for the lockfile), *then* cut and push the tag.
     — *v0.2.0 release, 2026-12-13.*
+
+105. **A GPU in the sandbox needs the whole device-*discovery* chain,
+    not just the device nodes — and the failure is silent.** `--gpu`
+    binds `/dev/dri` (card + render nodes, ACLs and `dri_device_t`
+    labels intact) and the `/usr` mirror carries the Vulkan loader +
+    Mesa drivers, yet `vkcube` fell back to llvmpipe with RADV logging
+    "Removing driver ... due to not having any physical devices". Every
+    permission layer was healthy (the card node opened, `DRM_IOCTL_VERSION`/
+    `AMDGPU_INFO`/`MODE_GETRESOURCES` all answered, PCI IDs readable via
+    `/sys/class/drm`) — the blocker was a **missing sysfs bind**: libdrm's
+    device matching maps each `/dev/dri` node (read from its `st_rdev`)
+    back to its DRM device via `/sys/dev/char/<major>:<minor>/device/drm`,
+    and the `/sys` rebuild bound only `devices/` + `class/`, so every
+    probe got `ENOENT` and no device was ever correlated. Fix: carry and
+    bind `/sys/dev` too (`scratch_and_carry` + `rebuild_sys`, decision
+    #56). The diagnostic that found it: strace the enumeration and grep
+    the `/sys/dev/char` probes — the delta against a host strace is the
+    missing piece. Lesson: when a GPU/Vulkan app "can't see" hardware in
+    a sandbox, check the *discovery* paths (sysfs correlation, udev,
+    `/sys/dev`) before the permission layers — a raw-ioctl probe proves
+    the node works but says nothing about discovery. — *task 10.1 field
+    verification, 2026-12-13.*
