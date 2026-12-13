@@ -1,6 +1,6 @@
 [package]
 name = "apse"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 # Matches the LICENSE file (cargo-deny's licenses check reads it; the
 # field silences the no-license-field warning and states the policy in
