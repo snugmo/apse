@@ -1360,3 +1360,14 @@ write-up.
     the later targets) and prove zero new failures by diffing the
     failure list against a stashed-HEAD run. — *phase-9 refactors,
     2026-12-11.*
+
+104. **The release tag and Cargo.toml's version are two separate
+    numbers — bump the crate version with every release.** The release
+    workflow stamps asset names from the *tag* (`v0.2.0` →
+    `apse_0.2.0_linux_amd64`), but the binary's own metadata
+    (`apse --version`) comes from `Cargo.toml`; v0.2.0 shipped a
+    binary that reported `apse 0.1.0` (found 2026-12-13 after the
+    release was published — the tag was cut without the bump).
+    Checklist per release: bump `version` in Cargo.toml (+ `cargo
+    update -p apse` for the lockfile), *then* cut and push the tag.
+    — *v0.2.0 release, 2026-12-13.*
