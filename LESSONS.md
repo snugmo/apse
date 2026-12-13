@@ -1393,3 +1393,21 @@ write-up.
     `/sys/dev`) before the permission layers — a raw-ioctl probe proves
     the node works but says nothing about discovery. — *task 10.1 field
     verification, 2026-12-13.*
+
+106. **A confined supervisor's AVC wave can be glibc NSS, not apse's
+    logic.** The first confined GPU run's denials were dominated by the
+    *supervisor* (`apse_t`) reaching `systemd_userdbd_t`/`homed_t`/
+    `machined_t`/`nsresourced_t` and reading `/etc/passwd`/sysctls —
+    which looks like apse over-reaching but isn't: the render-group
+    precheck (`getgrnam("render")`, run in S before the fork) resolves
+    through Fedora's `nsswitch.conf` (`group: files systemd`), so glibc
+    reads the group/passwd files *and* the `systemd` NSS backend talks
+    to the user-identity services over the session bus. apse never names
+    those services (its only D-Bus peer is `org.freedesktop.systemd1`).
+    Lesson: before granting a confined process's "mysterious" D-Bus/
+    file denials, check whether glibc NSS (or another libc facility) is
+    the *real* caller — the fix is usually a deliberate grant of the
+    resolution path, not a reversal of the confinement model. (This was
+    *not* the `domain`-attribute question — the app's own denials were
+    four ordinary oversights; decision #57.) — *task 10.1 confined AVC
+    wave, 2026-12-13.*

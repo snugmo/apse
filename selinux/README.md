@@ -439,7 +439,35 @@ one is host data). The narrow `exec_type:file:getattr` rule stays — now
 *precisely* the stat() path for the `exec_type` remainder outside
 `application_exec_type` (the daemon/init trees, e.g. `ls -l /usr/sbin`).
 
-## Denial-tuning notes (2026-11-12 round)
+## Denial-tuning notes (2026-11-12 and 2026-12-13 rounds)
+
+The 2026-12-13 addition — the first confined **GPU/Vulkan** run (task 10.1):
+`--gpu --vulkan --wayland vkcube` under enforcing mode produced an AVC
+wave that looked like an argument for joining the base `domain`
+attribute, but decomposed into two unrelated causes, neither of which
+is an escape surface (decision #57; v2.25's rejection stands):
+
+- **Four ordinary `apse_app_t` oversights** from the task-10.1 grant set
+  (the `--gpu --vulkan` run was the first confined GPU run — the
+  dri_device_t/landlock/ioctl grants were field-tested permissive-first):
+  `map` on a `dri_device_t` chr_file (Vulkan's driver `mmap`s the BAR),
+  `dir:read` on `device_t` (libdrm's node enumeration), `lock` on the
+  per-app state tree (the profile/state locking path), and self
+  `setsched` (the app raising its own scheduling priority). All four
+  granted explicitly — the `domain`-mirror shape, not a sweep.
+- **The supervisor's (`apse_t`) glibc NSS wave** — ~14 denials against
+  `etc_t`/`usr_t`/`passwd_file_t`/`sysctl_kernel_t` and
+  `connectto`s to `init_t`/`systemd_homed_t`/`systemd_userdbd_t`/
+  `systemd_nsresourced_t` (the six systemd identity types are declared
+  for this). Not apse logic — apse itself only ever talks to
+  `org.freedesktop.systemd1` (verified by grep over `src/`). The real
+  caller is glibc: Fedora's `nsswitch.conf` carries
+  `group: files systemd`, so the *confined* supervisor's
+  `getgrnam("render")` (the group resolution for the GPU device ACL)
+  reaches the systemd NSS backend over the session bus. The fix is a
+  deliberate grant of the resolution path (the config reads + the
+  four service sockets), not a reversal of the confinement model.
+  LESSONS #106.
 
 The grant set above is the output of four user-reported enforcing-mode
 rounds (the original, 2026-10-29; then `df` + `ls -la /dev` + interactive
@@ -447,7 +475,9 @@ fish; the `/proc` self links, `/proc/net`, and the top-level `/proc`
 entries; and the attribute-based redesign of that top-level stat) and a
 fifth *proactive* completeness pass (v2.25) that re-audited the app's
 *self*-grants against the base policy's own `domain` set instead of
-waiting for a denial. Each bullet: phenomenon → root cause → grant.
+waiting for a denial. The 2026-12-13 GPU-run round (above) added the
+grant sets decision #57 records. Each bullet below: phenomenon → root
+cause → grant.
 
 - **`statfs`/`df` targets the *filesystem*, not the file.** `df` (even
   with an explicit path) stats the root of every mount it sees; the

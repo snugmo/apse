@@ -792,7 +792,16 @@ grant), with the socket's path also bound into the rootfs (the fresh
   `build.sh`); installed, the stack is confined, and the tuning loop
   (audit2allow against a confined run, iterated until a confined
   `echo`+`cat`+`ls` produced zero denials) closed the known allow gaps.
-  It deliberately does *not* do **file-level** separation (created
+  A first confined **GPU/Vulkan** run (task 10.1) added two more grant
+  sets (decision #57): four app oversights (`lock`/`map`/`setsched`/
+  `/dev` read) and the supervisor's **glibc NSS** path — the
+  render-group precheck resolves through Fedora's `nsswitch.conf`
+  (`group: files systemd`), so the confined supervisor reaches the
+  systemd user-identity services (userdbd/homed/machined/nsresourced)
+  transitively. The module deliberately does *not* join the base
+  `domain` attribute (v2.25's rejection stands — the wave was oversights
+  + NSS, not the escape surface). It deliberately does *not* do
+  **file-level** separation (created
   objects are `s0`, not `cN`) nor the `signull` (kill -0) category gap —
   both unfixable in a module CIL (see the residual-risk bullets).
   Uninstalled, the stack runs unconfined exactly as before: the module
