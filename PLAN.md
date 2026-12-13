@@ -8,7 +8,7 @@ Underneath: **v2.33** (2026-11-13; enforcing, kernel 7.2.15). Task 8.7 — in-sa
 
 Underneath: **v2.32** (2026-11-13; enforcing, kernel 7.2.15). Task 8.8 — the dedicated-type exec world (the `ip`/`hostname` denial class): the exec grants target the base **`application_exec_type`** attribute (311 compiled members, a strict subset of `exec_type`'s 1048; it excludes the init scripts, server daemons and inetd services a real-uid app should never exec — plus the generic catch-alls `bin_t`/`shell_exec_t`/`usr_t`, which are *not* members and keep their enumerated rules). Both levels (app `apse_t`; child `apse_app_t`). No `noatsecure` at either level: a setuid exec runs setuid-stripped (secure-exec) — `su` execs but cannot authenticate (its `unix_chkpwd` helper is equally stripped), no escalation; `pkexec` (not a member) stays denied. The app transitions stay **enumerated** (a generic attribute-object `typetransition` is infeasible — the transition table is single-valued on (subject, objtype, class), and `xserver_exec_t`, a member, must keep its own `xserver_t` target): two were added (`mozilla_exec_t`, `hostname_exec_t`). The functional wave: `process:setcap` (`ip`'s self-`capset`, self-only, privilege-neutral) and a `netlink_route_socket` self-grant (RTNL: this 7.2 kernel's netlink classes carry separate `nlmsg_read`/`nlmsg_write` permissions and `getsockname` is the distinct `getattr`; the socket is born in the creator's context, so the grant is self-targeted and MCS-bounded). Deliberately left denied: `ping`/`traceroute`-class raw and ICMP sockets (packet-sniffing in a shared netns — a separate policy decision), `netlink_audit_socket` (8.7), and `journalctl`'s journal reads (the fresh `/run` carries no runtime journal; the persistent one is host data). `exec_type:file:getattr` *stays* — it is now *precisely* the stat() path to the `exec_type` remainder outside `application_exec_type` (the daemon/init trees). The module is net +4 (297 → 301: 291 allow + 10 typetransition). The broad `file_type:* map` grant (v2.25) remains dropped: A/B-verified inert on this kernel, `open()` gates file access (LESSONS #71). The v2.24/2.25 /proc closure is preserved.
 
-**Open:** **Phase 9** (the architecture quality sweep — complete 2026-12-11: `21b659d`, `766470e`+`7605d1d`, `9ba02e0`, `b9e61da`+`abd6386`, `527a63b` (9.5, decision #55), docs follow-through; the `proxy_integration.rs` test-file split parked; see §7). **6.4** (the varlink tier) — parked until a released systemd ships `PIDs` in scope contexts (re-checked 2026-11-04: v263 still in development; Fedora 45's 262.1 has no user-bus varlink socket). **6.5.9** (the per-instance copy-out gate) — implemented and tested (v2.38); remaining: live-desktop field verification (`arm --out --focus`, the two-sandboxed-instance full chain, the notification UX) and the confined-mode SELinux treatment of the parent-level arm socket (cf. decision #48). Deferred denial classes (user's call, accepted — not sandbox use cases): fish's completion *executing* the enumerated *daemon/init* admin tools (the v2.32 `application_exec_type` grant covers the dedicated user-tool types, so only the excluded daemon/init remainder stays denied), the `find /` class, the metadata sweeps (`getfattr -R`; the python3 man readlink sweep), and the `ping`/`traceroute` raw/ICMP socket class (a sniffing capability in a shared netns — a separate policy decision if it ever becomes a use case).
+**Open:** **10.1** (Vulkan support — `run --vulkan`: GPU rendering inside the sandbox; decision #56, proposed 2026-12-13; see §7). **Phase 9** (the architecture quality sweep — complete 2026-12-11: `21b659d`, `766470e`+`7605d1d`, `9ba02e0`, `b9e61da`+`abd6386`, `527a63b` (9.5, decision #55), docs follow-through; the `proxy_integration.rs` test-file split parked; see §7). **6.4** (the varlink tier) — parked until a released systemd ships `PIDs` in scope contexts (re-checked 2026-11-04: v263 still in development; Fedora 45's 262.1 has no user-bus varlink socket). **6.5.9** (the per-instance copy-out gate) — implemented and tested (v2.38); remaining: live-desktop field verification (`arm --out --focus`, the two-sandboxed-instance full chain, the notification UX) and the confined-mode SELinux treatment of the parent-level arm socket (cf. decision #48). Deferred denial classes (user's call, accepted — not sandbox use cases): fish's completion *executing* the enumerated *daemon/init* admin tools (the v2.32 `application_exec_type` grant covers the dedicated user-tool types, so only the excluded daemon/init remainder stays denied), the `find /` class, the metadata sweeps (`getfattr -R`; the python3 man readlink sweep), and the `ping`/`traceroute` raw/ICMP socket class (a sniffing capability in a shared netns — a separate policy decision if it ever becomes a use case).
 
 ### Change log (newest first)
 
@@ -286,6 +286,7 @@ tier).
 | 53 | How the host pre-authorizes one paste for one instance without reopening the cross-instance hole (6.5.8) | **One-shot, TTL-bounded, per-instance tokens on the broker, consumed before the prompt** (2026-11-23, v2.37). An arm is a request/response on the existing N-D-JSON broker socket (`clipboard-arm` → `clipboard-arm-ack`) that only the host CLI can send — never the relay. A token is keyed by `(app, instance)` (one per instance; a re-arm replaces it), one-shot, and TTL-bounded (default 10 s — shorter than the 30 s prompt timeout, so a standing pre-authorization and a stale arm can never silently permit a later paste); consumption is atomic with the prompt queue (the same lock) and happens *before* the interactive prompt, so an armed read never prompts; a non-matching `selection`/`mime` neither consumes nor covers, and an expired token is dropped (not covered). The allow for a consumed arm carries `via=armed` (the only known value; an unknown future value reads as an ordinary approval), which is what lets the relay's audit log distinguish the two consent paths that both deliver data: `gate=armed` vs `gate=approved`. **`--focus` resolution refuses to guess** (a wrong pair is exactly the hole the prompt closes): the focused node's pid (dual-dialect i3-IPC — sway 1.12's 6-byte magic/14-byte header, classic's 4-byte/12-byte; the reply is read by its declared length because the compositor keeps the connection open) yields the instance from the in-sandbox `XDG_RUNTIME_DIR` in `/proc/<pid>/environ` (the path's *final* component) or from the `/proc/net/unix` socket-inode map (the *first* component after `apse/`); a candidate is adopted only when the pid itself or an `apse` ancestor names the same pair via `--app-id`/`--instance-id` (a uniquely splittable name is adopted without an ancestor — the `--proxy` relay is itself the `apse` process carrying both flags). A global (instance-less) arm is refused by design: it would match *every* relay's dropped reads. `--auto-decide` brokers refuse arms (`error/auto-decide` — that mode answers prompts itself, so an arm would be inert). The `--in`/`--out` direction flags are deliberately deferred to 6.5.9 (the copy-out gate): a 6.5.8 arm is inherently paste-into. |
 | 54 | The sandbox root: a self-bind of `/` + masks (blacklist), or a fresh tmpfs root + explicit binds (whitelist) | **Whitelist** (2026-12-03; task 8.11). After the build, the only content the self-bind layer still carries is `/usr` (and the usrmerge entries), `/etc`, `/opt` (the app's own tree), and the root-level entries themselves — everything else is rebuilt (fresh `/dev` `/sys` `/run` `/tmp`, B's `/proc`) or masked. The self-bind exists purely to carry four trees, and its cost is an O(host-tree) recursive bind plus a mask subsystem that must *know* every path that should be hidden (enumerating `/home` and `/opt`, demoting protected-holding trees, the #99 follow-read class on layout links). The whitelist makes hiding the default: a fresh tmpfs root with explicit binds of `/usr` `/etc` `/opt` (layout-dependent: a symlink into an already-mounted tree is re-created as a symlink — lstat+readlink only, never followed — a real dir is bound), the per-app home tree, and the profile binds; the volatile trees land inside it. The whole mask subsystem (`mask_paths`/`mask_plan`/`demote`/`REBUILT` + enumeration + tests) is deleted, and the ostree `/root` `/srv` `/media` `/mnt` `/boot` paths are never walked during the build. Trade-off (accepted): paths under unmounted trees (`/var`, `/boot`, `/srv`, `/media`, `/mnt`, `/root`, other users' homes) go from *empty writable tmpfs* (today) to *absent* — an app writing `/var/log` today gets `ENOENT` (usually falls back to stderr; opt-in via profile `rw_binds`). Scope: this changes the world the app sees → the 0.2.0 line, not 0.1.1. |
 | 55 | A relay thread panicking on one of its own guarded invariants poisons the shared release-map lock — and `handle_arm_request` runs on the **event-loop thread**, so its `lock().unwrap()` would take the whole proxy down | **Recover from poison — the map is a routing table, not an invariant** (2026-12-11; task 9.5, the architecture sweep's one behaviour change). `ReleaseMap` (selection → the holding relay's poke end) guards nothing later code depends on: a stale or missing entry is already handled end to end — the poke finds no live holder, the arm reply is `released: false`, and the caller (`apse arm --out`) re-copies and re-arms. So the four production lock sites (`clear_release_map_entry`, the held-write insert in `observe_selection_write`, the two lookups in `handle_arm_request`) go through one `lock_release_map` helper: `unwrap_or_else` + a `warn!` + `into_inner()`. A poisoned lock therefore costs one warning and a possibly-stale routing entry, never the event loop. Test sites keep the plain `unwrap()` — a poisoned lock in a test is a test bug, fail loudly. Considered and **not** addressed (scope — the sweep's concrete finding): the broker's queue mutex has the same shape (connection threads and the decider thread share it); revisit only if a broker thread ever panics on a guarded invariant. |
+| 56 | How does a sandboxed app get **Vulkan** rendering when `/dev/dri` is already bind-mounted (the render node answers `DRM_IOCTL_VERSION` with major 64 — the node is alive), yet `vkcube` fails? | **Explicit ICD wiring, not device work** (2026-12-13; task 10.1, proposed). The blocker is *not* the device nodes: the whole-`/dev/dri` bind already carries `card*` (the logind `uaccess` ACL grants the desktop user rw on the card nodes, and a bind carries the inode — ACL + `dri_device_t` label intact), and the whitelist root's `/usr` mirror already carries `libvulkan.so.1`, the Mesa ICD JSONs and the DRI drivers. What is missing is the **loader's search configuration**, and the fix must not open a hole: the app's private home is *writable*, so the loader's default discovery (`$HOME/.config/vulkan/icd/`, `~/.config/vulkan/implicit_layer.d/`) would let a sandboxed app inject its own "driver". So `--vulkan` sets `VK_ICD_FILENAMES` to an apse-curated list of the host's `/usr/share/vulkan/icd.d/*.json` (explicit, host-side-scanned at run start; each JSON's `library_path` validated to resolve inside the mirrored `/usr` — an out-of-tree lib is bound alongside or the run errors with the offending path) and `VK_LAYER_PATH` to the mirrored `/usr/share/vulkan/implicit_layer.d`. The JSONs themselves need no bind (they are *in* the `/usr` mirror); only a non-`/usr` `library_path` would add a bind. `--vulkan` implies `--gpu` (error without `/dev/dri`); a precheck mirrors `precheck_gpu`'s shape (ICDs exist on the host; a card-or-render node openable — the ACL probe is a *test*, not a hard gate, since a headless machine legitimately has no card nodes but render-node compute still works). Presentation rides the existing `--wayland` path (the foot-through-relay verification is the precedent); surfaceless compute (`vulkaninfo --summary`) works without it. Confined-mode expectation: zero new module rules — the ICD JSONs/lib live in the `/usr` mirror (`usr_t`/`lib_t`, already granted read), the card nodes keep the canonical `dri_device_t` genfs label the module already handles, and the Landlock floor sees no new path (no bind outside the mirror). |
 
 ## 7. Phases & task list
 
@@ -580,6 +581,91 @@ The clipboard branch built the `--proxy` relay and the host-side broker as its o
   `proxy/signals.rs`, `protocol.rs`), the PLAN.md status/change-log line,
   LESSONS.md if anything durable surfaced, README if its module map names
   these. Repo pattern: the docs commit follows the code commit.
+
+### Phase 10 — Vulkan rendering in the sandbox (proposed 2026-12-13; decision #56)
+
+> Motivation: the sandbox already carries the GPU device nodes (the whole
+> `/dev/dri` bind — `card*` included; the logind `uaccess` ACL and the
+> `dri_device_t` label ride along with the inode) and the `/usr` mirror
+> already carries the Vulkan loader and the Mesa drivers, yet `vkcube` and
+> friends fail: what is missing is the *loader's search configuration*. The
+> fix is pure plumbing — an explicit ICD/layer wiring that must **not**
+> fall back to the loader's default discovery, because the app's private
+> home is writable and `$HOME/.config/vulkan/icd/` would let a sandboxed
+> app inject its own "driver". Field probe that shaped this (2026-12-13):
+> `DRM_IOCTL_VERSION` on `renderD128` answers major 64 inside `--gpu`;
+> `card1` opens rw in-sandbox with the uaccess ACL intact (`getfacl`
+> shows `user:<desktop-user>:rw-`).
+
+- [ ] 10.1 `run --vulkan` — Vulkan rendering inside the sandbox (decision #56)
+
+  **CLI** (`src/cli.rs`): `--vulkan` / `--no-vulkan` pair (the `--gpu`
+  `overrides_with` shape); `--vulkan` implies `--gpu` — a hard error at
+  `validate()` if the effective GPU is off (no `/dev/dri` to render
+  through). Profile: a `vulkan: bool` field (default `true`? — decide:
+  default **off** matches "explicit opt-in for a new surface"; the CLI
+  overrides). Cross-field checks in `validate()`.
+
+  **Rootfs** (`src/sandbox/mounts.rs`): no new bind for the JSONs — they
+  are *inside* the `/usr` mirror. The new work is a scan-and-validate
+  pass run **host-side at run start** (before the fork, like
+  `precheck_gpu`): enumerate `/usr/share/vulkan/icd.d/*.json`, parse each
+  JSON's `library_path`, require it to resolve inside the mirrored `/usr`
+  (canonicalize + prefix check); a lib outside `/usr` (NVIDIA-style split
+  layouts) is recorded for an extra explicit bind (or a clear error naming
+  the offending path — decide: **error**, keep the first cut minimal;
+  the bind is a follow-up if a real machine needs it). Implicit layers:
+  validate `/usr/share/vulkan/implicit_layer.d` exists (it may not —
+  that's fine, `VK_LAYER_PATH` may point at an absent dir).
+
+  **Env** (`src/sandbox/mod.rs`, where `WAYLAND_DISPLAY`/`XDG_RUNTIME_DIR`
+  are set): `VK_ICD_FILENAMES` = the curated `:`-joined JSON list (the
+  *in-sandbox* paths — same string as the host's for `/usr/...`), and
+  `VK_LAYER_PATH` = `/usr/share/vulkan/implicit_layer.d`. Both set only
+  when the effective vulkan is on; the profile's `env` map still layers
+  on top (user override wins — document the precedence).
+
+  **Precheck**: ICDs exist on the host (error with an actionable message:
+  install `vulkan-loader`/Mesa, or pass `--no-vulkan`); a card-or-render
+  node openable by the current uid (the ACL probe — a *warning*-level
+  check, not hard: render-node-only compute is legitimate on headless
+  boxes; the loader's enumeration wants a card, so the message should say
+  what the failure will look like).
+
+  **Policy expectation (verify, don't assume)**: zero new module rules —
+  JSONs/libs are `usr_t`/`lib_t` reads (granted), card nodes are
+  `dri_device_t` (canonical genfs label, already handled), no new Landlock
+  path. The confined field run (enforcing, foot-style GUI app: a Vulkan
+  app through `--wayland` into live sway) is the verification; an audit
+  loop surfaces any missed grant.
+
+  **Tests**:
+  - unit: the ICD scan/validate pass (a fixture dir with a good JSON, a
+    JSON whose `library_path` escapes `/usr`, a missing dir); the
+    `--vulkan`-without-`--gpu` validate error; the profile roundtrip.
+  - integration (`tests/sandbox_integration.rs`, skip-guarded like the
+    GPU tests — needs a real GPU + ICDs): a python probe asserting
+    `VK_ICD_FILENAMES`/`VK_LAYER_PATH` are set to the curated values, and
+    (the strong one) a `ctypes` `vulkaninfo`-style probe: load
+    `libvulkan.so.1`, `vkCreateInstance` + `vkEnumeratePhysicalDevices`
+    returns ≥ 1 device. The card-open probe runs here too.
+  - the negative test that matters: **the app's private home cannot
+    inject an ICD** — write a JSON into the in-sandbox `$HOME/.config/
+    vulkan/icd/`, run the probe, assert it is *not* loaded (the explicit
+    `VK_ICD_FILENAMES` is what makes this true; the test pins it).
+
+  **Verify**: full suite single-threaded; the live-desktop run —
+  `apse run --gpu --vulkan --wayland -- vkcube` into sway (the ultimate
+  proof; the 6.5.9 field-verification pattern), and the same under
+  enforcing mode with zero denials. Field note for the README's
+  verify-your-setup section.
+
+  **Out of scope (parked)**: the out-of-`/usr` `library_path` bind
+  (NVIDIA split layouts); `drirc`/`VK_LAYER_SETTINGS_PATH` tuning; the
+  X11 path (`apse xwayland` + Vulkan — the satellite exists, the loader
+  wiring is display-agnostic, but no field target yet); GLX/EGL
+  (`--gpu` already carries the DRI drivers for the Gallium path; a
+  `--gl` analogue would be the same shape if ever wanted).
 
 ## 8. Risks / things to watch
 
