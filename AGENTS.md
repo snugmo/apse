@@ -216,14 +216,18 @@ it before non-trivial changes (the full write-ups live in
   `unknown`), the STATE/NAME/ROLES/MODIFIED table, and the
   `wayland-1` / `arm-<name>.sock` / `other` role split
 - `src/keyring.rs` — the task-6.6 private-bus + Secret Service
-  sidecar: `dbus-daemon --session --print-address=1 --fork` in the
-  instance dir (`bus-priv.sock`, 0600) + `gnome-keyring-daemon
-  --components=secrets --replace --unlock` on it (passphrase fed on
-  stdin from the host desktop keyring via `secret-tool` or a 0600
-  file — never derived, never entering the sandbox); signalfd + pidfd
-  poll loop; `pre_exec` resets the signal mask and arms
-  `PR_SET_PDEATHSIG` (LESSONS #109). `run --keyring` points the app's
-  `DBUS_SESSION_BUS_ADDRESS` at the instance-dir socket
+  sidecar: `dbus-daemon --session --address=… --print-address=1
+  --nofork --nopidfile` in the instance dir (`bus-priv.sock`, 0600) +
+  `gnome-keyring-daemon --components=secrets --unlock` on it
+  (passphrase fed on stdin from the host desktop keyring via
+  `secret-tool` or a 0600 file — never derived, never entering the
+  sandbox; the daemon has no `--dir` — it is steered by
+  `XDG_DATA_HOME`, and the keyring store lives in a dedicated
+  `$XDG_DATA_HOME/apse-keyring/<app>` tree, **not** the per-app state
+  tree the sandbox binds). signalfd + pidfd poll loop; `pre_exec`
+  resets the signal mask and arms `PR_SET_PDEATHSIG` (LESSONS #109).
+  `run --keyring` points the app's `DBUS_SESSION_BUS_ADDRESS` at the
+  instance-dir socket
 - `src/testutil.rs` — shared `#[cfg(test)]` helpers (env locking,
   TmpDir, the LISTEN-FD / sandbox locks)
 - `tests/proxy_integration.rs` — three-party integration tests (fake

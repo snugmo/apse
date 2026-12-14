@@ -492,16 +492,20 @@ sandbox in `src/sandbox/`):
    two mutually-exclusive flags: `--desktop-keyring <SERVICE>` (look
    the passphrase up in the *host* desktop keyring via `secret-tool` —
    works whenever PAM auto-unlocked the login keyring) or
-   `--passphrase-file <PATH>` (a `0600` file in the per-app state tree,
-   default `<state>/keyring-passphrase` — derivation from the
+   `--passphrase-file <PATH>` (a `0600` file in the keyring root,
+   default `<keyring-root>/keyring-passphrase` — derivation from the
    machine-id is rejected: obfuscation, not secrecy). `--print-address`
    prints the app-facing profile env line. The passphrase is fed to the
    daemon on stdin host-side and **never enters the sandbox**; the
    sandbox can *use* the unlocked keyring for the run's lifetime but
-   cannot extract the passphrase (the pipe's write end lives here, and
-   the keyring file — in the per-app state tree, persistent across
-   runs — is outside the rootfs's readable set for the app's use, the
-   daemon mediating all access). Pair it with `run --keyring`.
+   cannot extract the passphrase (the pipe's write end lives here).
+   The keyring *files* live in a dedicated host-side tree —
+   `$XDG_DATA_HOME/apse-keyring/<app-id>/` (keyring files under
+   `keyrings/`, persistent across runs) — **deliberately not the
+   per-app state tree**, whose subdirs the sandbox binds over its
+   home and XDG dirs (decision #43): a keyring file (or the plaintext
+   passphrase) inside a tree the sandbox can reach would defeat the
+   whole boundary. Pair it with `run --keyring`.
 
 ## Install
 
