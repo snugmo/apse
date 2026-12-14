@@ -20,11 +20,12 @@
 //! verdict answers EPERM rather than hanging the app — #32).
 
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result, anyhow};
-use nono::capability::{CapabilitySet, UnixSocketOp};
+use nono::capability::{AccessMode, CapabilitySet, UnixSocketOp};
 use nono::sandbox::{
     SYS_BIND, SYS_CONNECT, SYS_OPENAT, SYS_OPENAT2, SYS_SENDMMSG, SYS_SENDMSG, SYS_SENDTO,
     SeccompNotif, UnixSocketKind, classify_access_from_flags, continue_notif, read_mmsghdr_dests,
@@ -489,7 +490,7 @@ fn handle_connect_bind(fd: RawFd, notif: &SeccompNotif, caps: &CapabilitySet) ->
                 // abstract and unnamed are denied (#25).
                 match (sa.unix_kind, sa.unix_path.as_ref()) {
                     (Some(UnixSocketKind::Pathname), Some(path)) => {
-                        if caps.unix_socket_allowed(path, op) {
+                        if socket_op_allowed(caps, path, op) {
                             log::debug!("supervisor: allow {op_name} {path:?}");
                             continue_notif(fd, notif.id).map_err(anyhow::Error::from)
                         } else {
@@ -523,6 +524,52 @@ fn handle_connect_bind(fd: RawFd, notif: &SeccompNotif, caps: &CapabilitySet) ->
             respond_notif_errno(fd, notif.id, libc::EACCES).map_err(anyhow::Error::from)
         }
     }
+}
+
+/// Is `op` on the pathname AF_UNIX socket `path` allowed?
+///
+/// Two grant sources, in order:
+///
+/// 1. The explicit socket grants (`caps.unix_socket_allowed`) — the
+///    per-instance dir's subtree (the tagged Wayland socket) and the
+///    profile's `unix_sockets`. These are `Connect`-mode: client-side
+///    use of an existing socket.
+/// 2. The **filesystem grants**: a pathname socket the app may
+///    *write* (inside a `ReadWrite` fs grant — `/tmp`, the private
+///    home/XDG tree, the instance dir, the profile's `rw_binds`) is
+///    the app's **own** socket, and the app must be able to create
+///    and use it. Without this fallback every `bind(2)` was denied
+///    everywhere — no apse grant ever had `ConnectBind` mode — which
+///    broke every app that offers a service at a pathname socket
+///    (Chromium's SingletonSocket; the field case that found this).
+///    Landlock already enforces the write side of the same grants,
+///    so this only stops the supervisor from contradicting the floor:
+///    a path the floor would deny the write to is denied here too.
+///    `Send` follows the same rule (a connected/dgram send on the
+///    app's own socket).
+///
+/// The path is matched as the app presents it (the sandbox-side
+/// string); the fs grants are canonicalised at construction, so a
+/// divergent canonicalisation would under-match — the same caveat
+/// the openat mediation lives with (its paths come resolved through
+/// `resolve_notif_path`; the sockaddr path is whatever the app put
+/// in the sockaddr).
+fn socket_op_allowed(caps: &CapabilitySet, path: &Path, op: UnixSocketOp) -> bool {
+    if caps.unix_socket_allowed(path, op) {
+        return true;
+    }
+    if op == UnixSocketOp::Bind {
+        // bind creates the socket file: the app must be able to
+        // write at the path.
+        return caps.path_covered_with_access(path, AccessMode::Write);
+    }
+    // connect/send: the app must be able to write the socket's
+    // *directory* (connect unlinks/creates nothing on Linux for
+    // AF_UNIX, but the file must be writable for the peer-side
+    // checks some daemons do; the write grant on the path itself is
+    // the conservative test — an existing socket inside a granted
+    // dir is covered because the dir grant is recursive).
+    caps.path_covered_with_access(path, AccessMode::Write)
 }
 
 /// `sendto`/`sendmsg`/`sendmmsg`: gather the destination address(es),
@@ -564,7 +611,7 @@ fn handle_send(fd: RawFd, notif: &SeccompNotif, caps: &CapabilitySet) -> Result<
             Ok(sa) => match sa.family as i32 {
                 libc::AF_UNIX => match (sa.unix_kind, sa.unix_path.as_ref()) {
                     (Some(UnixSocketKind::Pathname), Some(path)) => {
-                        if !caps.unix_socket_allowed(path, UnixSocketOp::Send) {
+                        if !socket_op_allowed(caps, path, UnixSocketOp::Send) {
                             log::info!("supervisor: deny {op_name} {path:?} (not granted): EACCES");
                             return respond_notif_errno(fd, notif.id, libc::EACCES)
                                 .map_err(anyhow::Error::from);
@@ -799,24 +846,65 @@ mod tests {
         );
     }
 
-    /// `connect(2)` to an AF_UNIX socket that the path grants cover
-    /// but the socket grants do not (a listener in `$HOME`) is denied
-    /// by the supervisor with EACCES.
+    /// `bind(2)` inside a granted writable subtree is allowed: the
+    /// fs-grant fallback ([`socket_op_allowed`]) — the app's own
+    /// socket (Chromium's SingletonSocket shape: bind, then connect
+    /// from a sibling process). Before the fallback every bind was
+    /// denied everywhere (no apse socket grant ever had bind mode).
     #[test]
-    fn connect_to_ungranted_unix_socket_is_denied() {
+    fn bind_inside_a_granted_dir_is_allowed() {
         if !crate::sandbox::userns::tests::unprivileged_userns_supported() {
             eprintln!("    skipped: unprivileged userns unavailable in this environment");
             return;
         }
-        let home = std::env::home_dir().expect("the test needs $HOME");
-        let sock = home.join(".apse-p4-deny.sock");
+        let config = cfg("app", "5", NetworkMode::Shared);
+        // The instance dir is granted RW (and its socket subtree
+        // connect-granted): the bind must go through on the fs grant.
+        let inst = mounts::instance_runtime_dir(&config);
+        std::fs::create_dir_all(&inst).unwrap_or_else(|e| panic!("creating {inst:?}: {e}"));
+        let sock = format!("{inst}/p5-own.sock");
         let _ = std::fs::remove_file(&sock);
-        let _listener =
-            UnixListener::bind(&sock).unwrap_or_else(|e| panic!("binding {sock:?}: {e}"));
+        let sandbox_sock = format!("{}/p5-own.sock", mounts::sandbox_instance_dir(&config));
+        let script = format!(
+            "import socket, os; s=socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); \
+             s.bind({sandbox_sock:?}); s.listen(1); print('BOUND', flush=True); \
+             os.unlink({sandbox_sock:?})"
+        );
+        let (code, out, err) = run_cmd(&["/usr/bin/python3".into(), "-c".into(), script], &config);
+        if expect_ok(code, &out, &err, "bind probe").is_err() {
+            return;
+        }
+        assert!(
+            out.contains("BOUND"),
+            "the bind must be allowed:\n{out}\n{err}"
+        );
+    }
+
+    /// A connect to an AF_UNIX socket **outside every granted
+    /// subtree** is still denied (the fs-grant fallback must not
+    /// over-grant): the listener lives in a host dir the sandbox's
+    /// grants do not cover, and the supervisor answers EACCES.
+    ///
+    /// (The old version of this test used `$HOME` as the ungranted
+    /// path — that became a *granted* writable subtree with decision
+    /// #43's private home, and the fs-grant fallback now allows it by
+    /// design: the app's own socket. The regression value is the
+    /// outside-everything case, which is what remains.)
+    #[test]
+    fn connect_outside_every_grant_is_denied() {
+        if !crate::sandbox::userns::tests::unprivileged_userns_supported() {
+            eprintln!("    skipped: unprivileged userns unavailable in this environment");
+            return;
+        }
+        let uid = nix::unistd::getuid().as_raw();
+        // A dir outside every grant: `/run/user/<uid>` itself is not
+        // granted (only its `apse/<inst>` subtree is).
+        let sock = format!("/run/user/{uid}/apse-p4-deny.sock");
+        let _ = std::fs::remove_file(&sock);
+        let _listener = UnixListener::bind(&sock).unwrap_or_else(|e| panic!("binding {sock}: {e}"));
         let script = format!(
             "import socket; s=socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); \
-             s.connect({:?}); print('CONNECTED')",
-            sock.to_str().unwrap()
+             s.connect({sock:?}); print('CONNECTED')",
         );
         let (code, out, err) = run_cmd(
             &["/usr/bin/python3".into(), "-c".into(), script],
@@ -824,7 +912,7 @@ mod tests {
         );
         let _ = std::fs::remove_file(&sock);
         match code {
-            Some(0) => panic!("connect to an ungranted socket was allowed:\n{out}\n{err}"),
+            Some(0) => panic!("connect outside every grant was allowed:\n{out}\n{err}"),
             Some(126) => {
                 if skip_if_unsupported(&err) {
                     return;
