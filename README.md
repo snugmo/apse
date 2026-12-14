@@ -408,6 +408,11 @@ sandbox in `src/sandbox/`):
    id bound through, an explicit exposure; the
    `/var/lib/dbus/machine-id → /etc/machine-id` symlink is
    re-created either way so dbus and systemd agree);
+   `--keyring` (task 6.6 — requires a `apse keyring` sidecar running
+   for this instance; the app's `DBUS_SESSION_BUS_ADDRESS` is set to
+   the private bus socket in the instance dir, so an app that
+   hard-requires `org.freedesktop.secrets` finds its own keyring and
+   never the desktop's);
    everything after `--` is the command, e.g. `apse run -- /bin/sh -c
    'id'`.
 2. **`wayland`** — set up a tagged Wayland socket (tag-and-park), or
@@ -477,6 +482,26 @@ sandbox in `src/sandbox/`):
    because they hold the app's persistent state). A duplicate
    `--instance-id` now fails with a pointer to `ps` and the fix
    (`--instance-id <name>`).
+9. **`keyring`** — the segregated Secret Service sidecar (task 6.6):
+   owns a **private `dbus-daemon` session bus** in the instance runtime
+   dir (`bus-priv.sock`, owner-only) and a `gnome-keyring-daemon` on
+   it, so a sandboxed app that hard-requires `org.freedesktop.secrets`
+   gets its **own** keyring — the desktop's keyring is never on this
+   bus. Options: `--app-id` / `--instance-id` (default `app` / `1`),
+   `--bus-socket` (default `bus-priv.sock`), and the passphrase source,
+   two mutually-exclusive flags: `--desktop-keyring <SERVICE>` (look
+   the passphrase up in the *host* desktop keyring via `secret-tool` —
+   works whenever PAM auto-unlocked the login keyring) or
+   `--passphrase-file <PATH>` (a `0600` file in the per-app state tree,
+   default `<state>/keyring-passphrase` — derivation from the
+   machine-id is rejected: obfuscation, not secrecy). `--print-address`
+   prints the app-facing profile env line. The passphrase is fed to the
+   daemon on stdin host-side and **never enters the sandbox**; the
+   sandbox can *use* the unlocked keyring for the run's lifetime but
+   cannot extract the passphrase (the pipe's write end lives here, and
+   the keyring file — in the per-app state tree, persistent across
+   runs — is outside the rootfs's readable set for the app's use, the
+   daemon mediating all access). Pair it with `run --keyring`.
 
 ## Install
 
@@ -710,7 +735,11 @@ the host's `machine-id` from the sandbox (a **derived** per-instance
 id replaces it — decision #59; but the id is stable per instance, so
 it is *not* anonymity: a vendor can still correlate one instance
 across its own runs, and `--machine-id host` re-exposes the real id
-by choice);
+by choice); the host desktop's keyring from a sandboxed app that
+hard-requires a Secret Service (`run --keyring` gives it a **private
+bus + keyring daemon** of its own — the desktop's is never on that
+bus, and the passphrase that unlocks the app's keyring stays
+host-side and never enters the sandbox);
 and — optionally, where the local `apse` SELinux module is installed
 (phase 8.2) — a **type-confinement layer**: the stack runs `apse_t`
 (supervisor/pipeline/sidecars), the sandboxed app `apse_app_t` (a

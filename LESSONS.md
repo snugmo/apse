@@ -1438,3 +1438,22 @@ write-up.
     unconditionally — mirroring a host-side invariant is part of
     carrying the file, not optional polish. — *task 8.12,
     2026-12-14.*
+
+109. **A `pre_exec` that forgets the signal mask hands the child a
+    SIGKILL-only lease — and a doc claiming a backstop the code never
+    set is worse than no doc.** The first cut of the keyring sidecar
+    (task 6.6) blocked the signal mask around the spawn loop (the
+    signalfd pattern) but did *not* reset it in the children's
+    `pre_exec`, so `dbus-daemon` and `gnome-keyring-daemon` inherited
+    a mask with SIGTERM blocked: every teardown ran the 2 s + KILL
+    path, and a SIGKILL'd sidecar would have left the bus daemon
+    holding the instance socket forever. The module doc meanwhile
+    claimed a `PR_SET_PDEATHSIG` backstop that the code never armed.
+    The satellites (`dbus_proxy.rs`, `xwayland.rs`) already carry the
+    fix — reset the mask in `pre_exec`, arm `PR_SET_PDEATHSIG` — so
+    the rule is: **any child spawned from a signalfd loop must reset
+    the mask in `pre_exec`**, and when a module doc names a safety
+    mechanism, the mechanism must exist (or the doc must not). The
+    `LD_PRELOAD` re-arm shim is *not* needed for a plain pdeathsig:
+    the signal is delivered at exec time, before any constructor
+    runs. — *task 6.6, 2026-12-14.*

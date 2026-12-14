@@ -215,6 +215,15 @@ it before non-trivial changes (the full write-ups live in
   rule (accepted → live, `ECONNREFUSED` → stale, anything else →
   `unknown`), the STATE/NAME/ROLES/MODIFIED table, and the
   `wayland-1` / `arm-<name>.sock` / `other` role split
+- `src/keyring.rs` — the task-6.6 private-bus + Secret Service
+  sidecar: `dbus-daemon --session --print-address=1 --fork` in the
+  instance dir (`bus-priv.sock`, 0600) + `gnome-keyring-daemon
+  --components=secrets --replace --unlock` on it (passphrase fed on
+  stdin from the host desktop keyring via `secret-tool` or a 0600
+  file — never derived, never entering the sandbox); signalfd + pidfd
+  poll loop; `pre_exec` resets the signal mask and arms
+  `PR_SET_PDEATHSIG` (LESSONS #109). `run --keyring` points the app's
+  `DBUS_SESSION_BUS_ADDRESS` at the instance-dir socket
 - `src/testutil.rs` — shared `#[cfg(test)]` helpers (env locking,
   TmpDir, the LISTEN-FD / sandbox locks)
 - `tests/proxy_integration.rs` — three-party integration tests (fake
@@ -604,7 +613,13 @@ pending canonicalization; when editing one, update the other.)*
   `run --machine-id derived|per-app|host`; decision #59 — pending the
   dev-VM enforcing verification), and the
   0.2.0/0.2.1 release round (the SBOM + attestation loop, the
-  version-metadata fix — LESSONS #104).
+  version-metadata fix — LESSONS #104), and 6.6's private-bus half
+  (the segregated Secret Service — `src/keyring.rs`, the
+  `apse keyring` subcommand + `run --keyring`: a per-instance private
+  `dbus-daemon` bus + auto-provisioned `gnome-keyring-daemon`,
+  passphrase sourced host-side and never entering the sandbox; LESSONS
+  #109 — pending the dev-VM field verification; the bus-bridge half is
+  deferred, PLAN.md 6.6 item 6).
   Verification level: the full chain is verified at probe level
   (a sandboxed `wayland-info` through the `--proxy` relay into live
   sway) and, under **enforcing mode**, with a real GUI app: `foot`
@@ -615,10 +630,9 @@ pending canonicalization; when editing one, update the other.)*
   LESSONS #44) — SIGKILL S tears B down, SIGKILL A ends the run with no
   orphans via the `AppKillGuard` sweep. The satellites and the broker
   are **field-verified in confined mode** (enforcing, kernel 7.2.15 —
-  LESSONS #45-#46). Next: 6.6 (the segregated Secret Service — the
-  per-instance private session bus + auto-provisioned `gnome-keyring-
-  daemon`; sketched in PLAN.md, the bus-bridge half explicitly a
-  follow-up). Parked: 6.4 (the varlink tier, until a released
+  LESSONS #45-#46). Next: the dev-VM field verification of 8.12 +
+  6.6 (both implemented, neither end-to-end runnable on the build
+  box). Parked: 6.4 (the varlink tier, until a released
   systemd ships `PIDs` in `StartTransient` — re-checked 2026-11-04: v263
   is still in development; Fedora 45's 262.1 has no user-bus varlink
   socket), and the AppArmor second layer (`docs/apparmor.md`; the
