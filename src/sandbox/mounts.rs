@@ -613,12 +613,74 @@ fn host_resolv_conf() -> Option<String> {
         Err(e) => {
             log::warn!(
                 "reading the host's {path} ({resolved:?}) failed ({e}); \
-                 the sandbox keeps the /etc tree's version (which may be a \
-                 dangling symlink on a systemd-resolved host)"
+                 the sandbox keeps the /etc tree's version"
             );
             None
         }
     }
+}
+
+/// Whether the host's `/etc/resolv.conf` is a **symlink** — the
+/// systemd-resolved layout (`/etc/resolv.conf ->
+/// ../run/systemd/resolve/stub-resolv.conf`) that the whitelist
+/// root's `/etc` tree bind carries into the sandbox as a now
+/// **dangling** link (the fresh `/run` has no target for it).
+///
+/// This is the condition both `bind_etc`'s satisfy step and
+/// `policy::capability_set`'s grant key on, and it is the one
+/// predicate that is **stable across the S and B views**: the
+/// symlink rides the `/etc` tree bind into the new root, so S
+/// (host root) and B (new root) see the same symlink at the same
+/// path. A plain-file host needs no materialization (the real file
+/// is already bound through the tree, covered by the `/etc` read
+/// grant), so the grant and the bind are both keyed on this.
+///
+/// (An earlier design probed the *target's* existence instead —
+/// but that differs between the views: the host's stub exists,
+/// the sandbox's fresh `/run` has none until the build creates it,
+/// so the two `capability_set` runs would disagree. The symlink
+/// itself is the stable predicate.)
+pub(crate) fn host_resolv_conf_is_symlink() -> bool {
+    std::fs::symlink_metadata("/etc/resolv.conf")
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+}
+
+/// The sandbox-side path the build must satisfy for a symlinked
+/// `/etc/resolv.conf` (decision #61): the symlink's target, taken
+/// from the link itself and resolved against the `/etc` it is
+/// relative to — `../run/systemd/resolve/stub-resolv.conf` becomes
+/// `/run/systemd/resolve/stub-resolv.conf`. `None` when the host's
+/// resolv.conf is absent or a plain file (a real file rides the
+/// `/etc` tree bind as-is and needs no target).
+///
+/// The predicate reads the **symlink**, which the `/etc` tree bind
+/// carries verbatim into the new root — so S (host root) and B
+/// (new root) compute the same string from the same link: stable
+/// across the two `capability_set` views, which is what the grant
+/// in `policy.rs` needs (the build uses the same helper, so bind
+/// and grant cannot disagree). The target is normalized lexically
+/// (`..`/`.` components folded — no host stat: the target need not
+/// exist host-side for the string to be well-formed).
+pub(crate) fn sandbox_resolv_target() -> Option<String> {
+    let link = std::fs::read_link("/etc/resolv.conf").ok()?;
+    let joined = if link.is_absolute() {
+        link.to_string_lossy().into_owned()
+    } else {
+        format!("/etc/{}", link.to_string_lossy())
+    };
+    let mut out = std::path::PathBuf::new();
+    for comp in Path::new(&joined).components() {
+        match comp {
+            std::path::Component::Normal(c) => out.push(c),
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            _ => {}
+        }
+    }
+    let s = out.to_string_lossy().into_owned();
+    if s.is_empty() { None } else { Some(s) }
 }
 
 /// The generated fontconfig config for the user-fonts overlay
@@ -1280,59 +1342,61 @@ fn bind_etc(root: &str, scratch: &str, machine_id: bool) -> Result<()> {
         mount(&canon(&src), &canon(&tgt), "none", libc::MS_BIND, "")
             .with_context(|| format!("binding {tgt}"))?;
     }
-    // DNS: materialize the host's **effective** `/etc/resolv.conf`
-    // and bind it over the new root's `/etc/resolv.conf`. On a
-    // systemd-resolved host `/etc/resolv.conf` is a symlink into
+    // DNS (decision #61): satisfy the systemd-resolved symlink's
+    // target instead of touching `/etc`. On a systemd-resolved host
+    // `/etc/resolv.conf` is a **relative** symlink into
     // `/run/systemd/resolve/` — the `/etc` tree bind carries that
-    // symlink, but the sandbox's fresh `/run` lacks its target, so
-    // `getaddrinfo` finds no nameservers and every lookup fails (the
-    // field case: an Electron app could not reach its LLM API).
+    // symlink into the sandbox, but the fresh `/run` has no target
+    // for it, so `getaddrinfo` finds no nameservers and every lookup
+    // fails (the field case: an Electron app could not reach its LLM
+    // API).
+    //
+    // The `/etc` surface is **untouchable** from here: the new root's
+    // `/etc` is a bind of the host's *root-owned* `/etc`, so the
+    // user-uid build cannot unlink or replace `/etc/resolv.conf`
+    // through it (EACCES — the second field failure), and
+    // `mount(2)` over a dangling symlink answers ENOENT (the first
+    // field failure). So the fix goes the other way: create the
+    // symlink's *target* (read from the link itself —
+    // `sandbox_resolv_target`, the same string the Landlock grant
+    // in policy.rs keys on) inside the fresh `/run` tmpfs and bind
+    // the materialized file there. The carried relative symlink then
+    // resolves against the new root's `/run`, and `getaddrinfo`
+    // reads through it — with zero writes to `/etc`.
     //
     // The content is read **here**, host-side (before the swap), so
     // the symlink resolves to the stub that exists on the host — and
-    // written into the **scratch** (`{scratch}/etc/`), NOT the runtime
-    // dir: the runtime dir is shared per-instance state that a
-    // previous run's teardown sweep may have wiped (a regular file in
-    // it is "per-run app state — gone"), so a file living there can
-    // vanish between the write and the bind (the dev-VM ENOENT). The
-    // scratch is created fresh by every build and is never swept
+    // written into the **scratch** (`{scratch}/etc/`), NOT the
+    // runtime dir: the runtime dir is shared per-instance state that
+    // a previous run's teardown sweep may have wiped (a regular file
+    // in it is "per-run app state — gone"), so a file living there
+    // can vanish between the write and the bind (the dev-VM ENOENT).
+    // The scratch is created fresh by every build and is never swept
     // mid-build, so the source is stable for the whole build.
     //
-    // The bind **target** is special: the new root's
-    // `/etc/resolv.conf` is a possibly-**dangling symlink**, and
-    // `mount(2)` answers ENOENT for a target whose final component is
-    // one. So the symlink is unlinked first (the unlink lives on the
-    // new root's tmpfs — the host's own `/etc/resolv.conf` is
-    // untouched) and an empty regular file is created as the mount
-    // target, then the materialized file is bound over it. A host
-    // with a plain-file `resolv.conf` takes the same path (the file
-    // is replaced by an empty one and bound over — a no-op re-bind of
-    // the same content). A host without a `resolv.conf` is skipped
-    // (nothing to copy; the app keeps the tree's version).
-    if let Some(content) = host_resolv_conf() {
+    // Only the **symlink** layout needs this: a plain-file host's
+    // `resolv.conf` is already bound through the `/etc` tree (a real
+    // file, covered by the `/etc` read grant) and needs no target.
+    // A host without a `resolv.conf` is skipped (nothing to copy).
+    if host_resolv_conf_is_symlink()
+        && let Some(content) = host_resolv_conf()
+        && let Some(target) = sandbox_resolv_target()
+    {
         let src_dir = format!("{scratch}/etc");
         std::fs::create_dir_all(&src_dir).with_context(|| format!("creating {src_dir}"))?;
         let resolv_src = format!("{src_dir}/resolv.conf");
         write_etc_file(&resolv_src, &content)?;
         std::fs::set_permissions(&resolv_src, std::fs::Permissions::from_mode(0o644))
             .with_context(|| format!("setting the mode of {resolv_src}"))?;
-        let tgt = format!("{root}/etc/resolv.conf");
-        match std::fs::symlink_metadata(&tgt) {
-            Ok(m) if m.file_type().is_symlink() => {
-                std::fs::remove_file(&tgt)
-                    .with_context(|| format!("removing the dangling {tgt} before the DNS bind"))?;
-            }
-            Ok(_) => {
-                std::fs::write(&tgt, "")
-                    .with_context(|| format!("preparing the bind target {tgt}"))?;
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                std::fs::File::create(&tgt)
-                    .with_context(|| format!("creating the bind target {tgt}"))?;
-            }
-            Err(e) => {
-                return Err(anyhow::anyhow!("stat'ing the DNS bind target {tgt}: {e}"));
-            }
+        // The symlink's target under the fresh /run (a sandbox-
+        // absolute path). `create_dir_all` covers the dir chain;
+        // the bind target is a *fresh* path (never a dangling
+        // symlink), so `mount(2)`'s `LOOKUP_FOLLOW` target
+        // resolution finds a real dentry.
+        let tgt = format!("{root}{target}");
+        if let Some(dir) = Path::new(&tgt).parent() {
+            std::fs::create_dir_all(dir)
+                .with_context(|| format!("creating {dir:?} (the DNS symlink's target dir)"))?;
         }
         mount(&resolv_src, &tgt, "none", libc::MS_BIND, "")
             .with_context(|| format!("binding {tgt} (the DNS config)"))?;
@@ -1679,9 +1743,12 @@ mod tests {
             echo "FONTS_DIR: $(ls /run/host 2>/dev/null | paste -sd, | sed 's/,$//')"
             echo "FONTCONF: $(cat ${XDG_CONFIG_HOME:-$HOME/.config}/fontconfig/fonts.conf 2>/dev/null | tr -d '\n' | head -c 60)"
             echo "FONT_SEE: $(ls /run/host/user-fonts 2>/dev/null | wc -l)"
-            # DNS: the materialized resolv.conf must be a real file in
-            # the sandbox (never a dangling symlink into the fresh /run).
+            # DNS: the /etc tree bind carries /etc/resolv.conf verbatim
+            # (a symlink on a resolved host); the build satisfies the
+            # link's target under the fresh /run, so the link must now
+            # RESOLVE (read-through gives the host's config).
             echo "RESOLV_TYPE: $( [ -L /etc/resolv.conf ] && echo symlink || echo file )"
+            echo "RESOLV_DANGLING: $( [ -e /etc/resolv.conf ] && echo no || echo yes )"
             echo "RESOLV_HEAD: $(head -c 40 /etc/resolv.conf 2>/dev/null | tr '\n' ' ')"
             echo "PID1: $(cat /proc/1/comm 2>/dev/null)"
             echo "CGROUP: $(cat /proc/self/cgroup)"
@@ -1885,17 +1952,19 @@ mod tests {
             get("FONTCONF").contains("<fontconfig>"),
             "the generated fontconfig hook must be readable in the app's config dir:\n{out}"
         );
-        // DNS: the sandbox's /etc/resolv.conf must be a real file
-        // carrying the host's effective config — never a dangling
-        // symlink into the fresh /run (which would break getaddrinfo
-        // on a systemd-resolved host). The host here has a resolv.conf
-        // (this test box does); a host without one is the skip case,
-        // so the assertion is conditional on the host having one.
+        // DNS (decision #61, satisfy-target form): the /etc tree bind
+        // carries /etc/resolv.conf verbatim — on a systemd-resolved
+        // host that is the RELATIVE symlink into /run/systemd/resolve/,
+        // and the build binds the host's materialized config onto the
+        // link's target under the fresh /run. So the sandbox's
+        // resolv.conf keeps whatever shape the host had, and the link
+        // must now RESOLVE: read-through (`head`) must return the
+        // host's config. A dangling link here is the old bug.
         if Path::new("/etc/resolv.conf").exists() {
             assert_eq!(
-                get("RESOLV_TYPE"),
-                "file",
-                "the sandbox's /etc/resolv.conf must be a real file, not a symlink:\n{out}"
+                get("RESOLV_DANGLING"),
+                "no",
+                "the sandbox's /etc/resolv.conf must resolve (not dangle):\n{out}"
             );
             assert!(
                 !get("RESOLV_HEAD").is_empty(),

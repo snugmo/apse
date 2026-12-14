@@ -77,28 +77,49 @@ pub(crate) fn capability_set(config: &SandboxConfig, instance_dir: &Path) -> Res
     // the `/etc` grant covers it); the grant is added conditionally
     // on the mode — the file's absence in the Host mode is normal,
     // not an error.
-    let mut etc_files = vec!["/etc/hosts", "/etc/hostname"];
+    let mut etc_files: Vec<String> = vec!["/etc/hosts".into(), "/etc/hostname".into()];
     if config.machine_id != MachineIdMode::Host {
-        etc_files.push("/etc/machine-id");
+        etc_files.push("/etc/machine-id".into());
     }
-    // DNS: the materialized `/etc/resolv.conf` (the host's effective
-    // config, bound over the new root's — a dangling symlink on a
-    // systemd-resolved host) is a single-file bind, so like the other
-    // /etc files the `/etc` tree grant does not reach it; it needs its
-    // own Read grant. `exists()` is false for a dangling symlink, so
-    // this is granted exactly when the host had a resolv.conf to copy
-    // (S: the host's file/symlink-target exists; B: the bound real
-    // file exists) — matching the bind's own condition, so the grant
-    // never lands on a missing path (`allow_file` would hard-error).
-    if Path::new("/etc/resolv.conf").exists() {
-        etc_files.push("/etc/resolv.conf");
+    // DNS (decision #61): on a systemd-resolved host the `/etc` tree
+    // bind carries `/etc/resolv.conf` as a **relative** symlink into
+    // `/run/systemd/resolve/`; the build satisfies that symlink by
+    // binding the host's materialized config onto the link's target
+    // inside the fresh `/run` (see `mounts::bind_etc`). Landlock
+    // matches **inodes**, and the `/run` tree is not in `BASE_READ`,
+    // so the bound file needs its own Read grant — and so does the
+    // directory chain the app's `getaddrinfo` walks to reach it.
+    //
+    // The grant is keyed on `mounts::sandbox_resolv_target()` — the
+    // link's target, read from the symlink the `/etc` tree bind
+    // carries verbatim into the new root. That makes it **stable
+    // across the S and B views** (both read the same link string),
+    // which is what the pure function's two callers need; the build
+    // binds the *same* string, so bind and grant cannot disagree.
+    // (A plain-file host's resolv.conf is a real file already
+    // covered by the `/etc` tree grant; it needs nothing here.) The
+    // target exists in both views once the build has run —
+    // `allow_file` would hard-error on a missing path, so the
+    // condition must guarantee it.
+    if mounts::host_resolv_conf_is_symlink()
+        && let Some(target) = mounts::sandbox_resolv_target()
+        // Skip-consistency guard: the build binds the target only
+        // when the host's link resolves (`host_resolv_conf` found
+        // content to copy); a broken link there is skipped by the
+        // build and the target would not exist in the new root
+        // either — granting it would hard-error. On a resolved host
+        // the target exists in BOTH views (the host's real stub for
+        // S, the build's bind for B).
+        && Path::new("/etc/resolv.conf").exists()
+    {
+        etc_files.push(target);
     }
     // Decision #60: the fontconfig hook lives in the app's private
     // XDG config dir (`$XDG_CONFIG_HOME/fontconfig/fonts.conf`),
     // not `/etc` — so there is no file-level grant here; the home/
     // config grants below cover it (the file is inside the granted
     // config tree).
-    for f in etc_files {
+    for f in &etc_files {
         caps = caps
             .allow_file(f, AccessMode::Read)
             .with_context(|| format!("granting read access to {f}"))?;
