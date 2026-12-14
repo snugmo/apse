@@ -622,7 +622,9 @@ pending canonicalization; when editing one, update the other.)*
   `apse keyring` subcommand + `run --keyring`: a per-instance private
   `dbus-daemon` bus + auto-provisioned `gnome-keyring-daemon`,
   passphrase sourced host-side and never entering the sandbox; LESSONS
-  #109 — pending the dev-VM field verification; the bus-bridge half is
+  #109 — **field-verified on the dev VM** (the sidecar stays up, the
+  keyring lands in the dedicated `apse-keyring` tree, `run --keyring`
+  + `secret-tool` answers from the private bus; the bus-bridge half is
   deferred, PLAN.md 6.6 item 6).
   Verification level: the full chain is verified at probe level
   (a sandboxed `wayland-info` through the `--proxy` relay into live
@@ -634,9 +636,8 @@ pending canonicalization; when editing one, update the other.)*
   LESSONS #44) — SIGKILL S tears B down, SIGKILL A ends the run with no
   orphans via the `AppKillGuard` sweep. The satellites and the broker
   are **field-verified in confined mode** (enforcing, kernel 7.2.15 —
-  LESSONS #45-#46). Next: the dev-VM field verification of 8.12 +
-  6.6 (both implemented, neither end-to-end runnable on the build
-  box). Parked: 6.4 (the varlink tier, until a released
+  LESSONS #45-#46). Next: the dev-VM field verification of 8.12 (6.6
+  is done — see above). Parked: 6.4 (the varlink tier, until a released
   systemd ships `PIDs` in `StartTransient` — re-checked 2026-11-04: v263
   is still in development; Fedora 45's 262.1 has no user-bus varlink
   socket), and the AppArmor second layer (`docs/apparmor.md`; the
