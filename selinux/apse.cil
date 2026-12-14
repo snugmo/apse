@@ -206,8 +206,11 @@
 (typeattributeset cil_gen_require system_map_t)
 (typeattributeset cil_gen_require cert_type)
 ; task 8.10: the host /etc files the generated ones are bound over
+; task 8.12: /etc/machine-id joins the bind targets (the derived
+; per-instance id is bound over the host's)
 (typeattributeset cil_gen_require net_conf_t)
 (typeattributeset cil_gen_require hostname_etc_t)
+(typeattributeset cil_gen_require machine_id_etc_t)
 (typeattributeset mcs_constrained_type (apse_t apse_app_t apse_shim_t))
 ; `apse_exec_t` is a standard application executable: it carries the
 ; same attribute set the base policy gives `ssh_exec_t` /
@@ -400,6 +403,22 @@
 ; never `user_tmp_t`
 (typetransition apse_t user_tmp_t file "hosts" apse_etc_t)
 (typetransition apse_t user_tmp_t file "hostname" apse_etc_t)
+; task 8.12: the per-instance machine-id joins the same set —
+; generated in A from a derivation of the host's machine-id (the
+; host's id never reaches the sandbox) and bound over the host's
+; /etc/machine-id, so the app's identity is its own. Same named
+; filetrans: the inode is born `apse_etc_t` (read-only for the
+; app — it must not mutate its own identity, the Landlock floor
+; is Read for the same reason). No new grant: the app's reads of
+; the bound file go through the existing apse_app_t → apse_etc_t
+; rules (task 8.10), and the tmpfiles.d-style symlink the build
+; re-creates at /var/lib/dbus/machine-id → /etc/machine-id is a
+; tmpfs_t symlink under /var/lib — traversal needs only the
+; `apse_app_t tmpfs_t (dir search)` + `(lnk_file getattr read)`
+; grants already in the app domain (the /dev/shm and /var/run
+; mirrors use the same pair). The bind's target-side check is the
+; machine_id_etc_t getattr/mounton grant above.
+(typetransition apse_t user_tmp_t file "machine-id" apse_etc_t)
 ; decision #47: the X socket's home (the `xwayland` satellite
 ; creates the `x/` subdir in the instance dir; see the
 ; `apse_xsocket_t` type comment). Same five-field named
@@ -673,6 +692,15 @@
 ; gets EACCES, so the guard must see the file under both modes)
 (allow apse_t net_conf_t (file (getattr mounton)))
 (allow apse_t hostname_etc_t (file (getattr mounton)))
+; task 8.12: the machine-id bind target. The host's file carries a
+; dedicated `*etc_t` label on Fedora (the same family as
+; `hostname_etc_t`/`net_conf_t` — the build's target-exists check
+; stats it, so `getattr` + `mounton` are needed under both
+; confinement modes). The denial-driven loop names the exact type
+; on the enforcing box; `machine_id_etc_t` is Fedora's label for
+; /etc/machine-id (verify with `matchpathcon /etc/machine-id`
+; before installing on a new distro).
+(allow apse_t machine_id_etc_t (file (getattr mounton)))
 (allow apse_t usr_t (dir (getattr open read search)))
 (allow apse_t bin_t (dir (getattr search)))
 ; `execute_no_trans`: the on-demand shim compile (decision #42) pins

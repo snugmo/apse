@@ -132,7 +132,12 @@ table alone (the filetrans is invisible to them); without one, a
   `unconfined_t` getattr/unlink. The bind targets are the host's
   `net_conf_t` (`hosts`) and `hostname_etc_t` (`hostname`): `apse_t`
   needs `getattr` (the build's target-exists check stats them) and
-  `mounton`.
+  `mounton`. Task 8.12 adds `machine-id` to the set — the per-instance
+  id derived from the host's machine-id (the host's id never reaches the
+  sandbox), bound over the host's `/etc/machine-id` (the build's
+  target-exists check stats it, so the same `getattr`/`mounton` pair is
+  needed on its label — the denial-driven loop names it; on Fedora it is
+  a dedicated `*etc_t` member, not `etc_t`).
 - `apse_xsocket_t` — the `x/` subdir of the per-instance runtime dir
   (decision #47): the home of the X socket and the MIT auth file the
   `xwayland` satellite places there (`$XDG_RUNTIME_DIR/apse/<inst>/x/`, a
