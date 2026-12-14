@@ -232,6 +232,10 @@ it before non-trivial changes (the full write-ups live in
   socket (list/resolve by id, timeout, refused decides), and the
   paste-arm handshake (arm request → one-shot ack, the TTL/mime/selection
   sweeps, and the `--auto-decide` refusal)
+- `tests/ps_collision.rs` — the task-11.2 regression test: a *live*
+  socket makes `prepare_bind_path` refuse with `AddrInUse`, and the
+  message must carry both pointers (`--instance-id <name>` and
+  `apse ps`)
 - `tests/phase0_interface_tables.rs` — checks the generated
   interface/wlr tables against the protocol XMLs
 - `tests/sandbox_integration.rs` — the phase-8.4 suite: the built `apse
