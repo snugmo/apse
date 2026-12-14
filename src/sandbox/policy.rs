@@ -81,6 +81,12 @@ pub(crate) fn capability_set(config: &SandboxConfig, instance_dir: &Path) -> Res
     if config.machine_id != MachineIdMode::Host {
         etc_files.push("/etc/machine-id");
     }
+    if config.profile.fonts {
+        // Decision #60: the generated fontconfig hook — a
+        // single-file bind like the others, so the /etc grant does
+        // not reach it (file-level grant needed).
+        etc_files.push("/etc/fonts/local.conf");
+    }
     for f in etc_files {
         caps = caps
             .allow_file(f, AccessMode::Read)
@@ -95,6 +101,16 @@ pub(crate) fn capability_set(config: &SandboxConfig, instance_dir: &Path) -> Res
     caps = caps
         .allow_path("/tmp", AccessMode::ReadWrite)
         .context("granting /tmp")?;
+    // Decision #60: the user-fonts overlay lives at /run/host —
+    // the app reads its user fonts from there (the write side is
+    // redirected to the scratch upperdir by the overlay itself, so
+    // a Read grant is the right shape: the app never needs to write
+    // the merged view, and the host's fonts dir stays untouched).
+    if config.profile.fonts {
+        caps = caps
+            .allow_path("/run/host", AccessMode::Read)
+            .context("granting /run/host (the user-fonts overlay)")?;
+    }
     // The per-instance /run dir (the tagged Wayland socket's home —
     // Phase 5), and its socket subtree.
     caps = caps

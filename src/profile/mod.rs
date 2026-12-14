@@ -53,6 +53,20 @@ pub(crate) struct Profile {
     /// Signal mode: `"isolated"` (the default — the app may only
     /// signal itself and its descendants; Landlock V6) or `"all"`.
     pub signals: String,
+    /// User fonts: expose the host's `~/.local/share/fonts` (and
+    /// `~/.fonts`) to the app at `/run/host/user-fonts` (+
+    /// `-legacy`), as a **write-immune overlay** (the app's writes
+    /// are captured in the scratch upperdir and discarded — the
+    /// host's fonts dir is never touched; decision #60), plus the
+    /// generated `/etc/fonts/local.conf` that points fontconfig at
+    /// them. Default `true`: fonts are the most benign bind there
+    /// is, and an app that renders text without the user's fonts
+    /// looks broken. The app's fontconfig *cache* is **not**
+    /// shared — it lands in the app's private `$XDG_CACHE_HOME`
+    /// automatically (a shared writable cache would be a
+    /// cross-boundary write: cache poisoning injects content into
+    /// every host app that reads it).
+    pub fonts: bool,
 }
 
 impl Default for Profile {
@@ -67,6 +81,7 @@ impl Default for Profile {
             unix_sockets: Vec::new(),
             ipc: "shm".to_string(),
             signals: "isolated".to_string(),
+            fonts: true,
         }
     }
 }
@@ -135,6 +150,9 @@ mod tests {
         let d = Profile::default();
         assert!(!a.gpu && d.gpu);
         assert_eq!(a.tmp_size_mib, d.tmp_size_mib);
+        // Fonts are default-on in both (decision #60).
+        assert!(d.fonts);
+        assert!(a.fonts);
     }
 
     #[test]
@@ -188,6 +206,8 @@ mod tests {
                 assert_eq!(p.ro_binds, vec!["/opt/demo".to_string()]);
                 assert_eq!(p.rw_binds, vec!["/home/demo/docs".to_string()]);
                 assert_eq!(p.env.get("DEMO").map(String::as_str), Some("1"));
+                // The field is optional: absent → the default (on).
+                assert!(p.fonts);
             },
         );
     }
