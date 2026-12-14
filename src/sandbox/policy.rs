@@ -82,9 +82,11 @@ pub(crate) fn capability_set(config: &SandboxConfig, instance_dir: &Path) -> Res
         etc_files.push("/etc/machine-id");
     }
     if config.profile.fonts {
-        // Decision #60: the generated fontconfig hook — a
-        // single-file bind like the others, so the /etc grant does
-        // not reach it (file-level grant needed).
+        // Decision #60: the generated fontconfig hook. The bind
+        // target is `/etc/fonts/local.conf` — a single-file bind,
+        // so the /etc grant does not reach it (file-level grant
+        // needed). The *source* is the per-instance runtime dir's
+        // `etc/local.conf` (the task-8.10 carry).
         etc_files.push("/etc/fonts/local.conf");
     }
     for f in etc_files {

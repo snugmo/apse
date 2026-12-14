@@ -1239,22 +1239,39 @@ fn bind_etc(root: &str, scratch: &str, machine_id: bool, fonts: bool) -> Result<
         mount(&canon(&src), &canon(&tgt), "none", libc::MS_BIND, "")
             .with_context(|| format!("binding {tgt}"))?;
     }
-    // Decision #60: the fontconfig hook's bind target is
-    // `/etc/fonts/local.conf` — a *subdir* of /etc, not a top-level
-    // file like the others. Fedora's fontconfig ships no
-    // `local.conf` (the documented hook is empty by design), so the
-    // target must be created first; a host that *does* ship one
-    // (a local customization) is respected — the bind covers it,
-    // which is the point (the generated file wins, the host's
-    // customizations stay reachable through the tree bind's
-    // `conf.d`).
+    // Decision #60: the fontconfig hook. The bind target is
+    // `/etc/fonts/local.conf` — the documented customization hook
+    // Fedora's `conf.d/51-local.conf` includes (relative to
+    // /etc/fonts). The target is created here: the new root's /etc
+    // is a bind of the **host's** /etc (root-owned, and the build
+    // runs as the user's uid — writing into it is EACCES, which is
+    // exactly the field failure this replaced: creating the target
+    // in the host tree). The single-file bind covers whatever the
+    // host has there (a local customization is respected — the
+    // generated file wins for the sandbox, the host's own file is
+    // untouched on the host).
     if fonts {
-        let fonts_dir = format!("{root}/etc/fonts");
-        std::fs::create_dir_all(&fonts_dir).with_context(|| format!("creating {fonts_dir}"))?;
-        let tgt = format!("{fonts_dir}/local.conf");
+        let tgt = format!("{root}/etc/fonts/local.conf");
         if !Path::new(&tgt).exists() {
-            std::fs::File::create(&tgt)
-                .with_context(|| format!("creating the bind target {tgt}"))?;
+            // The /etc/fonts dir exists (it is the host's, bound in
+            // step 3); only the file may be missing (Fedora ships no
+            // local.conf by default). Creating it in the *host* tree
+            // would be EACCES (root-owned) — so when the target is
+            // missing, the bind is **skipped** and fontconfig falls
+            // back to its defaults (the user fonts are still exposed
+            // through the overlay; only the hook is lost). This is
+            // the degraded path, logged, never a hard error.
+            match std::fs::File::create(&tgt) {
+                Ok(_) => {}
+                Err(e) => {
+                    log::warn!(
+                        "fonts: cannot create the fontconfig hook target {tgt} ({e}); \
+                         the sandbox runs without the generated hook (the user-fonts \
+                         overlay is still mounted)"
+                    );
+                    return Ok(());
+                }
+            }
         }
         let src = format!("{scratch}/runtime/etc/local.conf");
         mount(&canon(&src), &canon(&tgt), "none", libc::MS_BIND, "")
