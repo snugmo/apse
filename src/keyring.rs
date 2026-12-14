@@ -223,13 +223,20 @@ fn bus_argv(cfg: &Config, socket: &str) -> Vec<String> {
     vec![
         cfg.bus_bin.clone(),
         "--session".into(),
-        format!("--listen=unix:path={socket}"),
+        // The listen address is the `--address` option, **not**
+        // `--listen` — dbus-daemon has no `--listen` flag (it is a
+        // *config-file* directive); passing it makes the daemon print
+        // its usage and exit, which reads as "printed no address".
+        format!("--address=unix:path={socket}"),
         "--print-address=1".into(),
         "--fork".into(),
-        // No system.conf / no user conf: a private bus with no
-        // included config is the cleanest "nothing inherited" bus.
-        // `--nodefaults` would drop the loopback/service helpers the
-        // keyring needs, so the default conf stays.
+        // The session conf's <pidfile> would write into the runtime
+        // dir; --nopidfile keeps the instance dir to just the socket.
+        "--nopidfile".into(),
+        // The standard session conf is kept deliberately: its service
+        // activation and policies are what a Secret Service client
+        // expects. It is private by construction — nothing outside
+        // this bus can see it, and the socket is owner-only.
     ]
 }
 
@@ -237,13 +244,20 @@ fn bus_argv(cfg: &Config, socket: &str) -> Vec<String> {
 /// unlocked from stdin, with its keyring file in the per-app state
 /// tree. The bus it serves is set by the `DBUS_SESSION_BUS_ADDRESS`
 /// env in [`spawn_keyring`], not on the command line.
-fn keyring_argv(cfg: &Config) -> Vec<String> {
-    vec![
+///
+/// `--dir` is **required**: without it the daemon writes
+/// `~/.local/share/keyrings` — the *desktop's* keyring — which is
+/// exactly what this sidecar must never touch. `--unlock` without a
+/// `--dir` points at that default dir, so the state-tree placement
+/// only works when the dir is named explicitly.
+fn keyring_argv(cfg: &Config) -> Result<Vec<String>> {
+    Ok(vec![
         cfg.keyring_bin.clone(),
         "--components=secrets".into(),
         "--replace".into(),
         "--unlock".into(),
-    ]
+        format!("--dir={}", keyring_file(cfg)?),
+    ])
 }
 
 /// Spawn the private bus and read its address. Returns
@@ -313,7 +327,7 @@ fn spawn_bus(cfg: &Config, socket: &str) -> Result<(process::Child, String)> {
 /// Spawn the keyring daemon on the private bus, feeding it the
 /// passphrase on stdin. Returns the child.
 fn spawn_keyring(cfg: &Config, bus_address: &str, passphrase: &str) -> Result<process::Child> {
-    let argv = keyring_argv(cfg);
+    let argv = keyring_argv(cfg)?;
     let mut cmd = process::Command::new(&argv[0]);
     cmd.args(&argv[1..])
         .env("DBUS_SESSION_BUS_ADDRESS", bus_address)
@@ -538,6 +552,11 @@ mod tests {
         assert!(argv.contains(&"--session".to_string()));
         assert!(argv.contains(&"--print-address=1".to_string()));
         assert!(argv.contains(&"--fork".to_string()));
-        assert!(argv.iter().any(|a| a.starts_with("--listen=unix:path=")));
+        assert!(argv.contains(&"--nopidfile".to_string()));
+        // `--address`, NOT `--listen` — dbus-daemon has no `--listen`
+        // flag (it is a config-file directive); the wrong one makes
+        // the daemon print its usage and exit.
+        assert!(argv.iter().any(|a| a.starts_with("--address=unix:path=")));
+        assert!(!argv.iter().any(|a| a.starts_with("--listen")));
     }
 }
