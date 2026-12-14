@@ -29,21 +29,26 @@
 //!   keyring file is outside the rootfs).
 //! - **Lifetime**: the `dbus-proxy` sidecar's shape — block the signal
 //!   mask, spawn, `poll(signalfd, pidfd)`; TERM/INT/HUP stop both
-//!   children (TERM, then KILL after 2 s). No lifetime fd: neither
-//!   child has one, so the backstop is `PR_SET_PDEATHSIG` re-armed in
-//!   each child (the `xwayland` satellite's pattern, decision #37).
+//!   children (TERM, then KILL after 2 s). No lifetime fd (neither
+//!   daemon can hold one), so the backstop is a plain
+//!   `PR_SET_PDEATHSIG` armed in each child's `pre_exec` — and no
+//!   `LD_PRELOAD` shim: a parent death signal is delivered at *exec*
+//!   time, before the child's own constructor would run, and the
+//!   backstop only matters for the exec it is armed by (the shim's
+//!   re-arm is for SID changes *after* exec — not our case).
 //!
 //! In unconfined mode the children run as-is; in confined mode the
 //! bus socket and the daemon's files need the module's treatment (the
 //! denial-driven loop names the grants — PLAN.md 6.6 item 5).
 
-use std::io::Write as _;
+use std::io::{self, Write as _};
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt as _;
 use std::process;
 
 use anyhow::{Context, Result, bail};
 use log::{debug, info, warn};
-use nix::sys::signal::Signal;
+use nix::sys::signal::{SigSet, SigmaskHow, Signal};
 use rustix::event::{PollFd, PollFlags, poll};
 
 /// The private bus socket's file name in the instance runtime dir
@@ -251,6 +256,40 @@ fn spawn_bus(cfg: &Config, socket: &str) -> Result<(process::Child, String)> {
         // `--print-address=1` writes the address to fd 1; capture it.
         .stdout(process::Stdio::piped())
         .stderr(process::Stdio::inherit());
+    // SAFETY: pre_exec runs in the forked child before exec; the
+    // closure only calls sigprocmask/prctl/setexecfilecon
+    // (async-signal-safe) and returns an Err on failure, which
+    // aborts the child without exec.
+    unsafe {
+        cmd.pre_exec(|| {
+            // The sidecar runs with its full mask blocked; the child
+            // must not inherit that: a daemon orphaned with every
+            // signal blocked could only be killed with SIGKILL.
+            // Reset to the default disposition.
+            nix::sys::signal::sigprocmask(SigmaskHow::SIG_SETMASK, Some(&SigSet::empty()), None)
+                .map_err(io::Error::other)?;
+            // Lifetime backstop: a SIGKILL'd sidecar leaves the bus
+            // holding the instance socket; the parent-death signal
+            // reaches the daemon when we die and it shuts down. No
+            // shim is needed: a parent death signal fires at *exec*
+            // time, before any constructor could re-arm it, and the
+            // backstop only covers the exec it is armed by.
+            if !crate::pdeathsig::set(libc::SIGTERM) {
+                return Err(io::Error::last_os_error());
+            }
+            // Phase 8.2 (MCS): carry the instance's category into the
+            // child's exec, so the bus socket the daemon creates in
+            // the instance dir carries it. A write failure just drops
+            // the range (noted on stderr; the child's stderr is
+            // inherited); the exec goes on. NOTE: the module's label
+            // for the bus daemon is still the denial-driven loop's
+            // business (PLAN.md 6.6 item 5) — no dedicated type yet.
+            if let Err(e) = crate::mcs::set_exec_context("unconfined_dbusd_t") {
+                let _ = writeln!(io::stderr(), "apse: {e}");
+            }
+            Ok(())
+        });
+    }
     let mut child = cmd
         .spawn()
         .with_context(|| format!("spawning the private bus {}", argv[0]))?;
@@ -281,6 +320,32 @@ fn spawn_keyring(cfg: &Config, bus_address: &str, passphrase: &str) -> Result<pr
         .stdin(process::Stdio::piped())
         .stdout(process::Stdio::inherit())
         .stderr(process::Stdio::inherit());
+    // SAFETY: pre_exec runs in the forked child before exec; the
+    // closure only calls sigprocmask/prctl/setexecfilecon
+    // (async-signal-safe) and returns an Err on failure, which
+    // aborts the child without exec.
+    unsafe {
+        cmd.pre_exec(|| {
+            // The sidecar runs with its full mask blocked; the child
+            // must not inherit that: a daemon orphaned with every
+            // signal blocked could only be killed with SIGKILL.
+            // Reset to the default disposition.
+            nix::sys::signal::sigprocmask(SigmaskHow::SIG_SETMASK, Some(&SigSet::empty()), None)
+                .map_err(io::Error::other)?;
+            // Lifetime backstop, as in `spawn_bus`.
+            if !crate::pdeathsig::set(libc::SIGTERM) {
+                return Err(io::Error::last_os_error());
+            }
+            // Phase 8.2 (MCS): carry the instance's category into the
+            // child's exec; a failure just drops the range (noted on
+            // stderr). The daemon's label is the denial-driven loop's
+            // business (PLAN.md 6.6 item 5).
+            if let Err(e) = crate::mcs::set_exec_context("unconfined_dbusd_t") {
+                let _ = writeln!(io::stderr(), "apse: {e}");
+            }
+            Ok(())
+        });
+    }
     let mut child = cmd
         .spawn()
         .with_context(|| format!("spawning the keyring daemon {}", argv[0]))?;
