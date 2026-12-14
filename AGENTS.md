@@ -220,8 +220,10 @@ it before non-trivial changes (the full write-ups live in
   --nofork --nopidfile` in the instance dir (`bus-priv.sock`, 0600) +
   `gnome-keyring-daemon --components=secrets --unlock` on it
   (passphrase fed on stdin from the host desktop keyring via
-  `secret-tool` or a 0600 file — never derived, never entering the
-  sandbox; the daemon has no `--dir` — it is steered by
+  `secret-tool` or a 0600 file — the **default** file is auto-created
+  on first run (32 random bytes hex, atomic, 0600; an explicit
+  `--passphrase-file` that is missing stays an error); never derived,
+  never entering the sandbox; the daemon has no `--dir` — it is steered by
   `XDG_DATA_HOME`, and the keyring store lives in a dedicated
   `$XDG_DATA_HOME/apse-keyring/<app>` tree, **not** the per-app state
   tree the sandbox binds). signalfd + pidfd poll loop; `pre_exec`
@@ -625,7 +627,9 @@ pending canonicalization; when editing one, update the other.)*
   #109 — **field-verified on the dev VM** (the sidecar stays up, the
   keyring lands in the dedicated `apse-keyring` tree, `run --keyring`
   + `secret-tool` answers from the private bus; the bus-bridge half is
-  deferred, PLAN.md 6.6 item 6).
+  deferred, PLAN.md 6.6 item 6) plus the first-run passphrase UX
+  (the default file auto-created on first run — no manual `openssl
+  rand` step).
   Verification level: the full chain is verified at probe level
   (a sandboxed `wayland-info` through the `--proxy` relay into live
   sway) and, under **enforcing mode**, with a real GUI app: `foot`

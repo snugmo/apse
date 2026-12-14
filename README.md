@@ -494,7 +494,11 @@ sandbox in `src/sandbox/`):
    works whenever PAM auto-unlocked the login keyring) or
    `--passphrase-file <PATH>` (a `0600` file in the keyring root,
    default `<keyring-root>/keyring-passphrase` — derivation from the
-   machine-id is rejected: obfuscation, not secrecy). `--print-address`
+   machine-id is rejected: obfuscation, not secrecy). The **default**
+   file is created on first run (32 random bytes hex, atomically,
+   owner-only) — the sidecar provisions itself; an explicit
+   `--passphrase-file` that is missing stays a hard error.
+   `--print-address`
    prints the app-facing profile env line. The passphrase is fed to the
    daemon on stdin host-side and **never enters the sandbox**; the
    sandbox can *use* the unlocked keyring for the run's lifetime but
