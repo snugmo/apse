@@ -1477,3 +1477,22 @@ write-up.
     implementation. The app's own log line (`deny bind … (not
     granted)`) named the mechanism but not the contradiction; the
     probe proved it. — *the Goose field run, 2026-12-14.*
+
+111. **A bind target the build cannot create is a field failure, not
+    a code bug — the XDG config dir is the app's own.** The fontconfig
+    hook (decision #60) was first bound at `/etc/fonts/local.conf`
+    (the task-8.10 per-instance /etc carry). Three dev-VM failures in
+    a row: the top-level bind list required the target to pre-exist
+    (Fedora ships none); creating it hit the host's **root-owned**
+    `/etc` (EACCES — the build runs as the user's uid); and the
+    capability-set grant assumed the bind had happened (a grant on a
+    missing path is a hard error). The fix was not a better bind — it
+    was **not binding at all**: the hook was written into the app's
+    own `$XDG_CONFIG_HOME/fontconfig/` (the private state tree's
+    `config/` subdir), where the stock `conf.d/50-user.conf` already
+    includes it via `prefix="xdg"`. The app's private config dir needs
+    no bind, no file-level grant, and no SELinux label of its own
+    (it is `apse_state_t`, already fully granted). When a customization
+    hook needs a host-owned path, prefer the app's own XDG dirs — the
+    host's `/etc` is root-owned and the user-uid build can't write it.
+    — *the fontconfig field runs, 2026-12-14.*

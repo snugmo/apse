@@ -187,10 +187,14 @@ it before non-trivial changes (the full write-ups live in
 - `src/sandbox/` — the in-process sandbox: `userns`, `namespaces`
   (mount/pid/cgroup/ipc/uts/net), `mounts` (private rootfs builder;
   the user-fonts **write-immune overlay** at `/run/host/user-fonts`
-  + the generated `/etc/fonts/local.conf` — decision #60: the
-  upperdir/workdir live in the scratch, so the app's writes never
-  reach the host's fonts dir; no fontconfig cache sharing — the
-  cache stays in the private `$XDG_CACHE_HOME`),
+  + the generated `$XDG_CONFIG_HOME/fontconfig/fonts.conf` —
+  decision #60: the upperdir/workdir live in the scratch, so the
+  app's writes never reach the host's fonts dir; the hook lands in
+  the app's private config dir (the stock `conf.d/50-user.conf`
+  includes it via `prefix="xdg"` — no `/etc` interaction, which the
+  host's root-owned `/etc` makes impossible for a user-uid build);
+  no fontconfig cache sharing — the cache stays in the private
+  `$XDG_CACHE_HOME`),
   `vulkan` (the `--vulkan` ICD/layer wiring — decision #56: the
   host-side scan of `/usr/share/vulkan/icd.d` that produces the
   app's explicit `VK_ICD_FILENAMES`/`VK_LAYER_PATH`, each manifest's

@@ -187,10 +187,11 @@ assembles:
     `/run/host/user-fonts` (+ `-legacy`) as **write-immune overlays**
     (the app's writes are captured in the scratch and discarded — the
     host's fonts dir is never touched), plus a generated
-    `/etc/fonts/local.conf` pointing fontconfig at them. The app's
-    fontconfig *cache* is **not** shared — it stays in the private
-    `$XDG_CACHE_HOME` (a shared writable cache would be a
-    cross-boundary write).
+    `$XDG_CONFIG_HOME/fontconfig/fonts.conf` (in the app's private
+    config dir, picked up by the stock `conf.d/50-user.conf`)
+    pointing fontconfig at them. The app's fontconfig *cache* is
+    **not** shared — it stays in the private `$XDG_CACHE_HOME` (a
+    shared writable cache would be a cross-boundary write).
 11. **The swap**: `A` `chdir`s into the new root and `chroot`s on it.
     Every bind was resolved against the host's root before this step;
     after it, the scratch — and `/var`, `/boot`, `/srv`, `/media`,
@@ -605,7 +606,8 @@ ipc = "shm"                # "shm" (POSIX shm only; default) or "full" (also sem
 signals = "isolated"       # "isolated" (default; app signals only itself/descendants) or "all"
 fonts = true               # expose the host's user fonts (default true; decision #60 —
                            # a write-immune overlay at /run/host/user-fonts + a generated
-                           # fontconfig hook; the app's fontconfig cache stays private)
+                           # fontconfig hook in the app's config dir; the app's fontconfig
+                           # cache stays private)
 ```
 
 Then run it:
