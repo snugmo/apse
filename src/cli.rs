@@ -263,6 +263,15 @@ pub(crate) struct RunArgs {
     /// against a vendor-issued token.
     #[arg(long, value_enum, default_value = "derived")]
     pub(crate) machine_id: crate::sandbox::MachineIdMode,
+    /// Point the app at the instance's **private** session bus (task
+    /// 6.6): `DBUS_SESSION_BUS_ADDRESS` becomes the instance's
+    /// `bus-priv.sock` (bound by `apse keyring`), so the app's
+    /// `org.freedesktop.secrets` is its own keyring — never the
+    /// desktop's. Requires the `keyring` sidecar to be running for
+    /// that instance; when the socket is absent the env is left
+    /// alone. Default off.
+    #[arg(long)]
+    pub(crate) keyring: bool,
     /// Run this invocation outside the apse SELinux module: a
     /// one-time self re-exec to the binary's stock label
     /// (`unconfined_t`), so the whole pipeline and the app behave
@@ -1124,6 +1133,19 @@ mod tests {
                 crate::sandbox::MachineIdMode::Derived,
                 "the machine-id mode must default to derived"
             );
+            assert!(!args.keyring, "the private-bus keyring must default to off");
+        });
+    }
+
+    #[test]
+    fn run_keyring_flag_parses() {
+        without_apse_env(|| {
+            let cli = Cli::try_parse_from(["apse", "run", "--keyring", "--", "/bin/sh"])
+                .expect("--keyring must parse");
+            let Command::Run(args) = cli.command else {
+                unreachable!();
+            };
+            assert!(args.keyring);
         });
     }
 

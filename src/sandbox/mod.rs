@@ -89,6 +89,14 @@ pub(crate) struct SandboxConfig {
     /// explicit, documented exposure — some license schemes cross-
     /// check it against a vendor-issued token).
     pub machine_id: MachineIdMode,
+    /// The per-instance private session bus + Secret Service (task
+    /// 6.6): when `true`, the app's `DBUS_SESSION_BUS_ADDRESS` points
+    /// at the instance's private bus socket (`bus-priv.sock` in the
+    /// instance runtime dir) instead of the host session bus — the
+    /// app's `org.freedesktop.secrets` is its *own* keyring, never
+    /// the desktop's. The socket is bound by the `keyring` sidecar
+    /// (`apse keyring`); when it is absent the env is left alone.
+    pub keyring: bool,
 }
 
 /// How the sandbox's `/etc/machine-id` is provisioned (task 8.12).
@@ -1634,6 +1642,24 @@ fn app_env(
     for (k, v) in vulkan::vulkan_env(vulkan_icds) {
         env.insert(k, v);
     }
+    // Task 6.6: the per-instance private session bus. When the
+    // instance's private bus socket exists (the `keyring` sidecar
+    // bound it), point the app at it instead of the host session bus
+    // — the app's `org.freedesktop.secrets` is then its *own*
+    // keyring, never the desktop's. The socket lives in the instance
+    // runtime dir, which the rootfs carry binds into the fresh
+    // `/run`, so the in-sandbox path is the systemd-standard one
+    // (decision #28) and the Landlock socket-subtree grant already
+    // covers the connect (policy.rs). Absent socket → the env is
+    // left alone (the app falls back to whatever the profile/session
+    // set, i.e. no bus — the default unreachable-session-bus stance).
+    if config.keyring {
+        let sand = mounts::sandbox_instance_dir(config);
+        env.insert(
+            "DBUS_SESSION_BUS_ADDRESS".into(),
+            format!("unix:path={}/{}", sand, apse::keyring::DEFAULT_BUS_SOCKET),
+        );
+    }
     env
 }
 
@@ -1930,6 +1956,7 @@ mod tests {
             }),
             debug: false,
             machine_id: Default::default(),
+            keyring: false,
         }
     }
 
@@ -2113,6 +2140,7 @@ print('CONNECT-OK')";
                             wayland: None,
                             debug: false,
                             machine_id: Default::default(),
+                            keyring: false,
                         })
                     ),
                 );
@@ -2123,6 +2151,7 @@ print('CONNECT-OK')";
             wayland: None,
             debug: false,
             machine_id: Default::default(),
+            keyring: false,
         };
         let host_marker = format!("{}/ready", mounts::instance_runtime_dir(&config));
         let _ = std::fs::remove_dir_all(mounts::instance_runtime_dir(&config));
@@ -2202,6 +2231,7 @@ print('CONNECT-OK')";
             wayland: None,
             debug: false,
             machine_id: Default::default(),
+            keyring: false,
         };
         assert!(
             !std::path::Path::new(&mounts::instance_runtime_dir(&config)).exists(),
@@ -2250,6 +2280,7 @@ print('CONNECT-OK')";
             wayland: None,
             debug: false,
             machine_id: Default::default(),
+            keyring: false,
         };
         let command = vec![OsString::from("/bin/true")];
         let sock_str = sock_path.to_string_lossy().into_owned();

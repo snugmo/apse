@@ -1293,6 +1293,7 @@ mod tests {
             wayland: None,
             debug: false,
             machine_id: Default::default(),
+            keyring: false,
         }
     }
 

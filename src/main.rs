@@ -142,6 +142,7 @@ fn main() -> Result<()> {
                 wayland,
                 debug: args.debug,
                 machine_id: args.machine_id,
+                keyring: args.keyring,
             };
             let code = sandbox::run_sandboxed(&args.command, &config)?;
             info!("Sandboxed command exited with {code}");

@@ -694,6 +694,7 @@ pub(crate) mod tests {
             wayland: None,
             debug: false,
             machine_id: Default::default(),
+            keyring: false,
         };
         let (code, out, err) =
             run_in_child(
