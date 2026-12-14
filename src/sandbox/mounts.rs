@@ -583,29 +583,10 @@ fn write_etc_files(base: &str, hostname: &str, machine_id: Option<&str>) -> Resu
     if let Some(id) = machine_id {
         write_etc_file(&format!("{etc}/machine-id"), id)?;
     }
-    // DNS: materialize the host's **effective** `/etc/resolv.conf`
-    // as a real file, bound over the new root's `/etc/resolv.conf`
-    // by `bind_etc`. On a systemd-resolved host `/etc/resolv.conf`
-    // is a symlink to `/run/systemd/resolve/stub-resolv.conf`; the
-    // `/etc` tree bind carries that symlink as-is, but the sandbox's
-    // `/run` is a fresh tmpfs, so the target is missing and
-    // `getaddrinfo` finds no nameservers — every hostname lookup
-    // fails (the field case: an Electron app could not reach its LLM
-    // API). Reading the host's file **here** (host-side, before the
-    // swap) follows the symlink to the stub, which exists on the
-    // host, and copies its content into the runtime dir. The stub's
-    // `nameserver 127.0.0.53` keeps working under the default shared
-    // netns (the sandbox shares the host's loopback, so it reaches
-    // the host's resolved stub); under `--network=none` DNS is
-    // expected to be unavailable anyway. A host without a
-    // `resolv.conf` is skipped (the app has no DNS config to copy).
-    if let Some(content) = host_resolv_conf() {
-        write_etc_file(&format!("{etc}/resolv.conf"), &content)?;
-    }
-    for f in ["hosts", "hostname", "machine-id", "resolv.conf"] {
+    for f in ["hosts", "hostname", "machine-id"] {
         let p = format!("{etc}/{f}");
         if !Path::new(&p).exists() {
-            continue; // the Host mode generates no machine-id; no resolv.conf to copy
+            continue; // the Host mode generates no machine-id
         }
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644))
             .with_context(|| format!("setting the mode of {p}"))?;
@@ -1299,23 +1280,61 @@ fn bind_etc(root: &str, scratch: &str, machine_id: bool) -> Result<()> {
         mount(&canon(&src), &canon(&tgt), "none", libc::MS_BIND, "")
             .with_context(|| format!("binding {tgt}"))?;
     }
-    // DNS: the materialized `/etc/resolv.conf` (written host-side by
-    // `write_etc_files`, only when the host had one to copy). The
-    // bind target is special: on a systemd-resolved host the new
-    // root's `/etc/resolv.conf` is a **dangling symlink** (the `/etc`
-    // tree bind carried the host's symlink, but the fresh `/run`
-    // lacks its target). `canonicalize` fails on a dangling symlink,
-    // so the target is bound **without** canonicalizing — the kernel
-    // follows the symlink for the mount target and covers it (the
-    // host's own `/etc/resolv.conf` is untouched: the mount lives at
-    // the new-root path, not the host's). A host with a plain-file
-    // `resolv.conf` is covered the same way (a no-op re-bind of the
-    // same content). Skipped when the host had no resolv.conf (no
-    // source file was generated).
-    let resolv_src = format!("{scratch}/runtime/etc/resolv.conf");
-    if Path::new(&resolv_src).exists() {
+    // DNS: materialize the host's **effective** `/etc/resolv.conf`
+    // and bind it over the new root's `/etc/resolv.conf`. On a
+    // systemd-resolved host `/etc/resolv.conf` is a symlink into
+    // `/run/systemd/resolve/` — the `/etc` tree bind carries that
+    // symlink, but the sandbox's fresh `/run` lacks its target, so
+    // `getaddrinfo` finds no nameservers and every lookup fails (the
+    // field case: an Electron app could not reach its LLM API).
+    //
+    // The content is read **here**, host-side (before the swap), so
+    // the symlink resolves to the stub that exists on the host — and
+    // written into the **scratch** (`{scratch}/etc/`), NOT the runtime
+    // dir: the runtime dir is shared per-instance state that a
+    // previous run's teardown sweep may have wiped (a regular file in
+    // it is "per-run app state — gone"), so a file living there can
+    // vanish between the write and the bind (the dev-VM ENOENT). The
+    // scratch is created fresh by every build and is never swept
+    // mid-build, so the source is stable for the whole build.
+    //
+    // The bind **target** is special: the new root's
+    // `/etc/resolv.conf` is a possibly-**dangling symlink**, and
+    // `mount(2)` answers ENOENT for a target whose final component is
+    // one. So the symlink is unlinked first (the unlink lives on the
+    // new root's tmpfs — the host's own `/etc/resolv.conf` is
+    // untouched) and an empty regular file is created as the mount
+    // target, then the materialized file is bound over it. A host
+    // with a plain-file `resolv.conf` takes the same path (the file
+    // is replaced by an empty one and bound over — a no-op re-bind of
+    // the same content). A host without a `resolv.conf` is skipped
+    // (nothing to copy; the app keeps the tree's version).
+    if let Some(content) = host_resolv_conf() {
+        let src_dir = format!("{scratch}/etc");
+        std::fs::create_dir_all(&src_dir).with_context(|| format!("creating {src_dir}"))?;
+        let resolv_src = format!("{src_dir}/resolv.conf");
+        write_etc_file(&resolv_src, &content)?;
+        std::fs::set_permissions(&resolv_src, std::fs::Permissions::from_mode(0o644))
+            .with_context(|| format!("setting the mode of {resolv_src}"))?;
         let tgt = format!("{root}/etc/resolv.conf");
-        mount(&canon(&resolv_src), &tgt, "none", libc::MS_BIND, "")
+        match std::fs::symlink_metadata(&tgt) {
+            Ok(m) if m.file_type().is_symlink() => {
+                std::fs::remove_file(&tgt)
+                    .with_context(|| format!("removing the dangling {tgt} before the DNS bind"))?;
+            }
+            Ok(_) => {
+                std::fs::write(&tgt, "")
+                    .with_context(|| format!("preparing the bind target {tgt}"))?;
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                std::fs::File::create(&tgt)
+                    .with_context(|| format!("creating the bind target {tgt}"))?;
+            }
+            Err(e) => {
+                return Err(anyhow::anyhow!("stat'ing the DNS bind target {tgt}: {e}"));
+            }
+        }
+        mount(&resolv_src, &tgt, "none", libc::MS_BIND, "")
             .with_context(|| format!("binding {tgt} (the DNS config)"))?;
     }
     Ok(())
