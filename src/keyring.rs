@@ -147,9 +147,10 @@ pub fn bus_address(cfg: &Config) -> String {
 }
 
 /// The keyring file's path in the per-app state tree:
-/// `<state>/keyring/login.keyring` — persistent across runs, never
-/// the desktop's keyring dir.
-pub fn keyring_file(cfg: &Config) -> Result<String> {
+/// The per-app state tree: `$XDG_STATE_HOME/apse/<app-id>` (or
+/// `cfg.state_dir` when set). The keyring dir and the default
+/// passphrase file live under it.
+fn state_tree(cfg: &Config) -> Result<String> {
     let state = match &cfg.state_dir {
         Some(d) => d.clone(),
         None => {
@@ -159,21 +160,22 @@ pub fn keyring_file(cfg: &Config) -> Result<String> {
             format!("{xdg}/apse/{}", cfg.app_id)
         }
     };
-    Ok(format!("{state}/keyring"))
+    Ok(state)
+}
+
+/// `<state>/keyrings` — the keyring file's dir, persistent across
+/// runs, never the desktop's keyring dir. The name is **not**
+/// arbitrary: the daemon's secret store module always uses
+/// `$XDG_DATA_HOME/keyrings` (plural — `gkm_util_locate_keyrings_directory`),
+/// and [`spawn_keyring`] points `XDG_DATA_HOME` at the state tree, so
+/// this is exactly where the app's keyring file lands.
+pub fn keyring_file(cfg: &Config) -> Result<String> {
+    Ok(format!("{}/keyrings", state_tree(cfg)?))
 }
 
 /// The passphrase file's default path (the per-app state tree).
 fn default_passphrase_file(cfg: &Config) -> Result<String> {
-    let state = match &cfg.state_dir {
-        Some(d) => d.clone(),
-        None => {
-            let home = std::env::var("HOME").context("HOME is required for the keyring dir")?;
-            let xdg =
-                std::env::var("XDG_STATE_HOME").unwrap_or_else(|_| format!("{home}/.local/state"));
-            format!("{xdg}/apse/{}", cfg.app_id)
-        }
-    };
-    Ok(format!("{state}/keyring-passphrase"))
+    Ok(format!("{}/keyring-passphrase", state_tree(cfg)?))
 }
 
 /// Resolve the passphrase source to the actual bytes. The passphrase
@@ -246,23 +248,27 @@ fn bus_argv(cfg: &Config, socket: &str) -> Vec<String> {
 }
 
 /// The `gnome-keyring-daemon` command line: the `secrets` component,
-/// unlocked from stdin, with its keyring file in the per-app state
-/// tree. The bus it serves is set by the `DBUS_SESSION_BUS_ADDRESS`
-/// env in [`spawn_keyring`], not on the command line.
+/// unlocked from stdin. The bus it serves is set by the
+/// `DBUS_SESSION_BUS_ADDRESS` env in [`spawn_keyring`], not on the
+/// command line.
 ///
-/// `--dir` is **required**: without it the daemon writes
-/// `~/.local/share/keyrings` — the *desktop's* keyring — which is
-/// exactly what this sidecar must never touch. `--unlock` without a
-/// `--dir` points at that default dir, so the state-tree placement
-/// only works when the dir is named explicitly.
-fn keyring_argv(cfg: &Config) -> Result<Vec<String>> {
-    Ok(vec![
+/// **No `--dir`**: the daemon has no such option (it exits on an
+/// unknown one). The keyring *file* location is not a daemon option
+/// either — the secret store module defaults to
+/// `$XDG_DATA_HOME/keyrings` (`gkm_util_locate_keyrings_directory`),
+/// so [`spawn_keyring`] points `XDG_DATA_HOME` at the per-app state
+/// tree to keep the app's keyring out of the desktop's
+/// `~/.local/share/keyrings`. `--replace` is dropped: it replaces a
+/// daemon found via `GNOME_KEYRING_CONTROL`, which on a private bus
+/// there is none — and pointing that variable at the desktop's would
+/// make the daemon *adopt the desktop's session*, the one thing this
+/// sidecar must never do.
+fn keyring_argv(cfg: &Config) -> Vec<String> {
+    vec![
         cfg.keyring_bin.clone(),
         "--components=secrets".into(),
-        "--replace".into(),
         "--unlock".into(),
-        format!("--dir={}", keyring_file(cfg)?),
-    ])
+    ]
 }
 
 /// Spawn the private bus and read its address. Returns
@@ -334,10 +340,17 @@ fn spawn_bus(cfg: &Config, socket: &str) -> Result<(process::Child, String)> {
 /// Spawn the keyring daemon on the private bus, feeding it the
 /// passphrase on stdin. Returns the child.
 fn spawn_keyring(cfg: &Config, bus_address: &str, passphrase: &str) -> Result<process::Child> {
-    let argv = keyring_argv(cfg)?;
+    let argv = keyring_argv(cfg);
     let mut cmd = process::Command::new(&argv[0]);
+    // `XDG_DATA_HOME` at the per-app state tree: the secret store
+    // module defaults its keyring *file* dir to
+    // `$XDG_DATA_HOME/keyrings` (gnome-keyring's
+    // `gkm_util_locate_keyrings_directory`), so this is what keeps
+    // the app's keyring out of the desktop's
+    // `~/.local/share/keyrings`. The daemon has no `--dir` option.
     cmd.args(&argv[1..])
         .env("DBUS_SESSION_BUS_ADDRESS", bus_address)
+        .env("XDG_DATA_HOME", state_tree(cfg)?)
         .stdin(process::Stdio::piped())
         .stdout(process::Stdio::inherit())
         .stderr(process::Stdio::inherit());
@@ -529,7 +542,7 @@ mod tests {
         };
         assert_eq!(
             keyring_file(&cfg).unwrap(),
-            format!("{}/keyring", dir.display())
+            format!("{}/keyrings", dir.display())
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
