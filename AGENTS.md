@@ -642,7 +642,11 @@ pending canonicalization; when editing one, update the other.)*
   + `secret-tool` answers from the private bus; the bus-bridge half is
   deferred, PLAN.md 6.6 item 6) plus the first-run passphrase UX
   (the default file auto-created on first run — no manual `openssl
-  rand` step) plus the AF_UNIX fs-grant fallback (decision #59a —
+  rand` step) plus the user fonts (decision #60 — the write-immune
+  overlay at `/run/host/user-fonts` + the generated fontconfig hook
+  in the app's XDG config dir; **field-verified on the dev VM** —
+  `fc-conflist` shows the hook loaded from the private config dir)
+  plus the AF_UNIX fs-grant fallback (decision #59a —
   `bind(2)` was denied everywhere before it; found by the Goose/
   Chromium field run, LESSONS #110; **field-verified** — Goose renders
   its welcome window through the sandbox, `--no-sandbox` required as
