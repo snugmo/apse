@@ -62,6 +62,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 
+use super::MachineIdMode;
 use super::SandboxConfig;
 use super::namespaces;
 
@@ -540,17 +541,67 @@ fn write_etc_file(path: &str, content: &str) -> Result<()> {
     }
 }
 
-fn write_etc_files(base: &str, hostname: &str) -> Result<()> {
+fn write_etc_files(base: &str, hostname: &str, machine_id: Option<&str>) -> Result<()> {
     let etc = format!("{base}/etc");
     std::fs::create_dir_all(&etc).with_context(|| format!("creating {etc}"))?;
     write_etc_file(&format!("{etc}/hosts"), &etc_hosts_content(hostname))?;
     write_etc_file(&format!("{etc}/hostname"), &format!("{hostname}\n"))?;
-    for f in ["hosts", "hostname"] {
+    // Task 8.12: the derived (or host) machine-id. `None` means
+    // the `Host` mode — the host's file is bound through by the
+    // tree bind, nothing to generate. machine-id(5) is strict:
+    // 32 hex chars, no trailing newline (consumers like the D-Bus
+    // machine-id check read it raw).
+    if let Some(id) = machine_id {
+        write_etc_file(&format!("{etc}/machine-id"), id)?;
+    }
+    for f in ["hosts", "hostname", "machine-id"] {
         let p = format!("{etc}/{f}");
+        if !Path::new(&p).exists() {
+            continue; // the Host mode generates no machine-id
+        }
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644))
             .with_context(|| format!("setting the mode of {p}"))?;
     }
     Ok(())
+}
+
+/// The machine-id the rootfs build provisions for the app
+/// (task 8.12): `None` for the `Host` mode (the host's file rides
+/// the /etc tree bind), `Some(id)` otherwise. The derived modes
+/// compute the id **host-side** — the host's machine-id is read
+/// here, before the swap, so the sandbox never sees the real
+/// file. A host without a machine-id (a minimal/chroot
+/// environment) falls back to a random per-run id: stability is
+/// not achievable without key material, and failing every run
+/// over it would be worse.
+fn machine_id_for(cfg: &SandboxConfig) -> Option<String> {
+    match cfg.machine_id {
+        MachineIdMode::Host => None,
+        mode => {
+            let key = namespaces::machine_id_key(mode, &cfg.app_id, &cfg.instance_id);
+            let host_id = namespaces::host_machine_id().unwrap_or_else(|| {
+                // A random 128-bit id in the sd-id128 hex form
+                // (getrandom; the build runs before nono, so this
+                // is an ordinary libc call).
+                let mut b = [0u8; 16];
+                let r = unsafe { libc::getrandom(b.as_mut_ptr().cast(), 16, 0) };
+                if r != 16 {
+                    log::warn!(
+                        "getrandom failed ({}): the machine-id falls back to a fixed id",
+                        io::Error::last_os_error()
+                    );
+                    return format!("{:032x}", 0u128);
+                }
+                let mut s = String::with_capacity(32);
+                for x in b {
+                    use std::fmt::Write as _;
+                    let _ = write!(s, "{x:02x}");
+                }
+                s
+            });
+            Some(namespaces::derive_machine_id(&host_id, &key))
+        }
+    }
 }
 
 /// The rootfs build (the §3.3 table as code; decision #54). Runs
@@ -566,10 +617,22 @@ pub(crate) fn build_rootfs(cfg: &SandboxConfig) -> Result<()> {
     let inst_name = namespaces::cgroup_name_for(&cfg.app_id, &cfg.instance_id);
     let root = format!("{scratch}/root");
 
+    // Task 8.12: the machine-id mode, computed **host-side** before
+    // anything is carried: the host's machine-id is read here (the
+    // derivation's key material), so the sandbox never sees the
+    // real file. `Host` passes `None` — the host's file rides the
+    // /etc tree bind untouched.
+    let machine_id = machine_id_for(cfg);
     // 1) Scratch: carry out of the tree what must survive the
     //    swap (after it, the scratch is under the old root —
     //    out of the app's reach).
-    scratch_and_carry(cfg, &scratch, &host_runtime, &state_root)?;
+    scratch_and_carry(
+        cfg,
+        &scratch,
+        &host_runtime,
+        &state_root,
+        machine_id.as_deref(),
+    )?;
     // 2) The new root: a fresh tmpfs with the static skeleton.
     new_root(&root, &home)?;
     // 3) The host trees the app sees: /usr, /etc, /opt and the
@@ -586,10 +649,13 @@ pub(crate) fn build_rootfs(cfg: &SandboxConfig) -> Result<()> {
     // 5) The app's home and XDG dirs (decision #43): the
     //    per-app state tree bound over the standard locations.
     bind_home_xdg(&root, &scratch, &home)?;
-    // 6) The per-instance /etc files (task 8.10) and the
-    //    profile's explicit binds — after every tree bind, so a
-    //    target under any of them lands where the tree lands.
-    bind_etc(&root, &scratch)?;
+    // 6) The per-instance /etc files (task 8.10, extended by
+    //    task 8.12's machine-id) and the profile's explicit binds —
+    //    after every tree bind, so a target under any of them lands
+    //    where the tree lands. The machine-id bind only happens
+    //    when a derived id was generated (the `Host` mode leaves
+    //    the host's file in place).
+    bind_etc(&root, &scratch, machine_id.is_some())?;
     bind_profile(&root, &cfg.profile)?;
     // 7) The swap: the assembled root becomes the process root.
     //    Every bind source was resolved against the host root
@@ -606,6 +672,7 @@ fn scratch_and_carry(
     scratch: &str,
     host_runtime: &str,
     state_root: &str,
+    machine_id: Option<&str>,
 ) -> Result<()> {
     // 1) Scratch: carry out of the tree what must survive the
     //    swap. It lives on `/var/tmp` — a plain rootfs directory
@@ -699,7 +766,8 @@ fn scratch_and_carry(
     // mounted in step 4), so the `host_runtime` path resolves to
     // the real per-instance dir.
     let hostname = namespaces::hostname_for(&cfg.app_id, &cfg.instance_id);
-    write_etc_files(host_runtime, &hostname).context("generating the per-instance /etc files")?;
+    write_etc_files(host_runtime, &hostname, machine_id)
+        .context("generating the per-instance /etc files")?;
     // The per-app state tree (decision #43), carried the same way:
     // its host path sits under the real home (the default
     // `XDG_STATE_HOME` is `$HOME/.local/state`), which step 5
@@ -772,6 +840,22 @@ fn new_root(root: &str, home: &str) -> Result<()> {
     let home_target = format!("{root}{home}");
     std::fs::create_dir_all(&home_target)
         .with_context(|| format!("creating the home bind target {home_target}"))?;
+    // Task 8.12: the D-Bus machine-id path. The host's tmpfiles.d
+    // carries `/var/lib/dbus/machine-id -> /etc/machine-id` so the
+    // D-Bus daemon and systemd agree on one machine identity; the
+    // whitelist root has no `/var` content, so the build
+    // re-creates the same invariant here: the dir + the symlink
+    // (the same string — it resolves to the new root's `/etc`,
+    // which step 6 binds the derived id over, so dbus and the
+    // systemd-facing consumers see the *same* identity). Created
+    // unconditionally (even in the `Host` mode, where `/etc/
+    // machine-id` is the host's file bound through): the symlink
+    // is inert without the target, and the target exists in every
+    // mode.
+    std::fs::create_dir_all(format!("{root}/var/lib/dbus"))
+        .with_context(|| "creating /var/lib/dbus in the new root")?;
+    symlink("/etc/machine-id", format!("{root}/var/lib/dbus/machine-id"))
+        .with_context(|| "re-creating the /var/lib/dbus/machine-id symlink")?;
     Ok(())
 }
 
@@ -1047,7 +1131,7 @@ fn bind_home_xdg(root: &str, scratch: &str, home: &str) -> Result<()> {
     Ok(())
 }
 
-fn bind_etc(root: &str, scratch: &str) -> Result<()> {
+fn bind_etc(root: &str, scratch: &str, machine_id: bool) -> Result<()> {
     // 6a) The per-instance /etc files (task 8.10): the generated
     // `hosts`/`hostname` (written to the runtime dir in step 1,
     // carried into the scratch) are bound over the `/etc` tree of
@@ -1073,7 +1157,21 @@ fn bind_etc(root: &str, scratch: &str) -> Result<()> {
             .to_string_lossy()
             .into_owned()
     };
-    for f in ["hosts", "hostname"] {
+    // Task 8.12: `machine-id` joins the set when a derived id was
+    // generated (the `Host` mode leaves the host's file in place —
+    // no bind, nothing to cover). The generated file's inode is
+    // the runtime dir's like the others: the `/var/lib/dbus/
+    // machine-id` symlink (created in step 2) resolves *through*
+    // this bind to the derived id, so dbus and systemd-facing
+    // consumers inside the sandbox agree on one identity — the
+    // same invariant the host's tmpfiles.d symlink
+    // (`/var/lib/dbus/machine-id -> /etc/machine-id`) exists to
+    // maintain.
+    let mut files = vec!["hosts", "hostname"];
+    if machine_id {
+        files.push("machine-id");
+    }
+    for f in files {
         let tgt = format!("{root}/etc/{f}");
         if !Path::new(&tgt).exists() {
             bail!(
@@ -1194,6 +1292,7 @@ mod tests {
             profile: p,
             wayland: None,
             debug: false,
+            machine_id: Default::default(),
         }
     }
 

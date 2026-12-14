@@ -647,6 +647,7 @@ mod tests {
             profile: crate::profile::Profile::adhoc(),
             wayland: None,
             debug: false,
+            machine_id: Default::default(),
         }
     }
 

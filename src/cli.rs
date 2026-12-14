@@ -244,6 +244,18 @@ pub(crate) struct RunArgs {
     /// SELinux boolean (root: `setsebool -P apse_app_ptrace on`)
     #[arg(long)]
     pub(crate) debug: bool,
+    /// How the sandbox's `/etc/machine-id` is provisioned
+    /// (task 8.12). `derived` (default): a per-instance id derived
+    /// from the host's machine-id (the host's id never reaches the
+    /// app; stable across runs of the same instance). `per-app`:
+    /// one derived id per app, stable across its instances — the
+    /// mode for machine-id-keyed licensing (multiple instances
+    /// would otherwise read as multiple seats to the vendor).
+    /// `host`: the host's real machine-id, bound through unchanged —
+    /// an explicit exposure for license schemes that cross-check it
+    /// against a vendor-issued token.
+    #[arg(long, value_enum, default_value = "derived")]
+    pub(crate) machine_id: crate::sandbox::MachineIdMode,
     /// Run this invocation outside the apse SELinux module: a
     /// one-time self re-exec to the binary's stock label
     /// (`unconfined_t`), so the whole pipeline and the app behave
@@ -1052,6 +1064,11 @@ mod tests {
             assert_eq!(args.app_id, "app");
             assert_eq!(args.instance_id, "1");
             assert_eq!(args.network, "shared");
+            assert_eq!(
+                args.machine_id,
+                crate::sandbox::MachineIdMode::Derived,
+                "the machine-id mode must default to derived"
+            );
         });
     }
 
@@ -1060,6 +1077,23 @@ mod tests {
         without_apse_env(|| {
             let err = Cli::try_parse_from(["apse", "run", "--network", "veth", "--", "/bin/sh"])
                 .expect_err("an unknown network mode must be rejected at parse time");
+            assert_eq!(err.kind(), ErrorKind::InvalidValue);
+        });
+    }
+
+    #[test]
+    fn run_machine_id_mode_parses_and_rejects_unknown() {
+        without_apse_env(|| {
+            let cli =
+                Cli::try_parse_from(["apse", "run", "--machine-id", "per-app", "--", "/bin/sh"])
+                    .expect("per-app must parse");
+            let Command::Run(args) = cli.command else {
+                unreachable!();
+            };
+            assert_eq!(args.machine_id, crate::sandbox::MachineIdMode::PerApp);
+            let err =
+                Cli::try_parse_from(["apse", "run", "--machine-id", "random", "--", "/bin/sh"])
+                    .expect_err("an unknown machine-id mode must be rejected at parse time");
             assert_eq!(err.kind(), ErrorKind::InvalidValue);
         });
     }

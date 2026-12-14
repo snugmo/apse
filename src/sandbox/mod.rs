@@ -78,6 +78,40 @@ pub(crate) struct SandboxConfig {
     /// (the `apse_app_ptrace` SELinux boolean in confined mode,
     /// DAC/yama in baseline).
     pub debug: bool,
+    /// The per-instance `/etc/machine-id` (task 8.12): the mode the
+    /// rootfs build binds over the host's. `Derived` is the default —
+    /// a per-instance id derived from the host's machine-id keyed by
+    /// (app-id, instance-id), so the host's id never reaches the app
+    /// and the id is stable across runs of the same instance;
+    /// `PerApp` trades instance-isolation of the identity for license
+    /// stability (machine-id-keyed licensing sees one identity per
+    /// app); `Host` opts back into the host's real machine-id (an
+    /// explicit, documented exposure — some license schemes cross-
+    /// check it against a vendor-issued token).
+    pub machine_id: MachineIdMode,
+}
+
+/// How the sandbox's `/etc/machine-id` is provisioned (task 8.12).
+/// The default is [`MachineIdMode::Derived`]: a per-instance id
+/// derived from the host's machine-id, so the host's id never
+/// reaches the app and the id is stable across runs of the same
+/// instance.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+pub(crate) enum MachineIdMode {
+    /// A per-instance id derived from the host's machine-id keyed
+    /// by (app-id, instance-id).
+    #[default]
+    Derived,
+    /// A per-**app** id (stable across the app's instances — the
+    /// licensing-friendly mode: machine-id-keyed licensing sees one
+    /// identity per app, so multiple instances do not read as extra
+    /// seats and the vendor's abuse detection is not triggered).
+    PerApp,
+    /// The host's real machine-id, bound through unchanged (the
+    /// explicit escape hatch; re-exposes the host id to the app —
+    /// for license schemes that cross-check it against a
+    /// vendor-issued token).
+    Host,
 }
 
 /// The pre-fork state of the `run_sandboxed` pipeline, built by
@@ -1895,6 +1929,7 @@ mod tests {
                 sandbox_engine: "apse-test".to_string(),
             }),
             debug: false,
+            machine_id: Default::default(),
         }
     }
 
@@ -2077,6 +2112,7 @@ print('CONNECT-OK')";
                             vulkan: false,
                             wayland: None,
                             debug: false,
+                            machine_id: Default::default(),
                         })
                     ),
                 );
@@ -2086,6 +2122,7 @@ print('CONNECT-OK')";
             vulkan: false,
             wayland: None,
             debug: false,
+            machine_id: Default::default(),
         };
         let host_marker = format!("{}/ready", mounts::instance_runtime_dir(&config));
         let _ = std::fs::remove_dir_all(mounts::instance_runtime_dir(&config));
@@ -2164,6 +2201,7 @@ print('CONNECT-OK')";
             vulkan: false,
             wayland: None,
             debug: false,
+            machine_id: Default::default(),
         };
         assert!(
             !std::path::Path::new(&mounts::instance_runtime_dir(&config)).exists(),
@@ -2211,6 +2249,7 @@ print('CONNECT-OK')";
             vulkan: false,
             wayland: None,
             debug: false,
+            machine_id: Default::default(),
         };
         let command = vec![OsString::from("/bin/true")];
         let sock_str = sock_path.to_string_lossy().into_owned();

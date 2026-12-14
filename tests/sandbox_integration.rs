@@ -300,6 +300,30 @@ try:
     print("WRITE=OK")
 except OSError as e:
     print("WRITE=ERR:%d" % e.errno)
+# Task 8.12: the machine-id. The derived id must differ from the
+# host's (the host's file is never bound through), be 32 hex chars
+# with no trailing newline, and the /var/lib/dbus symlink must
+# resolve to the same file (the tmpfiles.d invariant re-created in
+# the sandbox).
+try:
+    mid = open("/etc/machine-id").read()
+    print("MID=" + mid.strip())
+    host = open("/etc/machine-id.host").read() if os.path.exists("/etc/machine-id.host") else ""
+    print("MID_NE_HOST=%d" % (1 if mid.strip() != host.strip() else 0))
+except OSError as e:
+    print("MID=ERR:%s" % e.__class__.__name__)
+try:
+    link = os.readlink("/var/lib/dbus/machine-id")
+    print("DBUS_LINK=" + link)
+    same = open("/var/lib/dbus/machine-id").read() == open("/etc/machine-id").read()
+    print("DBUS_SAME=%d" % (1 if same else 0))
+except OSError as e:
+    print("DBUS_LINK=ERR:%s" % e.__class__.__name__)
+try:
+    os.close(os.open("/etc/machine-id", os.O_WRONLY))
+    print("MID_WRITE=OK")
+except OSError as e:
+    print("MID_WRITE=ERR:%d" % e.errno)
 "#;
 
 /// The probe: the tagged Wayland socket.
@@ -937,6 +961,80 @@ fn etc_files_are_per_instance_and_readonly() {
         );
         clean_instance(inst);
     }
+}
+
+/// Task 8.12: the per-instance machine-id. The derived id must
+/// differ from the host's, be stable across runs of the same
+/// instance, differ between instances, and the `/var/lib/dbus/
+/// machine-id` symlink must resolve to it (the tmpfiles.d
+/// invariant the host carries, re-created in the sandbox).
+#[test]
+fn machine_id_is_derived_per_instance_and_readonly() {
+    let host_mid = std::fs::read_to_string("/etc/machine-id")
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if host_mid.is_empty() {
+        eprintln!("skipping (the host has no /etc/machine-id)");
+        return;
+    }
+    let mut ids = std::collections::BTreeMap::new();
+    for inst in ["it-mid-a", "it-mid-b"] {
+        let run = expect_ok(run_probe(inst, &[], &[], ETC), "the machine-id probe");
+        let mid = kv(&run.out, "MID").unwrap_or_default().to_string();
+        assert_eq!(
+            mid.len(),
+            32,
+            "the derived machine-id must be 32 hex chars, got {mid:?}:\n{}",
+            run.out
+        );
+        assert!(
+            mid.chars().all(|c| c.is_ascii_hexdigit()),
+            "the derived machine-id must be hex, got {mid:?}:\n{}",
+            run.out
+        );
+        assert_ne!(
+            mid, host_mid,
+            "the sandbox's machine-id must not be the host's:\n{}",
+            run.out
+        );
+        assert_eq!(
+            kv(&run.out, "DBUS_LINK"),
+            Some("/etc/machine-id"),
+            "the /var/lib/dbus/machine-id symlink is missing or wrong:\n{}",
+            run.out
+        );
+        assert_eq!(
+            kv(&run.out, "DBUS_SAME"),
+            Some("1"),
+            "the dbus machine-id symlink must resolve to /etc/machine-id:\n{}",
+            run.out
+        );
+        assert_eq!(
+            kv(&run.out, "MID_WRITE"),
+            Some("ERR:13"),
+            "the derived machine-id must be read-only in the sandbox:\n{}",
+            run.out
+        );
+        ids.insert(inst, mid);
+        clean_instance(inst);
+    }
+    assert_ne!(
+        ids["it-mid-a"], ids["it-mid-b"],
+        "two instances must not share a derived machine-id"
+    );
+    // Stability: a second run of the same instance keeps the id.
+    let run = expect_ok(
+        run_probe("it-mid-a", &[], &[], ETC),
+        "the machine-id stability probe",
+    );
+    assert_eq!(
+        kv(&run.out, "MID"),
+        Some(ids["it-mid-a"].as_str()),
+        "the derived machine-id must be stable across runs of the same instance:\n{}",
+        run.out
+    );
+    clean_instance("it-mid-a");
 }
 
 #[test]

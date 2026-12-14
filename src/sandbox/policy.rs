@@ -11,6 +11,7 @@ use nono::capability::{AccessMode, CapabilitySet, IpcMode, SignalMode, UnixSocke
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::path::Path;
 
+use crate::sandbox::MachineIdMode;
 use crate::sandbox::SandboxConfig;
 use crate::sandbox::mounts;
 
@@ -58,18 +59,29 @@ pub(crate) fn capability_set(config: &SandboxConfig, instance_dir: &Path) -> Res
             .allow_path("/opt", AccessMode::Read)
             .context("granting read access to /opt")?;
     }
-    // The per-instance /etc files (task 8.10): `hosts`/`hostname`
-    // are generated in A and bound over the new root's /etc tree.
-    // Landlock matches **inodes**, and a single-file bind is not
-    // *beneath* `/etc` in the dentry tree, so the `/etc` grant
-    // above does not reach them — the rules must be on the file
-    // inodes (`allow_file`, not `allow_path`). The same pure
-    // function runs in S (where the path is the host's real file)
-    // and in B, after the build (the scratch inode the floor
-    // enforces). Read-only: the app must not mutate its own
-    // identity (confined-mode mirror: the module's `apse_etc_t`
-    // rule — `selinux/README.md`).
-    for f in ["/etc/hosts", "/etc/hostname"] {
+    // The per-instance /etc files (task 8.10, extended by task
+    // 8.12's machine-id): `hosts`/`hostname` (and the derived
+    // `machine-id` in the derived modes) are generated in A and
+    // bound over the new root's /etc tree. Landlock matches
+    // **inodes**, and a single-file bind is not *beneath* `/etc`
+    // in the dentry tree, so the `/etc` grant above does not reach
+    // them — the rules must be on the file inodes (`allow_file`,
+    // not `allow_path`). The same pure function runs in S (where
+    // the path is the host's real file) and in B, after the build
+    // (the scratch inode the floor enforces). Read-only: the app
+    // must not mutate its own identity (confined-mode mirror: the
+    // module's `apse_etc_t` rule — `selinux/README.md`).
+    //
+    // The `machine-id` file only exists in the derived modes (the
+    // `Host` mode binds the host's file through the /etc tree, so
+    // the `/etc` grant covers it); the grant is added conditionally
+    // on the mode — the file's absence in the Host mode is normal,
+    // not an error.
+    let mut etc_files = vec!["/etc/hosts", "/etc/hostname"];
+    if config.machine_id != MachineIdMode::Host {
+        etc_files.push("/etc/machine-id");
+    }
+    for f in etc_files {
         caps = caps
             .allow_file(f, AccessMode::Read)
             .with_context(|| format!("granting read access to {f}"))?;

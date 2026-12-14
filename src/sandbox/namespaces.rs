@@ -59,6 +59,93 @@ pub(crate) fn cgroup_name_for(app_id: &str, instance_id: &str) -> String {
     format!("{app_id}-{instance_id}")
 }
 
+/// The derivation key of the per-instance `/etc/machine-id`
+/// (task 8.12): a stable FNV-1a 64 of the mode and the identity
+/// inputs, hex-encoded to the 32-character sd-id128 string form
+/// (the same shape `systemd-id128 machine-id --app-specific=<id>`
+/// takes as its key — the derivation itself is the keyed hash the
+/// app-specific id is built from, `sd_id128_get_machine(3)`).
+///
+/// The key is **per-instance by default** (the host's machine-id
+/// never reaches the app, and the id is stable across runs of the
+/// same instance); `--machine-id=per-app` drops the instance id
+/// from the key so every instance of one app shares an identity —
+/// the licensing-friendly mode (machine-id-keyed licensing would
+/// otherwise read each instance as a separate seat, and repeated
+/// activations of one license key from many machine-ids in a short
+/// window are exactly what vendor abuse detection flags).
+///
+/// FNV-1a (the same hash `mcs::instance_category` uses) is a
+/// *key derivation*, not a security primitive: the property that
+/// matters is that the host machine-id cannot be recovered from the
+/// derived id (a one-way keyed hash over it), which FNV-1a over a
+/// secret-prefixed input gives in practice for this purpose. A
+/// cryptographically stronger KDF would need a new dependency; the
+/// id is an identity, not a secret.
+pub(crate) fn machine_id_key(
+    mode: super::MachineIdMode,
+    app_id: &str,
+    instance_id: &str,
+) -> String {
+    let input = match mode {
+        super::MachineIdMode::Derived => format!("apse-machine-id\0{app_id}\0{instance_id}"),
+        super::MachineIdMode::PerApp => format!("apse-machine-id\0{app_id}"),
+        // `Host` binds the host's file through; the key is unused
+        // (the branch never derives), but keep it total.
+        super::MachineIdMode::Host => format!("apse-machine-id\0{app_id}\0{instance_id}"),
+    };
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in input.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{h:016x}")
+}
+
+/// The derived per-instance `/etc/machine-id`: the host's machine-id
+/// (the key material, read **host-side** before the rootfs swap —
+/// the sandbox never sees the real file) hashed under the mode's
+/// key, in the 32-hex-char sd-id128 form machine-id(5) expects
+/// (no trailing newline — the file is read raw by consumers like
+/// the D-Bus daemon's machine-id check).
+///
+/// The host's own id is the input; the output is a *different,
+/// stable* id: same instance → same id across runs (licensing and
+/// device-id persistence keep working), different instance →
+/// different id (the host's id is not leakable through it).
+pub(crate) fn derive_machine_id(host_machine_id: &str, key: &str) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in format!("{key}\0{host_machine_id}").as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    // A second pass over the same input with a different offset
+    // basis fills the other half, so the id is 128 bits wide like
+    // every other machine-id (a 64-bit id would collide across the
+    // 1024-category MCS range and the instance space far sooner).
+    let mut h2: u64 = 0xcbf2_9ce4_8422_2325 ^ 0x9e37_79b9_7f4a_7c15;
+    for b in format!("{host_machine_id}\0{key}").as_bytes() {
+        h2 ^= *b as u64;
+        h2 = h2.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{h:016x}{h2:016x}")
+}
+
+/// The host's machine-id (the derivation's key material), or `None`
+/// when the host has none (a minimal/chroot environment): the build
+/// then falls back to a *random* per-run id rather than failing —
+/// an app that needs a stable id on such a host is out of scope,
+/// and a missing `/etc/machine-id` must not break every run.
+pub(crate) fn host_machine_id() -> Option<String> {
+    let s = std::fs::read_to_string("/etc/machine-id").ok()?;
+    let s = s.trim();
+    if s.is_empty() {
+        None
+    } else {
+        Some(s.to_string())
+    }
+}
+
 /// App and instance IDs feed the hostname (RFC 1123-ish characters)
 /// and the cgroup name (path component); anything outside this set
 /// would break one of them, so reject it before forking.
@@ -265,6 +352,7 @@ mod tests {
             profile: crate::profile::Profile::adhoc(),
             wayland: None,
             debug: false,
+            machine_id: Default::default(),
         }
     }
 

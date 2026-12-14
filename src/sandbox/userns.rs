@@ -693,6 +693,7 @@ pub(crate) mod tests {
             vulkan: false,
             wayland: None,
             debug: false,
+            machine_id: Default::default(),
         };
         let (code, out, err) =
             run_in_child(

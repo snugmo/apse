@@ -140,6 +140,7 @@ fn main() -> Result<()> {
                 vulkan,
                 wayland,
                 debug: args.debug,
+                machine_id: args.machine_id,
             };
             let code = sandbox::run_sandboxed(&args.command, &config)?;
             info!("Sandboxed command exited with {code}");
