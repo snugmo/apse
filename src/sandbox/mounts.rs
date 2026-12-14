@@ -495,19 +495,23 @@ pub(crate) fn etc_hosts_content(hostname: &str) -> String {
     )
 }
 
-/// The generated `/etc/fonts/local.conf` (decision #60): points
+/// The generated fontconfig config (decision #60): points
 /// fontconfig at the host's user fonts, exposed at the Flatpak-style
-/// `/run/host/user-fonts` (+ `-legacy` for `~/.fonts`). Fedora's
-/// `fonts.conf` includes `conf.d` (and `local.conf` is the documented
-/// customization hook) *before* the cachedir block, so this is the
-/// clean injection point. **No cachedir entries**: the app's
-/// fontconfig cache must stay in its private `$XDG_CACHE_HOME`
-/// (automatic via the `prefix="xdg"` entry in the stock config) —
-/// a shared writable cache would be a cross-boundary write (cache
-/// poisoning injects content into every host app that reads it).
-/// No `remap-dir` either (Flatpak's compatibility shim for apps
-/// that hardcode host font paths; apse's whitelist root has nothing
-/// to remap — `/usr/share/fonts` arrives through the `/usr` tree
+/// `/run/host/user-fonts` (+ `-legacy` for `~/.fonts`). It is
+/// written into the app's **private XDG config dir**
+/// (`$XDG_CONFIG_HOME/fontconfig/fonts.conf`) — the location the
+/// stock `conf.d/50-user.conf` includes via `prefix="xdg"` — so
+/// there is no `/etc` interaction at all (the previous
+/// `/etc/fonts/local.conf` bind needed a target in the host's
+/// root-owned `/etc`, which the user-uid build cannot create on
+/// stock Fedora). **No cachedir entries**: the app's fontconfig
+/// cache must stay in its private `$XDG_CACHE_HOME` (automatic via
+/// the `prefix="xdg"` entry in the stock config) — a shared
+/// writable cache would be a cross-boundary write (cache poisoning
+/// injects content into every host app that reads it). No
+/// `remap-dir` either (Flatpak's compatibility shim for apps that
+/// hardcode host font paths; apse's whitelist root has nothing to
+/// remap — `/usr/share/fonts` arrives through the `/usr` tree
 /// bind).
 pub(crate) fn fonts_local_conf() -> String {
     String::from(
@@ -566,12 +570,7 @@ fn write_etc_file(path: &str, content: &str) -> Result<()> {
     }
 }
 
-fn write_etc_files(
-    base: &str,
-    hostname: &str,
-    machine_id: Option<&str>,
-    fonts: bool,
-) -> Result<()> {
+fn write_etc_files(base: &str, hostname: &str, machine_id: Option<&str>) -> Result<()> {
     let etc = format!("{base}/etc");
     std::fs::create_dir_all(&etc).with_context(|| format!("creating {etc}"))?;
     write_etc_file(&format!("{etc}/hosts"), &etc_hosts_content(hostname))?;
@@ -584,21 +583,42 @@ fn write_etc_files(
     if let Some(id) = machine_id {
         write_etc_file(&format!("{etc}/machine-id"), id)?;
     }
-    // Decision #60: the fontconfig hook pointing at the user-fonts
-    // overlay. Written host-side (the runtime dir's `etc/` tree,
-    // carried into the sandbox by the step-4 bind and bound over
-    // the new root's `/etc/fonts/local.conf` by `bind_etc`).
-    if fonts {
-        write_etc_file(&format!("{etc}/local.conf"), &fonts_local_conf())?;
-    }
-    for f in ["hosts", "hostname", "machine-id", "local.conf"] {
+    for f in ["hosts", "hostname", "machine-id"] {
         let p = format!("{etc}/{f}");
         if !Path::new(&p).exists() {
-            continue; // the Host mode generates no machine-id; fonts=false writes no local.conf
+            continue; // the Host mode generates no machine-id
         }
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644))
             .with_context(|| format!("setting the mode of {p}"))?;
     }
+    Ok(())
+}
+
+/// The generated fontconfig config for the user-fonts overlay
+/// (decision #60): written into the app's **private XDG config
+/// dir** (`$XDG_CONFIG_HOME/fontconfig/fonts.conf`), the location
+/// the stock `conf.d/50-user.conf` includes via `prefix="xdg"` —
+/// no `/etc` interaction at all. The previous `/etc/fonts/
+/// local.conf` bind needed a target in the host's root-owned
+/// `/etc`, which the user-uid build cannot create on stock
+/// Fedora; the XDG config dir is the app's own (the private state
+/// tree's `config/` subdir, bound over `$XDG_CONFIG_HOME` in step
+/// 5), so the file lands where the app reads it with no bind of
+/// its own and no file-level Landlock grant (the home/config
+/// grants already cover it). No-op when `fonts` is off.
+pub(crate) fn write_fontconfig_hook(cfg: &SandboxConfig) -> Result<()> {
+    if !cfg.profile.fonts {
+        return Ok(());
+    }
+    let state_root = app_state_dir(cfg)?;
+    let dir = format!("{state_root}/config/fontconfig");
+    std::fs::create_dir_all(&dir).with_context(|| format!("creating {dir}"))?;
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+        .with_context(|| format!("setting the mode of {dir}"))?;
+    let path = format!("{dir}/fonts.conf");
+    write_etc_file(&path, &fonts_local_conf())?;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))
+        .with_context(|| format!("setting the mode of {path}"))?;
     Ok(())
 }
 
@@ -692,13 +712,7 @@ pub(crate) fn build_rootfs(cfg: &SandboxConfig) -> Result<()> {
     //    where the tree lands. The machine-id bind only happens
     //    when a derived id was generated (the `Host` mode leaves
     //    the host's file in place).
-    bind_etc(
-        &root,
-        &scratch,
-        machine_id.is_some(),
-        cfg.profile.fonts,
-        &cfg.fonts_hook_bound,
-    )?;
+    bind_etc(&root, &scratch, machine_id.is_some())?;
     // Decision #60: the user-fonts overlay — the host's
     // `~/.local/share/fonts` (+ `~/.fonts`) as a **write-immune
     // overlay** at `/run/host/user-fonts` (+ `-legacy`): the
@@ -822,7 +836,7 @@ fn scratch_and_carry(
     // mounted in step 4), so the `host_runtime` path resolves to
     // the real per-instance dir.
     let hostname = namespaces::hostname_for(&cfg.app_id, &cfg.instance_id);
-    write_etc_files(host_runtime, &hostname, machine_id, cfg.profile.fonts)
+    write_etc_files(host_runtime, &hostname, machine_id)
         .context("generating the per-instance /etc files")?;
     // The per-app state tree (decision #43), carried the same way:
     // its host path sits under the real home (the default
@@ -1187,13 +1201,7 @@ fn bind_home_xdg(root: &str, scratch: &str, home: &str) -> Result<()> {
     Ok(())
 }
 
-fn bind_etc(
-    root: &str,
-    scratch: &str,
-    machine_id: bool,
-    fonts: bool,
-    hook_bound: &std::sync::atomic::AtomicBool,
-) -> Result<()> {
+fn bind_etc(root: &str, scratch: &str, machine_id: bool) -> Result<()> {
     // 6a) The per-instance /etc files (task 8.10): the generated
     // `hosts`/`hostname` (written to the runtime dir in step 1,
     // carried into the scratch) are bound over the `/etc` tree of
@@ -1233,12 +1241,6 @@ fn bind_etc(
     if machine_id {
         files.push("machine-id");
     }
-    // `local.conf` is NOT in this list: it is a *subdir* file
-    // (`/etc/fonts/local.conf`), bound by the dedicated block below
-    // (which creates the target first). The top-level loop here
-    // requires the target to exist in the new root's /etc — and
-    // Fedora's fontconfig ships no top-level `local.conf`, so
-    // listing it here would bail before the subdir bind runs.
     for f in files {
         let tgt = format!("{root}/etc/{f}");
         if !Path::new(&tgt).exists() {
@@ -1250,50 +1252,6 @@ fn bind_etc(
         let src = format!("{scratch}/runtime/etc/{f}");
         mount(&canon(&src), &canon(&tgt), "none", libc::MS_BIND, "")
             .with_context(|| format!("binding {tgt}"))?;
-    }
-    // Decision #60: the fontconfig hook. The bind target is
-    // `/etc/fonts/local.conf` — the documented customization hook
-    // Fedora's `conf.d/51-local.conf` includes (relative to
-    // /etc/fonts). The target is created here: the new root's /etc
-    // is a bind of the **host's** /etc (root-owned, and the build
-    // runs as the user's uid — writing into it is EACCES, which is
-    // exactly the field failure this replaced: creating the target
-    // in the host tree). The single-file bind covers whatever the
-    // host has there (a local customization is respected — the
-    // generated file wins for the sandbox, the host's own file is
-    // untouched on the host).
-    if fonts {
-        let tgt = format!("{root}/etc/fonts/local.conf");
-        if !Path::new(&tgt).exists() {
-            // The /etc/fonts dir exists (it is the host's, bound in
-            // step 3); only the file may be missing (Fedora ships no
-            // local.conf by default). Creating it in the *host* tree
-            // would be EACCES (root-owned) — so when the target is
-            // missing, the bind is **skipped** and fontconfig falls
-            // back to its defaults (the user fonts are still exposed
-            // through the overlay; only the hook is lost). This is
-            // the degraded path, logged, never a hard error.
-            match std::fs::File::create(&tgt) {
-                Ok(_) => {}
-                Err(e) => {
-                    log::warn!(
-                        "fonts: cannot create the fontconfig hook target {tgt} ({e}); \
-                         the sandbox runs without the generated hook (the user-fonts \
-                         overlay is still mounted)"
-                    );
-                    return Ok(());
-                }
-            }
-        }
-        let src = format!("{scratch}/runtime/etc/local.conf");
-        mount(&canon(&src), &canon(&tgt), "none", libc::MS_BIND, "")
-            .with_context(|| format!("binding {tgt}"))?;
-        // The bind happened: the capability set (policy.rs) must
-        // grant the hook — but only now that the path exists (a
-        // grant on a missing path is a hard error). B re-runs
-        // `policy::capability_set` *after* this build, so the flag
-        // is visible there.
-        hook_bound.store(true, std::sync::atomic::Ordering::Relaxed);
     }
     Ok(())
 }
@@ -1473,7 +1431,6 @@ mod tests {
             debug: false,
             machine_id: Default::default(),
             keyring: false,
-            fonts_hook_bound: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -1482,9 +1439,8 @@ mod tests {
             .lock()
             .unwrap_or_else(|e| panic!("SANDBOX_LOCK poisoned: {e}"));
         let command: Vec<OsString> = command.iter().map(OsString::from).collect();
-        let config = config.clone();
         run_in_child(
-            move |o: &mut ChildOut| match run_sandboxed(&command, &config) {
+            move |o: &mut ChildOut| match run_sandboxed(&command, config) {
                 Ok(code) => code,
                 Err(e) => {
                     let _ = writeln!(o.err(), "run_sandboxed: {e:#}");
@@ -1637,7 +1593,7 @@ mod tests {
             echo "WAYLAND: $(ls /run/user/$(id -u) 2>/dev/null | grep -c '^wayland' || true)"
             # Decision #60: the user-fonts overlay + the fontconfig hook.
             echo "FONTS_DIR: $(ls /run/host 2>/dev/null | paste -sd, | sed 's/,$//')"
-            echo "LOCALCONF: $(cat /etc/fonts/local.conf 2>/dev/null | tr -d '\n' | head -c 60)"
+            echo "FONTCONF: $(cat ${XDG_CONFIG_HOME:-$HOME/.config}/fontconfig/fonts.conf 2>/dev/null | tr -d '\n' | head -c 60)"
             echo "FONT_SEE: $(ls /run/host/user-fonts 2>/dev/null | wc -l)"
             echo "PID1: $(cat /proc/1/comm 2>/dev/null)"
             echo "CGROUP: $(cat /proc/self/cgroup)"
@@ -1838,8 +1794,8 @@ mod tests {
             );
         }
         assert!(
-            get("LOCALCONF").contains("<fontconfig>"),
-            "the generated fontconfig hook must be readable:\n{out}"
+            get("FONTCONF").contains("<fontconfig>"),
+            "the generated fontconfig hook must be readable in the app's config dir:\n{out}"
         );
         // The namespaced views: the app is PID 1 of a fresh pid ns
         // and sees its own cgroup as the ns root (decision #20;

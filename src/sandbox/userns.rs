@@ -695,7 +695,6 @@ pub(crate) mod tests {
             debug: false,
             machine_id: Default::default(),
             keyring: false,
-            fonts_hook_bound: std::sync::atomic::AtomicBool::new(false),
         };
         let (code, out, err) =
             run_in_child(

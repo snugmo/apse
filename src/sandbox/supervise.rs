@@ -696,7 +696,6 @@ mod tests {
             debug: false,
             machine_id: Default::default(),
             keyring: false,
-            fonts_hook_bound: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -709,9 +708,8 @@ mod tests {
             .lock()
             .unwrap_or_else(|e| panic!("SANDBOX_LOCK poisoned: {e}"));
         let command: Vec<OsString> = command.iter().map(OsString::from).collect();
-        let config = config.clone();
         run_in_child(
-            move |o: &mut ChildOut| match run_sandboxed(&command, &config) {
+            move |o: &mut ChildOut| match run_sandboxed(&command, config) {
                 Ok(code) => code,
                 Err(e) => {
                     let _ = writeln!(o.err(), "run_sandboxed: {e:#}");

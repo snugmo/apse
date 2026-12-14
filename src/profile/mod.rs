@@ -58,8 +58,8 @@ pub(crate) struct Profile {
     /// `-legacy`), as a **write-immune overlay** (the app's writes
     /// are captured in the scratch upperdir and discarded — the
     /// host's fonts dir is never touched; decision #60), plus the
-    /// generated `/etc/fonts/local.conf` that points fontconfig at
-    /// them. Default `true`: fonts are the most benign bind there
+    /// generated `$XDG_CONFIG_HOME/fontconfig/fonts.conf` that
+    /// points fontconfig at them. Default `true`: fonts are the most benign bind there
     /// is, and an app that renders text without the user's fonts
     /// looks broken. The app's fontconfig *cache* is **not**
     /// shared — it lands in the app's private `$XDG_CACHE_HOME`

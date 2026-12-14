@@ -81,26 +81,11 @@ pub(crate) fn capability_set(config: &SandboxConfig, instance_dir: &Path) -> Res
     if config.machine_id != MachineIdMode::Host {
         etc_files.push("/etc/machine-id");
     }
-    if config.profile.fonts {
-        // Decision #60: the generated fontconfig hook — granted
-        // **only when the bind actually happened**. The bind is
-        // best-effort (the target is the host's root-owned
-        // `/etc/fonts/local.conf`; when it cannot be created there,
-        // the bind is skipped — `mounts::bind_etc`), and a grant on
-        // a path that does not exist is a hard error (`allow_file`
-        // canonicalises), so the grant must follow the bind's
-        // outcome, not the profile's intent. `fonts_hook_bound` is
-        // set by the rootfs build (step 6) and read here (B re-runs
-        // this pure function *after* the build, so it sees the
-        // flag; S builds it before — the flag is only read in B's
-        // copy, where the build has run).
-        if config
-            .fonts_hook_bound
-            .load(std::sync::atomic::Ordering::Relaxed)
-        {
-            etc_files.push("/etc/fonts/local.conf");
-        }
-    }
+    // Decision #60: the fontconfig hook lives in the app's private
+    // XDG config dir (`$XDG_CONFIG_HOME/fontconfig/fonts.conf`),
+    // not `/etc` — so there is no file-level grant here; the home/
+    // config grants below cover it (the file is inside the granted
+    // config tree).
     for f in etc_files {
         caps = caps
             .allow_file(f, AccessMode::Read)
