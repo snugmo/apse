@@ -1,5 +1,5 @@
 //! The clap subcommand tree (`run`, `wayland`, `broker`, `decide`,
-//! `arm`, `dbus-proxy`, `xwayland`) and the cross-field validation
+//! `arm`, `dbus-proxy`, `xwayland`, `keyring`) and the cross-field validation
 //! clap cannot express ([`Cli::validate`]).
 //!
 //! The flag reference lives in `README.md` (The `apse` binary) and
@@ -534,7 +534,10 @@ pub(crate) struct DbusProxyArgs {
 /// the app's `DBUS_SESSION_BUS_ADDRESS` points at the bus socket, and
 /// the keyring is unlocked from a host-side passphrase source (the
 /// desktop keyring via `secret-tool`, or a `0600` file) — the
-/// passphrase never enters the sandbox.
+/// passphrase never enters the sandbox. A missing **default**
+/// passphrase file is created on first run (getrandom, 32 bytes hex,
+/// owner-only) — the sidecar provisions itself; an explicit
+/// `--passphrase-file` that does not exist stays a hard error.
 #[derive(Args, Debug)]
 pub(crate) struct KeyringArgs {
     /// Application id: part of the instance name (`<app>-<instance>`)
@@ -555,8 +558,8 @@ pub(crate) struct KeyringArgs {
     #[arg(long, value_name = "SERVICE", conflicts_with = "passphrase_file")]
     pub(crate) desktop_keyring: Option<String>,
     /// Unlock the keyring from a `0600` **file** (default: the
-    /// per-app state tree's `keyring-passphrase`). Mutually exclusive
-    /// with `--desktop-keyring`.
+    /// keyring root's `keyring-passphrase` — created on first run if
+    /// absent). Mutually exclusive with `--desktop-keyring`.
     #[arg(long, value_name = "PATH", conflicts_with = "desktop_keyring")]
     pub(crate) passphrase_file: Option<String>,
     /// The `secret-tool` binary (default `secret-tool`, on `PATH`).

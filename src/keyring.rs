@@ -25,8 +25,12 @@
 //! - **Provisioning** (the passphrase never crosses into the sandbox):
 //!   (a) the host desktop keyring via `secret-tool lookup` — works
 //!   whenever PAM auto-unlocked the login keyring; (b) a `0600` file
-//!   in the keyring root as the fallback; (c) *derivation is
-//!   rejected* — that is obfuscation, not secrecy. The sandbox can
+//!   in the keyring root as the fallback — **created on first run**
+//!   (32 random bytes, hex, atomically, owner-only) so the sidecar
+//!   provisions itself; only the *default* path is auto-created (an
+//!   explicit `--passphrase-file` that is missing stays a hard
+//!   error); (c) *derivation is rejected* — that is obfuscation, not
+//!   secrecy. The sandbox can
 //!   **use** the unlocked keyring for the run's lifetime; it cannot
 //!   extract the passphrase (the pipe's write end lives here, and the
 //!   keyring file is in a tree bound nowhere and granted nowhere).
@@ -53,6 +57,7 @@ use anyhow::{Context, Result, bail};
 use log::{debug, info, warn};
 use nix::sys::signal::{SigSet, SigmaskHow, Signal};
 use rustix::event::{PollFd, PollFlags, poll};
+use rustix::fs::OpenOptionsExt as _;
 
 /// The private bus socket's file name in the instance runtime dir
 /// (default `bus-priv.sock`).
@@ -187,6 +192,68 @@ fn default_passphrase_file(cfg: &Config) -> Result<String> {
     Ok(format!("{}/keyring-passphrase", keyring_root(cfg)?))
 }
 
+/// Generate a passphrase: 32 random bytes, hex-encoded (64 chars) —
+/// the same shape as the `openssl rand -hex 32` this replaces. 32
+/// bytes of entropy is far past what the daemon's KDF needs; the
+/// keyring is local-only behind the private bus. No fallback path:
+/// a short read from `getrandom` is a hard error (a degenerate
+/// "random" passphrase is worse than none).
+fn generate_passphrase() -> Result<String> {
+    let mut b = [0u8; 32];
+    // SAFETY: `b` is a stack array of 32 bytes; the length is exact
+    // and `buf.len()` cannot exceed what the call writes. Flags 0:
+    // the blocking default is fine for a one-shot provisioning.
+    let r = unsafe { libc::getrandom(b.as_mut_ptr().cast(), b.len(), 0) };
+    if r < 0 {
+        return Err(io::Error::last_os_error()).context("getrandom failed for the passphrase");
+    }
+    let mut s = String::with_capacity(64);
+    for x in b {
+        use std::fmt::Write as _;
+        write!(s, "{x:02x}")?;
+    }
+    Ok(s)
+}
+
+/// Create the default passphrase file if it is absent (the first-run
+/// UX: the sidecar provisions itself — no manual `openssl rand`).
+/// **Auto-create only for the default path**: an explicit
+/// `--passphrase-file <PATH>` that does not exist stays a hard error
+/// — the user named a path, respect it. Written atomically (temp file
+/// in the same dir + `rename`) at mode `0600` under the caller's tight
+/// umask, so the file is owner-only from birth and a crashed run
+/// never leaves a half-written passphrase.
+pub fn ensure_default_passphrase(cfg: &Config) -> Result<()> {
+    let path = default_passphrase_file(cfg)?;
+    if std::fs::symlink_metadata(&path).is_ok() {
+        return Ok(()); // exists (even a dangling symlink — respect it)
+    }
+    let dir = std::path::Path::new(&path)
+        .parent()
+        .context("the passphrase path has no parent dir")?;
+    // The root is created here too (the `run` path creates it before
+    // calling this; a direct caller gets it created owner-only).
+    std::fs::create_dir_all(dir).with_context(|| format!("creating the keyring dir {dir:?}"))?;
+    let secret = generate_passphrase()?;
+    let tmp = format!("{path}.tmp");
+    // create_new so a concurrent run cannot clobber a just-created
+    // file; the mode is set explicitly (not umask-dependent) before
+    // the secret is written.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)
+        .with_context(|| format!("creating the passphrase temp file {tmp}"))?;
+    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))
+        .with_context(|| "setting the passphrase file mode 0600".to_string())?;
+    std::fs::write(&tmp, format!("{secret}\n"))
+        .with_context(|| format!("writing the passphrase to {tmp}"))?;
+    std::fs::rename(&tmp, &path).with_context(|| format!("renaming {tmp} into place"))?;
+    info!("keyring: created the passphrase file {path} (first run)");
+    Ok(())
+}
+
 /// Resolve the passphrase source to the actual bytes. The passphrase
 /// is read **here, host-side** — it is written to the keyring
 /// daemon's stdin and never enters the sandbox.
@@ -202,9 +269,23 @@ fn read_passphrase(cfg: &Config) -> Result<String> {
                 .output()
                 .with_context(|| format!("running {bin} lookup {service}={attribute}"))?;
             if !out.status.success() {
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                // secret-tool exits 1 with *empty* stderr when the
+                // service matches nothing (nothing stored); a locked
+                // login keyring (or any other failure) reports on
+                // stderr. Point at the file source either way — it is
+                // the fallback by design.
+                if stderr.is_empty() {
+                    bail!(
+                        "{bin} lookup found no secret for service {service} \
+                         (nothing stored — the desktop keyring may be locked or empty); \
+                         fall back to the passphrase file source (the default file is \
+                         created on first run)"
+                    );
+                }
                 bail!(
-                    "{bin} lookup failed for {service}: {}",
-                    String::from_utf8_lossy(&out.stderr).trim()
+                    "{bin} lookup failed for {service} (the desktop keyring may be \
+                     locked; the passphrase file source is the fallback): {stderr}"
                 );
             }
             // secret-tool prints the secret + a newline; the daemon's
@@ -450,7 +531,13 @@ pub fn run(cfg: Config) -> Result<()> {
 
     // The passphrase, read host-side. A failure here is fatal *before*
     // any child is spawned: a keyring the user cannot unlock is worse
-    // than no keyring (the app would hang waiting for it).
+    // than no keyring (the app would hang waiting for it). The default
+    // file is created first if absent (the first-run UX — the sidecar
+    // provisions itself); an explicit `--passphrase-file` is not
+    // auto-created (see `ensure_default_passphrase`).
+    if matches!(cfg.passphrase, PassphraseSource::File { ref path } if path.is_empty()) {
+        ensure_default_passphrase(&cfg)?;
+    }
     let passphrase = read_passphrase(&cfg).context("resolving the keyring passphrase")?;
 
     // 1) The private bus.
@@ -582,6 +669,51 @@ mod tests {
             ..Config::new("firefox".into(), "1".into())
         };
         assert_eq!(read_passphrase(&cfg).unwrap(), "hunter2");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn generate_passphrase_is_64_hex_chars() {
+        let a = generate_passphrase().unwrap();
+        assert_eq!(a.len(), 64, "32 bytes hex-encoded");
+        assert!(a.chars().all(|c| c.is_ascii_hexdigit()), "{a}");
+        // Random: two runs differ (a degenerate constant would pass
+        // the shape check alone).
+        let b = generate_passphrase().unwrap();
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn default_passphrase_is_created_on_first_run() {
+        let dir = std::env::temp_dir().join("apse-keyring-first-run-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = Config {
+            state_dir: Some(dir.to_string_lossy().into_owned()),
+            ..Config::new("firefox".into(), "1".into())
+        };
+        let path = default_passphrase_file(&cfg).unwrap();
+        assert!(!std::path::Path::new(&path).exists());
+
+        // First run: created 0600, 64 hex chars + newline, and
+        // `read_passphrase` reads it back.
+        ensure_default_passphrase(&cfg).unwrap();
+        let meta = std::fs::symlink_metadata(&path).unwrap();
+        assert_eq!(
+            meta.permissions().mode() & 0o777,
+            0o600,
+            "the passphrase file is owner-only"
+        );
+        let s = std::fs::read_to_string(&path).unwrap();
+        let body = s.trim_end_matches('\n');
+        assert_eq!(body.len(), 64);
+        assert!(body.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_eq!(read_passphrase(&cfg).unwrap(), body);
+
+        // Second run: untouched (no re-generation, no truncation).
+        ensure_default_passphrase(&cfg).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), s);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
