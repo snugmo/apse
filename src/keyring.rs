@@ -229,7 +229,12 @@ fn bus_argv(cfg: &Config, socket: &str) -> Vec<String> {
         // its usage and exit, which reads as "printed no address".
         format!("--address=unix:path={socket}"),
         "--print-address=1".into(),
-        "--fork".into(),
+        // `--nofork`, **not** `--fork`: with `--fork` the daemon
+        // daemonises — the direct child prints the address and exits
+        // 0, the pidfd fires instantly, and the sidecar loses the
+        // daemon it is supposed to supervise. `--nofork` keeps it as
+        // our child (the session conf does not fork on its own).
+        "--nofork".into(),
         // The session conf's <pidfile> would write into the runtime
         // dir; --nopidfile keeps the instance dir to just the socket.
         "--nopidfile".into(),
@@ -308,13 +313,15 @@ fn spawn_bus(cfg: &Config, socket: &str) -> Result<(process::Child, String)> {
         .spawn()
         .with_context(|| format!("spawning the private bus {}", argv[0]))?;
 
-    // `--fork` daemonises: the address is printed by the *original*
-    // process before it forks, so reading stdout to EOF after the
-    // spawn is safe and gives exactly one line.
+    // `--print-address=1` writes one line then the daemon keeps the
+    // pipe open (it is `--nofork` — the child *is* the daemon), so
+    // read exactly one line, not to EOF (that would block forever).
     let mut addr = String::new();
     if let Some(mut out) = child.stdout.take() {
-        use std::io::Read as _;
-        out.read_to_string(&mut addr)
+        use std::io::BufRead as _;
+        let mut lines = std::io::BufReader::new(&mut out);
+        lines
+            .read_line(&mut addr)
             .context("reading the private bus address")?;
     }
     let addr = addr.trim().to_string();
@@ -551,7 +558,11 @@ mod tests {
         assert_eq!(argv[0], "dbus-daemon");
         assert!(argv.contains(&"--session".to_string()));
         assert!(argv.contains(&"--print-address=1".to_string()));
-        assert!(argv.contains(&"--fork".to_string()));
+        // `--nofork`: with `--fork` the daemon daemonises, the
+        // direct child exits 0, and the pidfd fires before the loop
+        // can supervise it.
+        assert!(argv.contains(&"--nofork".to_string()));
+        assert!(!argv.contains(&"--fork".to_string()));
         assert!(argv.contains(&"--nopidfile".to_string()));
         // `--address`, NOT `--listen` — dbus-daemon has no `--listen`
         // flag (it is a config-file directive); the wrong one makes
