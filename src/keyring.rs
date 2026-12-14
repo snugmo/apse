@@ -277,6 +277,15 @@ fn keyring_argv(cfg: &Config) -> Vec<String> {
         cfg.keyring_bin.clone(),
         "--components=secrets".into(),
         "--unlock".into(),
+        // `--foreground`, **not** the default: gnome-keyring-daemon
+        // forks by default (`fork_and_print_environment` — the initial
+        // process waits on a wakeup pipe, then exits 0), so the direct
+        // child would exit 0 instantly and the pidfd would fire before
+        // the loop can supervise the real daemon — the same
+        // daemonisation trap as `dbus-daemon --fork`, in reverse.
+        // `--foreground` keeps it as our child (and `--daemonize` is
+        // then incompatible, so it is left off).
+        "--foreground".into(),
     ]
 }
 
