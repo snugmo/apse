@@ -227,9 +227,12 @@ fn read_passphrase(cfg: &Config) -> Result<String> {
 }
 
 /// The `dbus-daemon` private-bus command line. `--session` makes it a
-/// session bus; `--print-address=1` prints the address to stdout (fd 1)
-/// so the sidecar can read it; `--fork` daemonises it (the sidecar
-/// tracks it by pidfd, not by pipe).
+/// session bus; `--address=unix:path=<sock>` is the listen address (the
+/// option is `--address`, **not** `--listen` — dbus-daemon has no
+/// `--listen` flag); `--print-address=1` prints the address to stdout
+/// (fd 1) so the sidecar can read it; `--nofork` keeps it as our child
+/// (the sidecar tracks it by pidfd — a daemonising `--fork` would exit
+/// 0 instantly and fire the pidfd before the loop can supervise it).
 fn bus_argv(cfg: &Config, socket: &str) -> Vec<String> {
     vec![
         cfg.bus_bin.clone(),
