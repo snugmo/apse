@@ -19,7 +19,8 @@ focused (or named) instance, so a paste goes through without a prompt
 (`--in`, decision #53), or releases that instance's held copy-out on
 the relay's per-instance arm socket (`--out`, the 6.5.9 copy-out
 gate); `dbus-proxy` and `xwayland` run the phase-7.2/7.3 sidecars (the
-`xdg-dbus-proxy` child, the rootless `Xwayland` satellite). **PLAN.md is
+`xdg-dbus-proxy` child, the rootless `Xwayland` satellite); `ps` lists
+the running instances (phase 11, decision #58). **PLAN.md is
 the authoritative plan and decisions log — read it before non-trivial
 changes. LESSONS.md is a short, living record of hard-won lessons — skim
 it before non-trivial changes (the full write-ups live in
@@ -29,7 +30,7 @@ it before non-trivial changes (the full write-ups live in
 ## Layout
 
 - `src/main.rs` — binary entry: logging, CLI parse, subcommand dispatch
-  (`run`/`wayland`/`broker`/`decide`/`arm`/`dbus-proxy`/`xwayland`). SIGHUP
+  (`run`/`wayland`/`broker`/`decide`/`arm`/`dbus-proxy`/`xwayland`/`ps`). SIGHUP
   semantics are mode-dependent: `run` terminates the app and exits 129
   (decision
   #33); the `wayland` modes rebuild (in-place re-exec in `--listen`
@@ -49,7 +50,9 @@ it before non-trivial changes (the full write-ups live in
   `--see`/`--talk`/`--own`/`--call`/`--broadcast`, `--proxy-bin`),
   `xwayland` (`--app-id`, `--instance-id`, `--display` (default 97),
   `--socket-name`, `--auth-name`, `--wayland-display`, `--xwayland-bin`,
-  `--rootless` (default true — there is no `--no-rootless` flag));
+  `--rootless` (default true — there is no `--no-rootless` flag),
+  `ps` (`--all` — show the stale dirs of dead runs/sidecars too; the
+  default view is running instances only);
   cross-field checks live in `validate()`
 - `src/lib.rs` — library modules used by the binary:
   - `proxy/` — the `--proxy` relay: wire parser, object bookkeeping
@@ -206,6 +209,12 @@ it before non-trivial changes (the full write-ups live in
   `env`, …; `deny_unknown_fields`; the app's home is always the
   private per-app tree — #43/#44)
 - `src/systemd.rs` — the transient session-bus scope (phase 6.1, #35)
+- `src/ps.rs` — the `ps` subcommand's listing (phase 11, decision
+  #58): one row per per-instance runtime dir under
+  `$XDG_RUNTIME_DIR/apse/`, probed with decision #40's own liveness
+  rule (accepted → live, `ECONNREFUSED` → stale, anything else →
+  `unknown`), the STATE/NAME/ROLES/MODIFIED table, and the
+  `wayland-1` / `arm-<name>.sock` / `other` role split
 - `src/testutil.rs` — shared `#[cfg(test)]` helpers (env locking,
   TmpDir, the LISTEN-FD / sandbox locks)
 - `tests/proxy_integration.rs` — three-party integration tests (fake
@@ -585,7 +594,9 @@ pending canonicalization; when editing one, update the other.)*
   8.8 (the dedicated-type exec grant — `application_exec_type`),
   8.10 (the per-instance `/etc` files), 8.11 (the whitelist rootfs —
   decision #54), 9 (the architecture quality sweep — `sidecar.rs`,
-  `protocol.rs`, the `proxy/mod.rs` split; decision #55), and the
+  `protocol.rs`, the `proxy/mod.rs` split; decision #55), 11 (instance
+  discoverability — `apse ps` + the collision-error pointer; decision
+  #58), and the
   0.2.0/0.2.1 release round (the SBOM + attestation loop, the
   version-metadata fix — LESSONS #104).
   Verification level: the full chain is verified at probe level

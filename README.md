@@ -376,9 +376,10 @@ cross-instance leak the prompt exists to close).
 
 ## The `apse` binary
 
-Seven subcommands (the relay logic lives in `src/proxy/`, the broker in
+Eight subcommands (the relay logic lives in `src/proxy/`, the broker in
 `src/broker.rs`, the wire protocol in `src/protocol.rs`, the `--focus`
-resolution in `src/focus.rs`, the sandbox in `src/sandbox/`):
+resolution in `src/focus.rs`, the instance listing in `src/ps.rs`, the
+sandbox in `src/sandbox/`):
 1. **`run`** — run a command inside the sandbox (the `S → A → B`
    pipeline above). Options: `--app-id` / `--instance-id` (default `app`
    / `1`; feed the UTS hostname (`apse-<app>-<instance>`) and the
@@ -453,6 +454,20 @@ resolution in `src/focus.rs`, the sandbox in `src/sandbox/`):
    `--wayland-display` (default the `WAYLAND_DISPLAY` environment
    variable), `--xwayland-bin` (default `Xwayland`), `--rootless`
    (default true — there is no `--no-rootless` flag).
+8. **`ps`** — list the instances on this host (like `docker ps` /
+   `flatpak ps`): one row per per-instance runtime dir under
+   `$XDG_RUNTIME_DIR/apse/`, each probed with the same liveness rule
+   the bind skeleton uses (a socket that refuses connections is
+   stale). Columns: `STATE` (`running` / `stale` / `unknown`), `NAME`
+   (the `<app>-<instance>` dir name), `ROLES` (what the live
+   listeners say the instance is — `wayland` for a `run` supervisor
+   or `--proxy` relay, `copy-out-gate` for a relay holding a
+   copy-out, `other` for a sidecar socket), and `MODIFIED` (the dir's
+   mtime, UTC). Default view shows running instances only; `--all`
+   adds the stale ones (leftover dirs of dead runs/sidecars — kept
+   because they hold the app's persistent state). A duplicate
+   `--instance-id` now fails with a pointer to `ps` and the fix
+   (`--instance-id <name>`).
 
 ## Install
 

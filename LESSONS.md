@@ -1411,3 +1411,17 @@ write-up.
     *not* the `domain`-attribute question — the app's own denials were
     four ordinary oversights; decision #57.) — *task 10.1 confined AVC
     wave, 2026-12-13.*
+
+107. **A liveness probe and a bind refusal must agree by construction
+    — `apse ps` reuses decision #40's exact rule.** The new `ps`
+    subcommand classifies each per-instance socket with the same
+    `connect(2)` probe `prepare_bind_path` uses (accepted → live,
+    `ECONNREFUSED` → stale, anything else → *unknown*, never a guess),
+    so "what `ps` says is running" is exactly "what a new `run` would
+    collide with" — no second source of truth, no drift. The same
+    discipline caught a real test bug during development: the probe
+    helper enumerated the *parent* apse dir while the tests bound their
+    sockets in the *instance* dir, and every "live" assertion failed
+    with a plausible-looking `Stale` — when a liveness test fails,
+    check *which directory* was enumerated before suspecting the probe.
+    — *task 11.1, 2026-12-14.*
