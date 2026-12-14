@@ -41,9 +41,9 @@ pub fn prepare_bind_path<P: AsRef<Path>>(path: P) -> io::Result<()> {
                 io::ErrorKind::AddrInUse,
                 format!(
                     "{path:?} is served by a live process (connect succeeded); \
-                     stop that process first (a previous apse still running, or a \
-                     name collision with a socket owned by another service, e.g. \
-                     the compositor's own wayland-1)"
+                     stop that process first, or — if this is a *duplicate run* of \
+                     the same app — give the new one its own name: \
+                     `--instance-id <name>` (see `apse ps` for what is running)"
                 ),
             )),
             Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
