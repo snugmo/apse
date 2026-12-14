@@ -59,6 +59,19 @@ pub(crate) enum Command {
     /// sidecar wrapping Xwayland; the app's DISPLAY/XAUTHORITY point
     /// at the socket and auth file in the instance runtime dir)
     Xwayland(XwaylandArgs),
+    /// List the apse instances on this host (like `docker ps` /
+    /// `flatpak ps`): one row per per-instance runtime dir under
+    /// `$XDG_RUNTIME_DIR/apse/`, probed for liveness
+    Ps(PsArgs),
+}
+
+#[derive(Args, Debug)]
+pub(crate) struct PsArgs {
+    /// Show stale instances (dirs whose sockets all refuse
+    /// connections — leftovers of dead runs/sidecars) too. Default:
+    /// running instances only.
+    #[arg(long)]
+    pub(crate) all: bool,
 }
 
 impl Cli {
@@ -157,6 +170,7 @@ impl Cli {
             Command::Run(_) => {}
             Command::DbusProxy(_) => {}
             Command::Xwayland(_) => {}
+            Command::Ps(_) => {}
         }
         Ok(())
     }

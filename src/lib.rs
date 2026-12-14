@@ -25,6 +25,7 @@ pub mod mcs;
 pub mod pdeathsig;
 pub mod protocol;
 pub mod proxy;
+pub mod ps;
 pub mod sidecar;
 pub mod sockets;
 pub mod xwayland;

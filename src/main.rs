@@ -1,6 +1,6 @@
 //! apse — the subcommand CLI: logging, CLI parse (`src/cli.rs`),
 //! and dispatch to the subcommands (`run`, `wayland`, `broker`,
-//! `decide`, `arm`, `dbus-proxy`, `xwayland`).
+//! `decide`, `arm`, `dbus-proxy`, `xwayland`, `ps`).
 //!
 //! SIGHUP is mode-dependent (PLAN.md decision #33): `run` terminates
 //! the app and exits 129 (no in-place rebuild of a live sandbox);
@@ -30,7 +30,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::cli::{
-    ArmArgs, BrokerArgs, Cli, Command, DbusProxyArgs, DecideArgs, WaylandArgs, XwaylandArgs,
+    ArmArgs, BrokerArgs, Cli, Command, DbusProxyArgs, DecideArgs, PsArgs, WaylandArgs, XwaylandArgs,
 };
 use crate::wayland::context::create_security_context;
 use crate::wayland::listener::obtain_listener;
@@ -157,6 +157,7 @@ fn main() -> Result<()> {
         Command::Arm(args) => run_arm(&args)?,
         Command::DbusProxy(args) => run_dbus_proxy(&args)?,
         Command::Xwayland(args) => run_xwayland(&args)?,
+        Command::Ps(args) => run_ps(&args)?,
     }
 
     Ok(())
@@ -473,6 +474,38 @@ fn run_proxy(args: &WaylandArgs) -> Result<()> {
         }
     }
     info!("Shutting down.");
+    Ok(())
+}
+
+/// `apse ps`: list the instances under `$XDG_RUNTIME_DIR/apse/`,
+/// probed for liveness (decision #40's rule). The table goes to
+/// stdout (a query command, like `docker ps`), not the log stream.
+fn run_ps(args: &PsArgs) -> Result<()> {
+    let xdg = runtime_dir(
+        "XDG_RUNTIME_DIR must be set: the per-instance dirs ps \
+         lists live under it",
+    )?;
+    let all_rows = apse::ps::list_instances(&xdg.join("apse"))?;
+    let stale_count = all_rows
+        .iter()
+        .filter(|r| r.state == apse::ps::State::Stale)
+        .count();
+    let rows: Vec<_> = if args.all {
+        all_rows
+    } else {
+        // Default view: running instances only. A row whose probe
+        // failed is kept — hiding it could hide a live instance.
+        all_rows
+            .into_iter()
+            .filter(|r| r.probe_failed || r.state == apse::ps::State::Running)
+            .collect()
+    };
+    print!("{}", apse::ps::render_table(&rows));
+    if !args.all && stale_count > 0 && rows.is_empty() {
+        eprintln!("(no running instances; {stale_count} stale one(s) hidden, pass --all)");
+    } else if !args.all && stale_count > 0 {
+        eprintln!("({stale_count} stale instance(s) hidden; pass --all to show them)");
+    }
     Ok(())
 }
 
