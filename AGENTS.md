@@ -615,7 +615,10 @@ pending canonicalization; when editing one, update the other.)*
   LESSONS #44) — SIGKILL S tears B down, SIGKILL A ends the run with no
   orphans via the `AppKillGuard` sweep. The satellites and the broker
   are **field-verified in confined mode** (enforcing, kernel 7.2.15 —
-  LESSONS #45-#46). Parked: 6.4 (the varlink tier, until a released
+  LESSONS #45-#46). Next: 6.6 (the segregated Secret Service — the
+  per-instance private session bus + auto-provisioned `gnome-keyring-
+  daemon`; sketched in PLAN.md, the bus-bridge half explicitly a
+  follow-up). Parked: 6.4 (the varlink tier, until a released
   systemd ships `PIDs` in `StartTransient` — re-checked 2026-11-04: v263
   is still in development; Fedora 45's 262.1 has no user-bus varlink
   socket), and the AppArmor second layer (`docs/apparmor.md`; the
