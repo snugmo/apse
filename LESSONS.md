@@ -1496,3 +1496,25 @@ write-up.
     hook needs a host-owned path, prefer the app's own XDG dirs — the
     host's `/etc` is root-owned and the user-uid build can't write it.
     — *the fontconfig field runs, 2026-12-14.*
+
+112. **A whole-tree bind of `/etc` carries the systemd-resolved
+    *symlink* — and the sandbox's fresh `/run` has no target for it.**
+    The whitelist rootfs binds the host's `/etc` tree as-is, so the
+    sandbox's `/etc/resolv.conf` is the symlink into
+    `/run/systemd/resolve/…` — but the sandbox's `/run` is a fresh
+    tmpfs, so the target is missing and `getaddrinfo` finds no
+    nameservers: every lookup fails with "Could not resolve host"
+    (decision #61, found by the Goose field run — `curl` in the sandbox
+    failed while the supervisor's only denial was the
+    `io.systemd.Resolve` socket connect, Chromium's D-Bus resolver
+    probe, which is *not* the cause — glibc's fallback then hit the
+    dangling link). The fix: read the host's effective resolv.conf
+    **host-side, before the swap** (the symlink resolves fine there),
+    copy it into the per-instance runtime dir, and single-file-bind it
+    over the new root's `/etc/resolv.conf` — **without canonicalizing
+    the target** (it dangles inside the sandbox; the kernel covers the
+    symlink dentry, and the host's own file stays untouched). General
+    shape: any tree bind that crosses into a fresh tmpfs can carry a
+    dangling symlink; the fix is to materialize the content into a
+    granted dir, like `hosts`/`hostname` already do.
+    — *the DNS field run, 2026-12-14.*

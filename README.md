@@ -167,15 +167,22 @@ assembles:
    config, cache, data, state subdirs — persistent across runs,
    disconnected from the real home and the host desktop) is bound over
    `$HOME` and the XDG locations.
-9. **Per-instance `/etc` files** (task 8.10): `hosts` and `hostname` are
-   generated into the per-instance runtime dir
+9. **Per-instance `/etc` files** (task 8.10, decision #61): `hosts`
+   and `hostname` are generated into the per-instance runtime dir
    (`$XDG_RUNTIME_DIR/apse/<app>-<instance>/etc/`) and bound over the
    new root's `/etc` tree, so the sandbox's UTS name
    (`apse-<app>-<inst>`) resolves on loopback from `files` (`127.0.0.1`)
-   — no DNS fallback or lookup timeouts. Static for the instance's
-   lifetime: an in-sandbox `hostname <new>` changes the UTS name without
-   touching these files (a known limitation); they are read-only for the
-   app (Landlock grants `Read` only; in confined mode `apse_etc_t` is
+   — no DNS fallback or lookup timeouts. `resolv.conf` is **materialized
+   too** (decision #61): on a systemd-resolved host `/etc/resolv.conf`
+   is a symlink into `/run/systemd/resolve/`, whose target is missing
+   from the sandbox's fresh `/run` — so the host's effective
+   resolv.conf content is copied host-side into the runtime dir and
+   bound over the new root's `/etc/resolv.conf` (without canonicalizing
+   the symlinked target), keeping `getaddrinfo` working. A host without
+   a `resolv.conf` skips the file. Static for the instance's lifetime:
+   an in-sandbox `hostname <new>` changes the UTS name without touching
+   these files (a known limitation); they are read-only for the app
+   (Landlock grants `Read` only; in confined mode `apse_etc_t` is
    read-only).
 10. The profile's **explicit binds** (`ro_binds` read-only, `rw_binds`
     writable): a target under the home or a carried tree lands where
