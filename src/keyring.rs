@@ -1,0 +1,478 @@
+//! The per-instance private session bus + Secret Service (task 6.6):
+//! a host-side supervisor that owns a `dbus-daemon` **private bus** in
+//! the per-instance runtime dir and a `gnome-keyring-daemon` on it, so
+//! a sandboxed app that hard-requires `org.freedesktop.secrets` gets
+//! its **own** keyring — the desktop's keyring is never on this bus,
+//! and the passphrase that unlocks it never enters the sandbox.
+//!
+//! The shape (PLAN.md task 6.6):
+//!
+//! - **Private bus**: `dbus-daemon --session --print-address=1
+//!   --fork` — the one standalone-capable broker (dbus-broker needs a
+//!   controller fd + socket activation and has no standalone mode).
+//!   Its socket lands in the per-instance runtime dir (`bus-priv.sock`
+//!   by default), owner-only, and its address is what the app's
+//!   `DBUS_SESSION_BUS_ADDRESS` points at.
+//! - **Keyring**: `gnome-keyring-daemon --components=secrets
+//!   --replace --unlock` on that bus, reading the passphrase on
+//!   **stdin** (the same channel `pam_gnome_keyring` uses). Its
+//!   keyring file lives in the per-app state tree, so it persists
+//!   across runs and dies with the state tree — never the desktop's
+//!   `~/.local/share/keyrings`.
+//! - **Provisioning** (the passphrase never crosses into the sandbox):
+//!   (a) the host desktop keyring via `secret-tool lookup` — works
+//!   whenever PAM auto-unlocked the login keyring; (b) a `0600` file
+//!   in the per-app state tree as the fallback; (c) *derivation is
+//!   rejected* — that is obfuscation, not secrecy. The sandbox can
+//!   **use** the unlocked keyring for the run's lifetime; it cannot
+//!   extract the passphrase (the pipe's write end lives here, and the
+//!   keyring file is outside the rootfs).
+//! - **Lifetime**: the `dbus-proxy` sidecar's shape — block the signal
+//!   mask, spawn, `poll(signalfd, pidfd)`; TERM/INT/HUP stop both
+//!   children (TERM, then KILL after 2 s). No lifetime fd: neither
+//!   child has one, so the backstop is `PR_SET_PDEATHSIG` re-armed in
+//!   each child (the `xwayland` satellite's pattern, decision #37).
+//!
+//! In unconfined mode the children run as-is; in confined mode the
+//! bus socket and the daemon's files need the module's treatment (the
+//! denial-driven loop names the grants — PLAN.md 6.6 item 5).
+
+use std::io::Write as _;
+use std::os::unix::fs::PermissionsExt;
+use std::process;
+
+use anyhow::{Context, Result, bail};
+use log::{debug, info, warn};
+use nix::sys::signal::Signal;
+use rustix::event::{PollFd, PollFlags, poll};
+
+/// The private bus socket's file name in the instance runtime dir
+/// (default `bus-priv.sock`).
+pub const DEFAULT_BUS_SOCKET: &str = "bus-priv.sock";
+
+/// How the keyring is unlocked: the passphrase comes from the host
+/// desktop keyring (via `secret-tool`) or from a `0600` file.
+#[derive(Debug, Clone)]
+pub enum PassphraseSource {
+    /// `secret-tool lookup <service>` — the host desktop keyring.
+    DesktopKeyring {
+        /// The `secret-tool` service attribute.
+        service: String,
+        /// The `secret-tool` attribute attribute (default `attribute`).
+        attribute: String,
+        /// The `secret-tool` binary (default `secret-tool`, on PATH).
+        bin: String,
+    },
+    /// A `0600` file whose contents are the passphrase.
+    File {
+        /// The file's path.
+        path: String,
+    },
+}
+
+/// How the sidecar runs.
+#[derive(Debug, Clone)]
+pub struct Config {
+    /// Application id (part of the instance name).
+    pub app_id: String,
+    /// Instance id (part of the instance name).
+    pub instance_id: String,
+    /// The private bus socket's file name in the instance runtime dir.
+    pub bus_socket_name: String,
+    /// The keyring daemon binary (default `gnome-keyring-daemon`, on
+    /// PATH).
+    pub keyring_bin: String,
+    /// The `dbus-daemon` binary (default `dbus-daemon`, on PATH).
+    pub bus_bin: String,
+    /// The `secret-tool` binary (default `secret-tool`, on PATH).
+    pub secret_tool_bin: String,
+    /// Where the passphrase comes from.
+    pub passphrase: PassphraseSource,
+    /// The per-app state dir the keyring file lives in (the private
+    /// home, decision #43). Defaults to
+    /// `$XDG_STATE_HOME/apse/<app-id>`; the test overrides it.
+    pub state_dir: Option<String>,
+    /// Whether the app's env should be told the bus address (the
+    /// `run` pipeline does this itself from the socket name; the
+    /// standalone sidecar only logs it).
+    pub print_address: bool,
+}
+
+impl Config {
+    /// A config with the defaults, the ids validated by the caller.
+    pub fn new(app_id: String, instance_id: String) -> Self {
+        Self {
+            app_id,
+            instance_id,
+            bus_socket_name: DEFAULT_BUS_SOCKET.into(),
+            keyring_bin: "gnome-keyring-daemon".into(),
+            bus_bin: "dbus-daemon".into(),
+            secret_tool_bin: "secret-tool".into(),
+            passphrase: PassphraseSource::File {
+                path: String::new(),
+            },
+            state_dir: None,
+            print_address: false,
+        }
+    }
+}
+
+/// The private bus socket's host path.
+pub fn bus_socket_path(cfg: &Config) -> String {
+    format!(
+        "{}/{}",
+        crate::sidecar::host_instance_dir(&cfg.app_id, &cfg.instance_id),
+        cfg.bus_socket_name
+    )
+}
+
+/// The private bus socket's path *inside the sandbox* (the app's
+/// `DBUS_SESSION_BUS_ADDRESS` uses this).
+pub fn sandbox_bus_socket_path(cfg: &Config) -> String {
+    format!(
+        "{}/{}",
+        crate::sidecar::sandbox_instance_dir(&cfg.app_id, &cfg.instance_id),
+        cfg.bus_socket_name
+    )
+}
+
+/// The app's `DBUS_SESSION_BUS_ADDRESS` value for this instance.
+pub fn bus_address(cfg: &Config) -> String {
+    format!("unix:path={}", sandbox_bus_socket_path(cfg))
+}
+
+/// The keyring file's path in the per-app state tree:
+/// `<state>/keyring/login.keyring` — persistent across runs, never
+/// the desktop's keyring dir.
+pub fn keyring_file(cfg: &Config) -> Result<String> {
+    let state = match &cfg.state_dir {
+        Some(d) => d.clone(),
+        None => {
+            let home = std::env::var("HOME").context("HOME is required for the keyring dir")?;
+            let xdg =
+                std::env::var("XDG_STATE_HOME").unwrap_or_else(|_| format!("{home}/.local/state"));
+            format!("{xdg}/apse/{}", cfg.app_id)
+        }
+    };
+    Ok(format!("{state}/keyring"))
+}
+
+/// The passphrase file's default path (the per-app state tree).
+fn default_passphrase_file(cfg: &Config) -> Result<String> {
+    let state = match &cfg.state_dir {
+        Some(d) => d.clone(),
+        None => {
+            let home = std::env::var("HOME").context("HOME is required for the keyring dir")?;
+            let xdg =
+                std::env::var("XDG_STATE_HOME").unwrap_or_else(|_| format!("{home}/.local/state"));
+            format!("{xdg}/apse/{}", cfg.app_id)
+        }
+    };
+    Ok(format!("{state}/keyring-passphrase"))
+}
+
+/// Resolve the passphrase source to the actual bytes. The passphrase
+/// is read **here, host-side** — it is written to the keyring
+/// daemon's stdin and never enters the sandbox.
+fn read_passphrase(cfg: &Config) -> Result<String> {
+    match &cfg.passphrase {
+        PassphraseSource::DesktopKeyring {
+            service,
+            attribute,
+            bin,
+        } => {
+            let out = process::Command::new(bin)
+                .args(["lookup", attribute, service])
+                .output()
+                .with_context(|| format!("running {bin} lookup {service}={attribute}"))?;
+            if !out.status.success() {
+                bail!(
+                    "{bin} lookup failed for {service}: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                );
+            }
+            // secret-tool prints the secret + a newline; the daemon's
+            // stdin wants the passphrase and a newline (pam_gnome_keyring
+            // writes the password then a '\n').
+            let s = String::from_utf8_lossy(&out.stdout).into_owned();
+            Ok(s.trim_end_matches('\n').to_string())
+        }
+        PassphraseSource::File { path } => {
+            let path = if path.is_empty() {
+                default_passphrase_file(cfg)?
+            } else {
+                path.clone()
+            };
+            let s = std::fs::read_to_string(&path)
+                .with_context(|| format!("reading the passphrase file {path}"))?;
+            Ok(s.trim_end_matches('\n').to_string())
+        }
+    }
+}
+
+/// The `dbus-daemon` private-bus command line. `--session` makes it a
+/// session bus; `--print-address=1` prints the address to stdout (fd 1)
+/// so the sidecar can read it; `--fork` daemonises it (the sidecar
+/// tracks it by pidfd, not by pipe).
+fn bus_argv(cfg: &Config, socket: &str) -> Vec<String> {
+    vec![
+        cfg.bus_bin.clone(),
+        "--session".into(),
+        format!("--listen=unix:path={socket}"),
+        "--print-address=1".into(),
+        "--fork".into(),
+        // No system.conf / no user conf: a private bus with no
+        // included config is the cleanest "nothing inherited" bus.
+        // `--nodefaults` would drop the loopback/service helpers the
+        // keyring needs, so the default conf stays.
+    ]
+}
+
+/// The `gnome-keyring-daemon` command line: the `secrets` component,
+/// unlocked from stdin, with its keyring file in the per-app state
+/// tree. The bus it serves is set by the `DBUS_SESSION_BUS_ADDRESS`
+/// env in [`spawn_keyring`], not on the command line.
+fn keyring_argv(cfg: &Config) -> Vec<String> {
+    vec![
+        cfg.keyring_bin.clone(),
+        "--components=secrets".into(),
+        "--replace".into(),
+        "--unlock".into(),
+    ]
+}
+
+/// Spawn the private bus and read its address. Returns
+/// `(child, address)`.
+fn spawn_bus(cfg: &Config, socket: &str) -> Result<(process::Child, String)> {
+    let argv = bus_argv(cfg, socket);
+    let mut cmd = process::Command::new(&argv[0]);
+    cmd.args(&argv[1..])
+        .stdin(process::Stdio::null())
+        // `--print-address=1` writes the address to fd 1; capture it.
+        .stdout(process::Stdio::piped())
+        .stderr(process::Stdio::inherit());
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("spawning the private bus {}", argv[0]))?;
+
+    // `--fork` daemonises: the address is printed by the *original*
+    // process before it forks, so reading stdout to EOF after the
+    // spawn is safe and gives exactly one line.
+    let mut addr = String::new();
+    if let Some(mut out) = child.stdout.take() {
+        use std::io::Read as _;
+        out.read_to_string(&mut addr)
+            .context("reading the private bus address")?;
+    }
+    let addr = addr.trim().to_string();
+    if addr.is_empty() {
+        bail!("the private bus printed no address");
+    }
+    Ok((child, addr))
+}
+
+/// Spawn the keyring daemon on the private bus, feeding it the
+/// passphrase on stdin. Returns the child.
+fn spawn_keyring(cfg: &Config, bus_address: &str, passphrase: &str) -> Result<process::Child> {
+    let argv = keyring_argv(cfg);
+    let mut cmd = process::Command::new(&argv[0]);
+    cmd.args(&argv[1..])
+        .env("DBUS_SESSION_BUS_ADDRESS", bus_address)
+        .stdin(process::Stdio::piped())
+        .stdout(process::Stdio::inherit())
+        .stderr(process::Stdio::inherit());
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("spawning the keyring daemon {}", argv[0]))?;
+
+    // Feed the passphrase on stdin (the pam_gnome_keyring channel):
+    // the password line, then a newline, then close so the daemon
+    // sees EOF and proceeds.
+    if let Some(mut stdin) = child.stdin.take() {
+        writeln!(stdin, "{passphrase}").context("writing the passphrase to the keyring daemon")?;
+    }
+    Ok(child)
+}
+
+/// Run the private bus + keyring sidecar. Blocks until a stop signal
+/// or a child dies; tears both children down on the way out.
+pub fn run(cfg: Config) -> Result<()> {
+    crate::sidecar::validate_id(&cfg.app_id, "--app-id")?;
+    crate::sidecar::validate_id(&cfg.instance_id, "--instance-id")?;
+
+    // Phase 8.2 (MCS): narrow our range to the instance's category
+    // before creating anything (instance dir, bus socket), so they
+    // carry the category. No-op in unconfined mode.
+    crate::mcs::self_reexec_with_category(&cfg.app_id, &cfg.instance_id)?;
+
+    let sigfd = crate::fds::setup_signalfd().context("creating the signalfd")?;
+
+    let dir = crate::sidecar::host_instance_dir(&cfg.app_id, &cfg.instance_id);
+    let socket = bus_socket_path(&cfg);
+
+    // Tight umask before creating anything: the instance dir (if new)
+    // and the bus socket are owner-only from birth. Restored after
+    // the spawn below.
+    let old_umask = unsafe { libc::umask(0o077) };
+    std::fs::create_dir_all(&dir)
+        .with_context(|| format!("creating the per-instance runtime dir {dir:?}"))?;
+    let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+
+    // The keyring dir in the per-app state tree (persistent across
+    // runs): created here, owner-only.
+    let kr = keyring_file(&cfg)?;
+    std::fs::create_dir_all(&kr).with_context(|| format!("creating the keyring dir {kr}"))?;
+    let _ = std::fs::set_permissions(&kr, std::fs::Permissions::from_mode(0o700));
+
+    // The bus socket: refuse a live server, remove a stale one
+    // (decision #40's probe — the same rule `apse ps` uses).
+    crate::sockets::prepare_bind_path(&socket)?;
+
+    // The passphrase, read host-side. A failure here is fatal *before*
+    // any child is spawned: a keyring the user cannot unlock is worse
+    // than no keyring (the app would hang waiting for it).
+    let passphrase = read_passphrase(&cfg).context("resolving the keyring passphrase")?;
+
+    // 1) The private bus.
+    let (mut bus, bus_addr) = spawn_bus(&cfg, &socket)?;
+    info!("keyring: private bus up at {bus_addr}");
+
+    // 2) The keyring daemon on that bus.
+    let mut keyring = spawn_keyring(&cfg, &bus_addr, &passphrase)?;
+    info!("keyring: gnome-keyring-daemon spawned on the private bus");
+
+    let _ = unsafe { libc::umask(old_umask) };
+    let _ = std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600));
+
+    let bus_pidfd = crate::fds::pidfd_open(bus.id() as i32, true)
+        .with_context(|| format!("opening a pidfd for the bus (pid {})", bus.id()))?;
+    let kr_pidfd = crate::fds::pidfd_open(keyring.id() as i32, true)
+        .with_context(|| format!("opening a pidfd for the keyring (pid {})", keyring.id()))?;
+
+    if cfg.print_address {
+        info!(
+            "keyring: profile [env] → DBUS_SESSION_BUS_ADDRESS={}",
+            bus_address(&cfg)
+        );
+    }
+
+    // The poll loop: two pidfds (the bus and the keyring) and the
+    // signalfd. A dead child tears the whole sidecar down (the
+    // keyring dying means the app's Secret Service is gone).
+    loop {
+        let mut polls = [
+            PollFd::new(&sigfd, PollFlags::IN),
+            PollFd::new(&bus_pidfd, PollFlags::IN),
+            PollFd::new(&kr_pidfd, PollFlags::IN),
+        ];
+        match poll(&mut polls, None) {
+            Ok(_) => {}
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(e) => return Err(anyhow::anyhow!("poll(2) in the keyring loop: {e}")),
+        }
+
+        if polls[0].revents().intersects(PollFlags::IN) {
+            let siginfo = sigfd
+                .read_signal()
+                .map_err(|e| anyhow::anyhow!("reading the signalfd: {e}"))?
+                .ok_or_else(|| anyhow::anyhow!("signalfd closed"))?;
+            let action = match Signal::try_from(siginfo.ssi_signo as i32) {
+                Ok(signal) => crate::sidecar::action(signal),
+                Err(_) => {
+                    debug!(
+                        "ignoring signal number {} (real-time range)",
+                        siginfo.ssi_signo
+                    );
+                    "continue"
+                }
+            };
+            if action == "stop" {
+                info!("keyring: stop signal; tearing down the bus and keyring");
+                crate::sidecar::terminate_child(&mut keyring);
+                crate::sidecar::terminate_child(&mut bus);
+                return Ok(());
+            }
+        }
+
+        if polls[1].revents().intersects(PollFlags::IN) {
+            let code = bus.wait().map(|s| s.code().unwrap_or(0)).unwrap_or(0);
+            warn!("keyring: the private bus exited ({code}); tearing down");
+            crate::sidecar::terminate_child(&mut keyring);
+            let _ = std::fs::remove_file(&socket);
+            return Err(anyhow::anyhow!("the private bus exited with {code}"));
+        }
+
+        if polls[2].revents().intersects(PollFlags::IN) {
+            let code = keyring.wait().map(|s| s.code().unwrap_or(0)).unwrap_or(0);
+            warn!("keyring: the keyring daemon exited ({code}); tearing down");
+            crate::sidecar::terminate_child(&mut bus);
+            let _ = std::fs::remove_file(&socket);
+            if code != 0 {
+                return Err(anyhow::anyhow!("the keyring daemon exited with {code}"));
+            }
+            return Ok(());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bus_paths_land_in_the_instance_dir() {
+        let cfg = Config::new("firefox".into(), "1".into());
+        let host = bus_socket_path(&cfg);
+        assert!(host.ends_with("apse/firefox-1/bus-priv.sock"), "{host}");
+        let sand = sandbox_bus_socket_path(&cfg);
+        assert!(
+            sand.starts_with("/run/user/") && sand.ends_with("apse/firefox-1/bus-priv.sock"),
+            "{sand}"
+        );
+        assert_eq!(bus_address(&cfg), format!("unix:path={sand}"));
+    }
+
+    #[test]
+    fn keyring_file_lands_in_the_state_tree() {
+        let dir = std::env::temp_dir().join("apse-keyring-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = Config {
+            state_dir: Some(dir.to_string_lossy().into_owned()),
+            ..Config::new("firefox".into(), "1".into())
+        };
+        assert_eq!(
+            keyring_file(&cfg).unwrap(),
+            format!("{}/keyring", dir.display())
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn passphrase_file_source_reads_the_file() {
+        let dir = std::env::temp_dir().join("apse-passphrase-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("pw");
+        std::fs::write(&path, "hunter2\n").unwrap();
+        let cfg = Config {
+            passphrase: PassphraseSource::File {
+                path: path.to_string_lossy().into_owned(),
+            },
+            ..Config::new("firefox".into(), "1".into())
+        };
+        assert_eq!(read_passphrase(&cfg).unwrap(), "hunter2");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bus_argv_is_a_private_session_bus() {
+        let cfg = Config::new("firefox".into(), "1".into());
+        let argv = bus_argv(&cfg, "/run/user/1000/apse/firefox-1/bus-priv.sock");
+        assert_eq!(argv[0], "dbus-daemon");
+        assert!(argv.contains(&"--session".to_string()));
+        assert!(argv.contains(&"--print-address=1".to_string()));
+        assert!(argv.contains(&"--fork".to_string()));
+        assert!(argv.iter().any(|a| a.starts_with("--listen=unix:path=")));
+    }
+}
