@@ -1221,9 +1221,12 @@ fn bind_etc(root: &str, scratch: &str, machine_id: bool, fonts: bool) -> Result<
     if machine_id {
         files.push("machine-id");
     }
-    if fonts {
-        files.push("local.conf");
-    }
+    // `local.conf` is NOT in this list: it is a *subdir* file
+    // (`/etc/fonts/local.conf`), bound by the dedicated block below
+    // (which creates the target first). The top-level loop here
+    // requires the target to exist in the new root's /etc — and
+    // Fedora's fontconfig ships no top-level `local.conf`, so
+    // listing it here would bail before the subdir bind runs.
     for f in files {
         let tgt = format!("{root}/etc/{f}");
         if !Path::new(&tgt).exists() {
