@@ -696,6 +696,7 @@ mod tests {
             debug: false,
             machine_id: Default::default(),
             keyring: false,
+            fonts_hook_bound: std::sync::atomic::AtomicBool::new(false),
         }
     }
 

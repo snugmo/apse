@@ -692,7 +692,13 @@ pub(crate) fn build_rootfs(cfg: &SandboxConfig) -> Result<()> {
     //    where the tree lands. The machine-id bind only happens
     //    when a derived id was generated (the `Host` mode leaves
     //    the host's file in place).
-    bind_etc(&root, &scratch, machine_id.is_some(), cfg.profile.fonts)?;
+    bind_etc(
+        &root,
+        &scratch,
+        machine_id.is_some(),
+        cfg.profile.fonts,
+        &cfg.fonts_hook_bound,
+    )?;
     // Decision #60: the user-fonts overlay — the host's
     // `~/.local/share/fonts` (+ `~/.fonts`) as a **write-immune
     // overlay** at `/run/host/user-fonts` (+ `-legacy`): the
@@ -1181,7 +1187,13 @@ fn bind_home_xdg(root: &str, scratch: &str, home: &str) -> Result<()> {
     Ok(())
 }
 
-fn bind_etc(root: &str, scratch: &str, machine_id: bool, fonts: bool) -> Result<()> {
+fn bind_etc(
+    root: &str,
+    scratch: &str,
+    machine_id: bool,
+    fonts: bool,
+    hook_bound: &std::sync::atomic::AtomicBool,
+) -> Result<()> {
     // 6a) The per-instance /etc files (task 8.10): the generated
     // `hosts`/`hostname` (written to the runtime dir in step 1,
     // carried into the scratch) are bound over the `/etc` tree of
@@ -1276,6 +1288,12 @@ fn bind_etc(root: &str, scratch: &str, machine_id: bool, fonts: bool) -> Result<
         let src = format!("{scratch}/runtime/etc/local.conf");
         mount(&canon(&src), &canon(&tgt), "none", libc::MS_BIND, "")
             .with_context(|| format!("binding {tgt}"))?;
+        // The bind happened: the capability set (policy.rs) must
+        // grant the hook — but only now that the path exists (a
+        // grant on a missing path is a hard error). B re-runs
+        // `policy::capability_set` *after* this build, so the flag
+        // is visible there.
+        hook_bound.store(true, std::sync::atomic::Ordering::Relaxed);
     }
     Ok(())
 }
@@ -1455,6 +1473,7 @@ mod tests {
             debug: false,
             machine_id: Default::default(),
             keyring: false,
+            fonts_hook_bound: std::sync::atomic::AtomicBool::new(false),
         }
     }
 

@@ -82,12 +82,24 @@ pub(crate) fn capability_set(config: &SandboxConfig, instance_dir: &Path) -> Res
         etc_files.push("/etc/machine-id");
     }
     if config.profile.fonts {
-        // Decision #60: the generated fontconfig hook. The bind
-        // target is `/etc/fonts/local.conf` — a single-file bind,
-        // so the /etc grant does not reach it (file-level grant
-        // needed). The *source* is the per-instance runtime dir's
-        // `etc/local.conf` (the task-8.10 carry).
-        etc_files.push("/etc/fonts/local.conf");
+        // Decision #60: the generated fontconfig hook — granted
+        // **only when the bind actually happened**. The bind is
+        // best-effort (the target is the host's root-owned
+        // `/etc/fonts/local.conf`; when it cannot be created there,
+        // the bind is skipped — `mounts::bind_etc`), and a grant on
+        // a path that does not exist is a hard error (`allow_file`
+        // canonicalises), so the grant must follow the bind's
+        // outcome, not the profile's intent. `fonts_hook_bound` is
+        // set by the rootfs build (step 6) and read here (B re-runs
+        // this pure function *after* the build, so it sees the
+        // flag; S builds it before — the flag is only read in B's
+        // copy, where the build has run).
+        if config
+            .fonts_hook_bound
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            etc_files.push("/etc/fonts/local.conf");
+        }
     }
     for f in etc_files {
         caps = caps

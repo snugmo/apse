@@ -50,7 +50,7 @@ pub struct WaylandSpec {
 }
 
 /// The per-instance identity and mode of a sandboxed run (PLAN §5).
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub(crate) struct SandboxConfig {
     /// Application ID: part of the hostname (`apse-<app>-<inst>`)
     /// and of the per-instance cgroup name.
@@ -97,6 +97,44 @@ pub(crate) struct SandboxConfig {
     /// the desktop's. The socket is bound by the `keyring` sidecar
     /// (`apse keyring`); when it is absent the env is left alone.
     pub keyring: bool,
+    /// Whether the rootfs build actually bound the fontconfig hook
+    /// (decision #60). The bind is best-effort — the target is the
+    /// host's root-owned `/etc/fonts/local.conf`, and when it
+    /// cannot be created there the bind is skipped. The capability
+    /// set (policy.rs) grants the hook **only when this is set**:
+    /// a grant on a path that does not exist is a hard error
+    /// (`allow_file` canonicalises), so the grant must follow the
+    /// bind's outcome, not the profile's intent. Set by
+    /// `mounts::bind_etc` (step 6) before B re-runs
+    /// `policy::capability_set` (B builds its caps *after* the
+    /// rootfs build — the flag is visible there).
+    pub fonts_hook_bound: std::sync::atomic::AtomicBool,
+}
+
+impl Clone for SandboxConfig {
+    fn clone(&self) -> Self {
+        Self {
+            app_id: self.app_id.clone(),
+            instance_id: self.instance_id.clone(),
+            network: self.network,
+            profile: self.profile.clone(),
+            gpu: self.gpu,
+            vulkan: self.vulkan,
+            wayland: self.wayland.clone(),
+            debug: self.debug,
+            machine_id: self.machine_id,
+            keyring: self.keyring,
+            // The flag is run-scoped state (set by the rootfs
+            // build, read by the capability set); a clone of the
+            // config carries its current value — the clones in the
+            // test harnesses run *before* the build, so they see
+            // the initial `false`, which is correct for them.
+            fonts_hook_bound: std::sync::atomic::AtomicBool::new(
+                self.fonts_hook_bound
+                    .load(std::sync::atomic::Ordering::Relaxed),
+            ),
+        }
+    }
 }
 
 /// How the sandbox's `/etc/machine-id` is provisioned (task 8.12).
@@ -1957,6 +1995,7 @@ mod tests {
             debug: false,
             machine_id: Default::default(),
             keyring: false,
+            fonts_hook_bound: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -2141,6 +2180,7 @@ print('CONNECT-OK')";
                             debug: false,
                             machine_id: Default::default(),
                             keyring: false,
+                            fonts_hook_bound: std::sync::atomic::AtomicBool::new(false),
                         })
                     ),
                 );
@@ -2152,6 +2192,7 @@ print('CONNECT-OK')";
             debug: false,
             machine_id: Default::default(),
             keyring: false,
+            fonts_hook_bound: std::sync::atomic::AtomicBool::new(false),
         };
         let host_marker = format!("{}/ready", mounts::instance_runtime_dir(&config));
         let _ = std::fs::remove_dir_all(mounts::instance_runtime_dir(&config));
@@ -2232,6 +2273,7 @@ print('CONNECT-OK')";
             debug: false,
             machine_id: Default::default(),
             keyring: false,
+            fonts_hook_bound: std::sync::atomic::AtomicBool::new(false),
         };
         assert!(
             !std::path::Path::new(&mounts::instance_runtime_dir(&config)).exists(),
@@ -2281,6 +2323,7 @@ print('CONNECT-OK')";
             debug: false,
             machine_id: Default::default(),
             keyring: false,
+            fonts_hook_bound: std::sync::atomic::AtomicBool::new(false),
         };
         let command = vec![OsString::from("/bin/true")];
         let sock_str = sock_path.to_string_lossy().into_owned();
