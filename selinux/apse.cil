@@ -419,6 +419,15 @@
 ; mirrors use the same pair). The bind's target-side check is the
 ; machine_id_etc_t getattr/mounton grant above.
 (typetransition apse_t user_tmp_t file "machine-id" apse_etc_t)
+; DNS: the materialized resolv.conf joins the same set — the host's
+; effective /etc/resolv.conf copied host-side (a systemd-resolved
+; host's /etc/resolv.conf is a symlink into /run, which the sandbox's
+; fresh /run lacks, so the copy is what makes getaddrinfo work) and
+; bound over the new root's /etc/resolv.conf. Same named filetrans:
+; the inode is born `apse_etc_t` (read-only for the app — it must not
+; rewrite its own DNS config). No new grant: the app's read of the
+; bound file goes through the existing apse_app_t → apse_etc_t rules.
+(typetransition apse_t user_tmp_t file "resolv.conf" apse_etc_t)
 ; decision #47: the X socket's home (the `xwayland` satellite
 ; creates the `x/` subdir in the instance dir; see the
 ; `apse_xsocket_t` type comment). Same five-field named

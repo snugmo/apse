@@ -81,6 +81,18 @@ pub(crate) fn capability_set(config: &SandboxConfig, instance_dir: &Path) -> Res
     if config.machine_id != MachineIdMode::Host {
         etc_files.push("/etc/machine-id");
     }
+    // DNS: the materialized `/etc/resolv.conf` (the host's effective
+    // config, bound over the new root's — a dangling symlink on a
+    // systemd-resolved host) is a single-file bind, so like the other
+    // /etc files the `/etc` tree grant does not reach it; it needs its
+    // own Read grant. `exists()` is false for a dangling symlink, so
+    // this is granted exactly when the host had a resolv.conf to copy
+    // (S: the host's file/symlink-target exists; B: the bound real
+    // file exists) — matching the bind's own condition, so the grant
+    // never lands on a missing path (`allow_file` would hard-error).
+    if Path::new("/etc/resolv.conf").exists() {
+        etc_files.push("/etc/resolv.conf");
+    }
     // Decision #60: the fontconfig hook lives in the app's private
     // XDG config dir (`$XDG_CONFIG_HOME/fontconfig/fonts.conf`),
     // not `/etc` — so there is no file-level grant here; the home/

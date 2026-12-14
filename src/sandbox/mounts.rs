@@ -583,15 +583,61 @@ fn write_etc_files(base: &str, hostname: &str, machine_id: Option<&str>) -> Resu
     if let Some(id) = machine_id {
         write_etc_file(&format!("{etc}/machine-id"), id)?;
     }
-    for f in ["hosts", "hostname", "machine-id"] {
+    // DNS: materialize the host's **effective** `/etc/resolv.conf`
+    // as a real file, bound over the new root's `/etc/resolv.conf`
+    // by `bind_etc`. On a systemd-resolved host `/etc/resolv.conf`
+    // is a symlink to `/run/systemd/resolve/stub-resolv.conf`; the
+    // `/etc` tree bind carries that symlink as-is, but the sandbox's
+    // `/run` is a fresh tmpfs, so the target is missing and
+    // `getaddrinfo` finds no nameservers — every hostname lookup
+    // fails (the field case: an Electron app could not reach its LLM
+    // API). Reading the host's file **here** (host-side, before the
+    // swap) follows the symlink to the stub, which exists on the
+    // host, and copies its content into the runtime dir. The stub's
+    // `nameserver 127.0.0.53` keeps working under the default shared
+    // netns (the sandbox shares the host's loopback, so it reaches
+    // the host's resolved stub); under `--network=none` DNS is
+    // expected to be unavailable anyway. A host without a
+    // `resolv.conf` is skipped (the app has no DNS config to copy).
+    if let Some(content) = host_resolv_conf() {
+        write_etc_file(&format!("{etc}/resolv.conf"), &content)?;
+    }
+    for f in ["hosts", "hostname", "machine-id", "resolv.conf"] {
         let p = format!("{etc}/{f}");
         if !Path::new(&p).exists() {
-            continue; // the Host mode generates no machine-id
+            continue; // the Host mode generates no machine-id; no resolv.conf to copy
         }
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644))
             .with_context(|| format!("setting the mode of {p}"))?;
     }
     Ok(())
+}
+
+/// The host's effective `/etc/resolv.conf` content, read
+/// **host-side** (before the rootfs swap), or `None` when there is
+/// nothing to copy. Follows the symlink a systemd-resolved host
+/// keeps (`/etc/resolv.conf -> ../run/systemd/resolve/stub-resolv.conf`)
+/// to the stub file — which exists on the host (only the sandbox's
+/// fresh `/run` lacks it) — and returns its content. A plain-file
+/// host returns the file as-is; an absent file returns `None`.
+fn host_resolv_conf() -> Option<String> {
+    let path = "/etc/resolv.conf";
+    // `canonicalize` follows the symlink (and fails on a dangling
+    // one — but on the host the stub target exists, so this only
+    // fails for a genuinely broken link, which we treat as "no
+    // config"). For a plain file it is the file itself.
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| Path::new(path).to_path_buf());
+    match std::fs::read_to_string(&resolved) {
+        Ok(s) => Some(s),
+        Err(e) => {
+            log::warn!(
+                "reading the host's {path} ({resolved:?}) failed ({e}); \
+                 the sandbox keeps the /etc tree's version (which may be a \
+                 dangling symlink on a systemd-resolved host)"
+            );
+            None
+        }
+    }
 }
 
 /// The generated fontconfig config for the user-fonts overlay
@@ -1253,6 +1299,25 @@ fn bind_etc(root: &str, scratch: &str, machine_id: bool) -> Result<()> {
         mount(&canon(&src), &canon(&tgt), "none", libc::MS_BIND, "")
             .with_context(|| format!("binding {tgt}"))?;
     }
+    // DNS: the materialized `/etc/resolv.conf` (written host-side by
+    // `write_etc_files`, only when the host had one to copy). The
+    // bind target is special: on a systemd-resolved host the new
+    // root's `/etc/resolv.conf` is a **dangling symlink** (the `/etc`
+    // tree bind carried the host's symlink, but the fresh `/run`
+    // lacks its target). `canonicalize` fails on a dangling symlink,
+    // so the target is bound **without** canonicalizing — the kernel
+    // follows the symlink for the mount target and covers it (the
+    // host's own `/etc/resolv.conf` is untouched: the mount lives at
+    // the new-root path, not the host's). A host with a plain-file
+    // `resolv.conf` is covered the same way (a no-op re-bind of the
+    // same content). Skipped when the host had no resolv.conf (no
+    // source file was generated).
+    let resolv_src = format!("{scratch}/runtime/etc/resolv.conf");
+    if Path::new(&resolv_src).exists() {
+        let tgt = format!("{root}/etc/resolv.conf");
+        mount(&canon(&resolv_src), &tgt, "none", libc::MS_BIND, "")
+            .with_context(|| format!("binding {tgt} (the DNS config)"))?;
+    }
     Ok(())
 }
 
@@ -1595,6 +1660,10 @@ mod tests {
             echo "FONTS_DIR: $(ls /run/host 2>/dev/null | paste -sd, | sed 's/,$//')"
             echo "FONTCONF: $(cat ${XDG_CONFIG_HOME:-$HOME/.config}/fontconfig/fonts.conf 2>/dev/null | tr -d '\n' | head -c 60)"
             echo "FONT_SEE: $(ls /run/host/user-fonts 2>/dev/null | wc -l)"
+            # DNS: the materialized resolv.conf must be a real file in
+            # the sandbox (never a dangling symlink into the fresh /run).
+            echo "RESOLV_TYPE: $( [ -L /etc/resolv.conf ] && echo symlink || echo file )"
+            echo "RESOLV_HEAD: $(head -c 40 /etc/resolv.conf 2>/dev/null | tr '\n' ' ')"
             echo "PID1: $(cat /proc/1/comm 2>/dev/null)"
             echo "CGROUP: $(cat /proc/self/cgroup)"
             echo "UID: $(id -u)"
@@ -1797,6 +1866,23 @@ mod tests {
             get("FONTCONF").contains("<fontconfig>"),
             "the generated fontconfig hook must be readable in the app's config dir:\n{out}"
         );
+        // DNS: the sandbox's /etc/resolv.conf must be a real file
+        // carrying the host's effective config — never a dangling
+        // symlink into the fresh /run (which would break getaddrinfo
+        // on a systemd-resolved host). The host here has a resolv.conf
+        // (this test box does); a host without one is the skip case,
+        // so the assertion is conditional on the host having one.
+        if Path::new("/etc/resolv.conf").exists() {
+            assert_eq!(
+                get("RESOLV_TYPE"),
+                "file",
+                "the sandbox's /etc/resolv.conf must be a real file, not a symlink:\n{out}"
+            );
+            assert!(
+                !get("RESOLV_HEAD").is_empty(),
+                "the sandbox's /etc/resolv.conf must carry the host's config:\n{out}"
+            );
+        }
         // The namespaced views: the app is PID 1 of a fresh pid ns
         // and sees its own cgroup as the ns root (decision #20;
         // 7.2 renders the ns root as "/").
