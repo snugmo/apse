@@ -14,19 +14,22 @@
 //!   by default), owner-only, and its address is what the app's
 //!   `DBUS_SESSION_BUS_ADDRESS` points at.
 //! - **Keyring**: `gnome-keyring-daemon --components=secrets
-//!   --replace --unlock` on that bus, reading the passphrase on
-//!   **stdin** (the same channel `pam_gnome_keyring` uses). Its
-//!   keyring file lives in the per-app state tree, so it persists
-//!   across runs and dies with the state tree — never the desktop's
-//!   `~/.local/share/keyrings`.
+//!   --unlock` on that bus, reading the passphrase on **stdin** (the
+//!   same channel `pam_gnome_keyring` uses). Its keyring file lives
+//!   in a dedicated host-side tree — `$XDG_DATA_HOME/apse-keyring/
+//!   <app-id>` — **deliberately not the per-app state tree**: that
+//!   tree's subdirs are bound over the sandbox's home and XDG dirs
+//!   (decision #43), and a keyring file parked inside a tree the
+//!   sandbox can reach would defeat the "use but cannot extract"
+//!   boundary. Never the desktop's `~/.local/share/keyrings` either.
 //! - **Provisioning** (the passphrase never crosses into the sandbox):
 //!   (a) the host desktop keyring via `secret-tool lookup` — works
 //!   whenever PAM auto-unlocked the login keyring; (b) a `0600` file
-//!   in the per-app state tree as the fallback; (c) *derivation is
+//!   in the keyring root as the fallback; (c) *derivation is
 //!   rejected* — that is obfuscation, not secrecy. The sandbox can
 //!   **use** the unlocked keyring for the run's lifetime; it cannot
 //!   extract the passphrase (the pipe's write end lives here, and the
-//!   keyring file is outside the rootfs).
+//!   keyring file is in a tree bound nowhere and granted nowhere).
 //! - **Lifetime**: the `dbus-proxy` sidecar's shape — block the signal
 //!   mask, spawn, `poll(signalfd, pidfd)`; TERM/INT/HUP stop both
 //!   children (TERM, then KILL after 2 s). No lifetime fd (neither
@@ -93,9 +96,10 @@ pub struct Config {
     pub secret_tool_bin: String,
     /// Where the passphrase comes from.
     pub passphrase: PassphraseSource,
-    /// The per-app state dir the keyring file lives in (the private
-    /// home, decision #43). Defaults to
-    /// `$XDG_STATE_HOME/apse/<app-id>`; the test overrides it.
+    /// The keyring root the keyring file lives in. Defaults to
+    /// `$XDG_DATA_HOME/apse-keyring/<app-id>` — a dedicated tree,
+    /// **not** the per-app state tree (whose subdirs the sandbox
+    /// binds); the test overrides it.
     pub state_dir: Option<String>,
     /// Whether the app's env should be told the bus address (the
     /// `run` pipeline does this itself from the socket name; the
@@ -146,36 +150,41 @@ pub fn bus_address(cfg: &Config) -> String {
     format!("unix:path={}", sandbox_bus_socket_path(cfg))
 }
 
-/// The keyring file's path in the per-app state tree:
-/// The per-app state tree: `$XDG_STATE_HOME/apse/<app-id>` (or
-/// `cfg.state_dir` when set). The keyring dir and the default
-/// passphrase file live under it.
-fn state_tree(cfg: &Config) -> Result<String> {
-    let state = match &cfg.state_dir {
-        Some(d) => d.clone(),
+/// The keyring store's home on the **host**:
+/// `$XDG_DATA_HOME/apse-keyring/<app-id>` (or `cfg.state_dir` when
+/// set, the test override). **Deliberately not the per-app state
+/// tree**: that tree's subdirs are bound over the sandbox's home and
+/// XDG dirs (decision #43), and the app runs as its real uid — a
+/// keyring file (or the plaintext passphrase file) parked inside a
+/// tree the sandbox can reach would defeat the whole "the sandbox
+/// uses the keyring but cannot extract it" boundary. This tree is
+/// bound nowhere and granted nowhere; the daemon reaches it
+/// host-side. Per-app, not per-instance: the secrets belong to the
+/// app, and instance 2 should not re-provision.
+fn keyring_root(cfg: &Config) -> Result<String> {
+    match &cfg.state_dir {
+        Some(d) => Ok(d.clone()),
         None => {
             let home = std::env::var("HOME").context("HOME is required for the keyring dir")?;
             let xdg =
-                std::env::var("XDG_STATE_HOME").unwrap_or_else(|_| format!("{home}/.local/state"));
-            format!("{xdg}/apse/{}", cfg.app_id)
+                std::env::var("XDG_DATA_HOME").unwrap_or_else(|_| format!("{home}/.local/share"));
+            Ok(format!("{xdg}/apse-keyring/{}", cfg.app_id))
         }
-    };
-    Ok(state)
+    }
 }
 
-/// `<state>/keyrings` — the keyring file's dir, persistent across
-/// runs, never the desktop's keyring dir. The name is **not**
+/// `<root>/keyrings` — the keyring file's dir. The name is **not**
 /// arbitrary: the daemon's secret store module always uses
 /// `$XDG_DATA_HOME/keyrings` (plural — `gkm_util_locate_keyrings_directory`),
-/// and [`spawn_keyring`] points `XDG_DATA_HOME` at the state tree, so
-/// this is exactly where the app's keyring file lands.
+/// and [`spawn_keyring`] points `XDG_DATA_HOME` at the keyring root,
+/// so this is exactly where the app's keyring file lands.
 pub fn keyring_file(cfg: &Config) -> Result<String> {
-    Ok(format!("{}/keyrings", state_tree(cfg)?))
+    Ok(format!("{}/keyrings", keyring_root(cfg)?))
 }
 
-/// The passphrase file's default path (the per-app state tree).
+/// The passphrase file's default path (the keyring root).
 fn default_passphrase_file(cfg: &Config) -> Result<String> {
-    Ok(format!("{}/keyring-passphrase", state_tree(cfg)?))
+    Ok(format!("{}/keyring-passphrase", keyring_root(cfg)?))
 }
 
 /// Resolve the passphrase source to the actual bytes. The passphrase
@@ -256,8 +265,8 @@ fn bus_argv(cfg: &Config, socket: &str) -> Vec<String> {
 /// unknown one). The keyring *file* location is not a daemon option
 /// either — the secret store module defaults to
 /// `$XDG_DATA_HOME/keyrings` (`gkm_util_locate_keyrings_directory`),
-/// so [`spawn_keyring`] points `XDG_DATA_HOME` at the per-app state
-/// tree to keep the app's keyring out of the desktop's
+/// so [`spawn_keyring`] points `XDG_DATA_HOME` at the keyring root
+/// to keep the app's keyring out of the desktop's
 /// `~/.local/share/keyrings`. `--replace` is dropped: it replaces a
 /// daemon found via `GNOME_KEYRING_CONTROL`, which on a private bus
 /// there is none — and pointing that variable at the desktop's would
@@ -342,15 +351,15 @@ fn spawn_bus(cfg: &Config, socket: &str) -> Result<(process::Child, String)> {
 fn spawn_keyring(cfg: &Config, bus_address: &str, passphrase: &str) -> Result<process::Child> {
     let argv = keyring_argv(cfg);
     let mut cmd = process::Command::new(&argv[0]);
-    // `XDG_DATA_HOME` at the per-app state tree: the secret store
-    // module defaults its keyring *file* dir to
-    // `$XDG_DATA_HOME/keyrings` (gnome-keyring's
-    // `gkm_util_locate_keyrings_directory`), so this is what keeps
-    // the app's keyring out of the desktop's
+    // `XDG_DATA_HOME` at the keyring root: the secret store module
+    // defaults its keyring *file* dir to `$XDG_DATA_HOME/keyrings`
+    // (gnome-keyring's `gkm_util_locate_keyrings_directory`), so this
+    // is what puts the app's keyring in the keyring root — outside
+    // every tree the sandbox sees, and out of the desktop's
     // `~/.local/share/keyrings`. The daemon has no `--dir` option.
     cmd.args(&argv[1..])
         .env("DBUS_SESSION_BUS_ADDRESS", bus_address)
-        .env("XDG_DATA_HOME", state_tree(cfg)?)
+        .env("XDG_DATA_HOME", keyring_root(cfg)?)
         .stdin(process::Stdio::piped())
         .stdout(process::Stdio::inherit())
         .stderr(process::Stdio::inherit());
@@ -417,8 +426,8 @@ pub fn run(cfg: Config) -> Result<()> {
         .with_context(|| format!("creating the per-instance runtime dir {dir:?}"))?;
     let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
 
-    // The keyring dir in the per-app state tree (persistent across
-    // runs): created here, owner-only.
+    // The keyring dir in the keyring root (persistent across runs,
+    // outside every tree the sandbox sees): created here, owner-only.
     let kr = keyring_file(&cfg)?;
     std::fs::create_dir_all(&kr).with_context(|| format!("creating the keyring dir {kr}"))?;
     let _ = std::fs::set_permissions(&kr, std::fs::Permissions::from_mode(0o700));
@@ -532,7 +541,7 @@ mod tests {
     }
 
     #[test]
-    fn keyring_file_lands_in_the_state_tree() {
+    fn keyring_file_lands_in_the_keyring_root() {
         let dir = std::env::temp_dir().join("apse-keyring-test");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
