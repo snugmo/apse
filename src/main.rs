@@ -30,7 +30,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::cli::{
-    ArmArgs, BrokerArgs, Cli, Command, DbusProxyArgs, DecideArgs, PsArgs, WaylandArgs, XwaylandArgs,
+    ArmArgs, BrokerArgs, Cli, Command, DbusProxyArgs, DecideArgs, KeyringArgs, PsArgs, WaylandArgs,
+    XwaylandArgs,
 };
 use crate::wayland::context::create_security_context;
 use crate::wayland::listener::obtain_listener;
@@ -157,6 +158,7 @@ fn main() -> Result<()> {
         Command::Decide(args) => run_decide(&args)?,
         Command::Arm(args) => run_arm(&args)?,
         Command::DbusProxy(args) => run_dbus_proxy(&args)?,
+        Command::Keyring(args) => run_keyring(&args)?,
         Command::Xwayland(args) => run_xwayland(&args)?,
         Command::Ps(args) => run_ps(&args)?,
     }
@@ -818,6 +820,42 @@ fn run_dbus_proxy(args: &DbusProxyArgs) -> Result<()> {
         }
     }
     apse::dbus_proxy::run(config)
+}
+
+/// The per-instance private session bus + Secret Service (task 6.6):
+/// a host-side `dbus-daemon` private bus in the instance runtime dir
+/// and a `gnome-keyring-daemon` on it, unlocked from a host-side
+/// passphrase source. The app's `DBUS_SESSION_BUS_ADDRESS` points at
+/// the bus socket; the passphrase never enters the sandbox.
+fn run_keyring(args: &KeyringArgs) -> Result<()> {
+    let mut config = apse::keyring::Config::new(args.app_id.clone(), args.instance_id.clone());
+    if let Some(s) = &args.bus_socket {
+        config.bus_socket_name = s.clone();
+    }
+    if let Some(b) = &args.secret_tool_bin {
+        config.secret_tool_bin = b.clone();
+    }
+    if let Some(b) = &args.keyring_bin {
+        config.keyring_bin = b.clone();
+    }
+    if let Some(b) = &args.bus_bin {
+        config.bus_bin = b.clone();
+    }
+    config.print_address = args.print_address;
+    // The passphrase source: the desktop keyring (secret-tool) or a
+    // file. Neither given → the per-app state tree's default file.
+    config.passphrase = match (&args.desktop_keyring, &args.passphrase_file) {
+        (Some(service), _) => apse::keyring::PassphraseSource::DesktopKeyring {
+            service: service.clone(),
+            attribute: "attribute".into(),
+            bin: config.secret_tool_bin.clone(),
+        },
+        (None, Some(path)) => apse::keyring::PassphraseSource::File { path: path.clone() },
+        (None, None) => apse::keyring::PassphraseSource::File {
+            path: String::new(),
+        },
+    };
+    apse::keyring::run(config)
 }
 
 /// The Xwayland satellite: wrap `Xwayland` so the sandboxed app gets

@@ -55,6 +55,12 @@ pub(crate) enum Command {
     /// sidecar wrapping xdg-dbus-proxy; the app's
     /// DBUS_SESSION_BUS_ADDRESS points at the public socket)
     DbusProxy(DbusProxyArgs),
+    /// Run the per-instance private session bus + Secret Service (task
+    /// 6.6): a host-side `dbus-daemon` private bus in the instance
+    /// runtime dir and a `gnome-keyring-daemon` on it, unlocked from a
+    /// host-side passphrase source — the app's own keyring, never the
+    /// desktop's, and the passphrase never enters the sandbox
+    Keyring(KeyringArgs),
     /// Run a per-instance X server for sandboxed X clients (a host
     /// sidecar wrapping Xwayland; the app's DISPLAY/XAUTHORITY point
     /// at the socket and auth file in the instance runtime dir)
@@ -169,6 +175,7 @@ impl Cli {
             }
             Command::Run(_) => {}
             Command::DbusProxy(_) => {}
+            Command::Keyring(_) => {}
             Command::Xwayland(_) => {}
             Command::Ps(_) => {}
         }
@@ -510,6 +517,54 @@ pub(crate) struct DbusProxyArgs {
     /// The proxy binary (default `xdg-dbus-proxy`, on `PATH`).
     #[arg(long, value_name = "BIN")]
     pub(crate) proxy_bin: Option<String>,
+}
+
+/// Arguments of `apse keyring`: the per-instance private session bus +
+/// Secret Service (task 6.6). The sidecar owns a `dbus-daemon` private
+/// bus in the instance runtime dir and a `gnome-keyring-daemon` on it;
+/// the app's `DBUS_SESSION_BUS_ADDRESS` points at the bus socket, and
+/// the keyring is unlocked from a host-side passphrase source (the
+/// desktop keyring via `secret-tool`, or a `0600` file) — the
+/// passphrase never enters the sandbox.
+#[derive(Args, Debug)]
+pub(crate) struct KeyringArgs {
+    /// Application id: part of the instance name (`<app>-<instance>`)
+    /// that names the per-instance runtime dir holding the bus socket.
+    #[arg(long, default_value = "app")]
+    pub(crate) app_id: String,
+    /// Instance id: part of the instance name.
+    #[arg(long, default_value = "1")]
+    pub(crate) instance_id: String,
+    /// The private bus socket's file name in the instance runtime dir
+    /// (default `bus-priv.sock`).
+    #[arg(long, value_name = "SOCKET")]
+    pub(crate) bus_socket: Option<String>,
+    /// Unlock the keyring from the **host desktop keyring**:
+    /// `secret-tool lookup <attribute> <service>` supplies the
+    /// passphrase (works when PAM auto-unlocked the login keyring).
+    /// Mutually exclusive with `--passphrase-file`.
+    #[arg(long, value_name = "SERVICE", conflicts_with = "passphrase_file")]
+    pub(crate) desktop_keyring: Option<String>,
+    /// Unlock the keyring from a `0600` **file** (default: the
+    /// per-app state tree's `keyring-passphrase`). Mutually exclusive
+    /// with `--desktop-keyring`.
+    #[arg(long, value_name = "PATH", conflicts_with = "desktop_keyring")]
+    pub(crate) passphrase_file: Option<String>,
+    /// The `secret-tool` binary (default `secret-tool`, on `PATH`).
+    #[arg(long, value_name = "BIN")]
+    pub(crate) secret_tool_bin: Option<String>,
+    /// The keyring daemon binary (default `gnome-keyring-daemon`, on
+    /// `PATH`).
+    #[arg(long, value_name = "BIN")]
+    pub(crate) keyring_bin: Option<String>,
+    /// The private bus broker binary (default `dbus-daemon`, on
+    /// `PATH`).
+    #[arg(long, value_name = "BIN")]
+    pub(crate) bus_bin: Option<String>,
+    /// Print the app's `DBUS_SESSION_BUS_ADDRESS` (the profile
+    /// `[env]` line to add) instead of only logging it.
+    #[arg(long)]
+    pub(crate) print_address: bool,
 }
 
 /// Arguments of `apse xwayland`: a host sidecar wrapping
