@@ -57,7 +57,7 @@ layered:
 |---|---|
 | Unprivileged user namespace | the app is its **real uid** — never root, never another user. The single-extent self-map (`<uid> <uid> 1`) leaves in-ns `0` *unmapped*, so no `setuid`/`setgid` to a privileged id is possible and there is no privilege escalation path |
 | Private rootfs (mount namespace) | a **whitelist**: a fresh tmpfs root carrying only explicit binds (decision #54) — the app's content trees (`/usr`, `/etc`, …) read-only, its `$HOME` and XDG dirs a **private per-app state tree** (decision #43); everything else (`/root`, `/boot`, `/var`, `/srv`, `/media`, `/mnt`, other users' homes) is simply *absent* |
-| Landlock (nono) | a **default-deny** filesystem floor: even paths the rootfs *shows* (e.g. `/etc`) cannot be opened or written outside the grants; AF_UNIX sockets are restricted to the per-instance dir (plus a profile's explicit sockets) |
+| Landlock (nono) | a **default-deny** filesystem floor: even paths the rootfs *shows* (e.g. `/etc`) cannot be opened or written outside the grants; AF_UNIX sockets: connect/send need a socket grant (per-instance dir, profile sockets) **or** a `ReadWrite` fs grant (the app's own socket — decision #59a), bind needs the fs grant |
 | seccomp-notify (nono) | `openat`, `connect`, `bind`, … are routed to the supervisor and **auto-denied** by default — the choke point for both file and network |
 | cgroup + cgroup namespace | the app lives in its own per-instance sub-cgroup and sees only `0::/`; scoped under systemd (via D-Bus) for visibility/accounting, or a raw-cgroup fallback |
 | pid namespace | the app is **PID 1** of a fresh pidns; it cannot see or signal host processes (signal mode `isolated` by default) |

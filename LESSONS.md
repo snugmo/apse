@@ -1457,3 +1457,23 @@ write-up.
     `LD_PRELOAD` re-arm shim is *not* needed for a plain pdeathsig:
     the signal is delivered at exec time, before any constructor
     runs. — *task 6.6, 2026-12-14.*
+
+110. **Two mediation layers that never intersect deny everything —
+    and the user's probe is the only instrument that sees it.** The
+    supervisor's AF_UNIX mediation consulted *only* the socket grants,
+    and every grant apse creates is `Connect`-mode (nono's
+    `permits_bind()` is false), so `bind(2)` was denied **everywhere,
+    unconditionally** — while the fs grants (`/tmp` RW, the private
+    home) said the app could write there. Neither layer was buggy in
+    isolation; the gap was that they never consulted each other
+    (decision #59a: pathname AF_UNIX now falls back to the `ReadWrite`
+    fs grants — Landlock already enforces the write side, so the
+    fallback only stops the supervisor contradicting the floor).
+    Detected in the field by a Chromium/Electron app that would not
+    start (its SingletonSocket bind denied) — and *confirmed* by a
+    three-line python probe run inside the sandbox (`bind` EACCES in
+    every granted dir, everywhere): when two mechanisms disagree,
+    probe the boundary directly instead of reading either
+    implementation. The app's own log line (`deny bind … (not
+    granted)`) named the mechanism but not the contradiction; the
+    probe proved it. — *the Goose field run, 2026-12-14.*

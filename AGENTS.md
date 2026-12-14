@@ -192,7 +192,11 @@ it before non-trivial changes (the full write-ups live in
   `library_path` validated inside the mirrored `/usr`),
   `policy` (the nono `CapabilitySet` + three-stage apply, #27),
   `supervise` (notify-fd handoff, app-pid report, verdict pipe, the
-  S-side supervisor loop, #23/#25/#26), `mod` (S→A→B pipeline,
+  S-side supervisor loop, #23/#25/#26; pathname AF_UNIX ops fall back
+  to the **fs grants** — `socket_op_allowed`, decision #59a: a socket
+  inside a `ReadWrite` grant is the app's own, so bind/connect/send on
+  it are allowed; without this every `bind(2)` was denied everywhere),
+  `mod` (S→A→B pipeline,
   `run_sandboxed`, the S-side signal forwarder / `terminate_app`, the
   `waitpid_retry` + `AppKillGuard` orphan backstop, #41, the
   decision-#42 `PR_SET_PDEATHSIG` cascade — A sets `SIGUSR1` after the
@@ -629,7 +633,9 @@ pending canonicalization; when editing one, update the other.)*
   + `secret-tool` answers from the private bus; the bus-bridge half is
   deferred, PLAN.md 6.6 item 6) plus the first-run passphrase UX
   (the default file auto-created on first run — no manual `openssl
-  rand` step).
+  rand` step) plus the AF_UNIX fs-grant fallback (decision #59a —
+  `bind(2)` was denied everywhere before it; found by the Goose/
+  Chromium field run, LESSONS #110).
   Verification level: the full chain is verified at probe level
   (a sandboxed `wayland-info` through the `--proxy` relay into live
   sway) and, under **enforcing mode**, with a real GUI app: `foot`
