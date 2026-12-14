@@ -635,7 +635,9 @@ pending canonicalization; when editing one, update the other.)*
   (the default file auto-created on first run — no manual `openssl
   rand` step) plus the AF_UNIX fs-grant fallback (decision #59a —
   `bind(2)` was denied everywhere before it; found by the Goose/
-  Chromium field run, LESSONS #110).
+  Chromium field run, LESSONS #110; **field-verified** — Goose renders
+  its welcome window through the sandbox, `--no-sandbox` required as
+  the standard Chromium-in-a-sandbox workaround).
   Verification level: the full chain is verified at probe level
   (a sandboxed `wayland-info` through the `--proxy` relay into live
   sway) and, under **enforcing mode**, with a real GUI app: `foot`
