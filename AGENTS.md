@@ -600,7 +600,9 @@ pending canonicalization; when editing one, update the other.)*
   decision #54), 9 (the architecture quality sweep — `sidecar.rs`,
   `protocol.rs`, the `proxy/mod.rs` split; decision #55), 11 (instance
   discoverability — `apse ps` + the collision-error pointer; decision
-  #58), and the
+  #58), 8.12 (the per-instance derived `/etc/machine-id` —
+  `run --machine-id derived|per-app|host`; decision #59 — pending the
+  dev-VM enforcing verification), and the
   0.2.0/0.2.1 release round (the SBOM + attestation loop, the
   version-metadata fix — LESSONS #104).
   Verification level: the full chain is verified at probe level

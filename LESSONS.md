@@ -1425,3 +1425,16 @@ write-up.
     with a plausible-looking `Stale` — when a liveness test fails,
     check *which directory* was enumerated before suspecting the probe.
     — *task 11.1, 2026-12-14.*
+
+108. **A derived identity file is only as good as the symlink that
+    makes the consumers agree — re-create the tmpfiles.d invariant in
+    the new root.** The per-instance machine-id (task 8.12) is bound
+    over `/etc/machine-id`, but dbus reads
+    `/var/lib/dbus/machine-id` — a symlink the *host's*
+    tmpfiles.d(5) config maintains. In a fresh whitelist root that
+    symlink does not exist, so the two identity sources would
+    silently disagree (systemd says X, dbus says "none" or invents
+    one). The build re-creates `/var/lib/dbus` + the symlink
+    unconditionally — mirroring a host-side invariant is part of
+    carrying the file, not optional polish. — *task 8.12,
+    2026-12-14.*

@@ -399,6 +399,15 @@ sandbox in `src/sandbox/`):
    `--no-selinux` (run this invocation outside the apse SELinux
    module — a one-time self re-exec to the binary's stock label;
    env `APSE_NO_SELINUX`; every other confinement stays);
+   `--machine-id derived|per-app|host` (the sandbox's
+   `/etc/machine-id`: `derived` (default) — a per-instance id
+   derived host-side from the host's, so the host's id never
+   reaches the sandbox; `per-app` — one id per app across
+   instances, for machine-id-keyed commercial licenses that must
+   not count each instance as a new seat; `host` — the host's real
+   id bound through, an explicit exposure; the
+   `/var/lib/dbus/machine-id → /etc/machine-id` symlink is
+   re-created either way so dbus and systemd agree);
    everything after `--` is the command, e.g. `apse run -- /bin/sh -c
    'id'`.
 2. **`wayland`** — set up a tagged Wayland socket (tag-and-park), or
@@ -697,6 +706,11 @@ plus, beyond the table: the host session bus (unreachable by default —
 its socket is not in the rootfs and AF_UNIX is Landlock-restricted to
 the per-instance dir); the host desktop's clipboard and primary
 selection from sandboxed reads (the relay's **selection receive-gate**);
+the host's `machine-id` from the sandbox (a **derived** per-instance
+id replaces it — decision #59; but the id is stable per instance, so
+it is *not* anonymity: a vendor can still correlate one instance
+across its own runs, and `--machine-id host` re-exposes the real id
+by choice);
 and — optionally, where the local `apse` SELinux module is installed
 (phase 8.2) — a **type-confinement layer**: the stack runs `apse_t`
 (supervisor/pipeline/sidecars), the sandboxed app `apse_app_t` (a
@@ -741,6 +755,15 @@ process-level, not file-level (see below).
   the sandbox — the `sandbox_engine`/`app_id`/`instance_id` context
   travels only over Wayland, not over D-Bus (without the sidecar there
   is no D-Bus path at all; the session bus is simply unreachable).
+- **Cross-run correlation within one instance.** The derived
+  machine-id is stable per `(app-id, instance-id)` (that is the point
+  — apps that persist against their own identity keep working), so an
+  app or vendor watching that id sees the same machine every run. The
+  id is also *not a secret derivation*: it is keyed by public names,
+  never use it (or anything derived from it) as a credential source.
+  Machine-id-keyed commercial licensing may still miscount instances
+  (`derived` = N ids = N seats); `--machine-id per-app` collapses the
+  count to one per app.
 - **Within one app.** All processes of *one* app instance share its
   namespaces — isolated from *other* instances, not from each other; the
   supervisor nonetheless services the app's *children* as well (decision
