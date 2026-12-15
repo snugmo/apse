@@ -295,8 +295,8 @@ it before non-trivial changes (the full write-ups live in
   (CI's shallow clone has no history for the hash check); external
   commits and justified false positives go in the script's lists.
 - `.github/workflows/ci.yml` — the full CI gate, run on pushes to `main`
-  only (single-developer repo, so `main` is the merge point and the gate
-  for it): compile + the two table sync-checks (`wlr_tables.rs` is
+  (plus manual `workflow_dispatch`; single-developer repo, so `main` is
+  the merge point and the gate for it): compile + the two table sync-checks (`wlr_tables.rs` is
   rebuilt by the compiler from the vendored protocol XMLs,
   `interfaces.rs` is diffed against the generator output), `rustfmt`,
   `clippy` (deny warnings), `actionlint` (version-pinned
