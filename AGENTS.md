@@ -30,7 +30,7 @@ it before non-trivial changes (the full write-ups live in
 ## Layout
 
 - `src/main.rs` — binary entry: logging, CLI parse, subcommand dispatch
-  (`run`/`wayland`/`broker`/`decide`/`arm`/`dbus-proxy`/`xwayland`/`ps`). SIGHUP
+  (`run`/`wayland`/`broker`/`decide`/`arm`/`dbus-proxy`/`keyring`/`xwayland`/`ps`). SIGHUP
   semantics are mode-dependent: `run` terminates the app and exits 129
   (decision
   #33); the `wayland` modes rebuild (in-place re-exec in `--listen`
@@ -48,6 +48,9 @@ it before non-trivial changes (the full write-ups live in
   (`--app-id`, `--instance-id`,
   `--bus-address`, `--socket-name`,
   `--see`/`--talk`/`--own`/`--call`/`--broadcast`, `--proxy-bin`),
+  `keyring` (`--app-id`, `--instance-id`, `--bus-socket`,
+  `--desktop-keyring`, `--passphrase-file`, `--secret-tool-bin`,
+  `--keyring-bin`, `--bus-bin`, `--print-address`),
   `xwayland` (`--app-id`, `--instance-id`, `--display` (default 97),
   `--socket-name`, `--auth-name`, `--wayland-display`, `--xwayland-bin`,
   `--rootless` (default true — there is no `--no-rootless` flag),

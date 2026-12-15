@@ -391,7 +391,7 @@ cross-instance leak the prompt exists to close).
 
 ## The `apse` binary
 
-Eight subcommands (the relay logic lives in `src/proxy/`, the broker in
+Nine subcommands (the relay logic lives in `src/proxy/`, the broker in
 `src/broker.rs`, the wire protocol in `src/protocol.rs`, the `--focus`
 resolution in `src/focus.rs`, the instance listing in `src/ps.rs`, the
 sandbox in `src/sandbox/`):
@@ -538,9 +538,9 @@ signature. A downloaded binary verifies fully offline — signature,
 certificate (Fulcio), and the Rekor tlog entry all live in the bundle:
 
 ```console
-$ cosign verify-blob apse_0.2.1_linux_amd64 \
-    --bundle apse_0.2.1_linux_amd64.sigstore.json \
-    --certificate-identity "https://github.com/snugmo/apse/.github/workflows/release.yml@refs/tags/v0.2.1" \
+$ cosign verify-blob apse_0.4.0_linux_amd64 \
+    --bundle apse_0.4.0_linux_amd64.sigstore.json \
+    --certificate-identity "https://github.com/snugmo/apse/.github/workflows/release.yml@refs/tags/v0.4.0" \
     --certificate-oidc-issuer "https://token.actions.githubusercontent.com"
 Verified OK
 ```

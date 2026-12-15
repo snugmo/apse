@@ -36,10 +36,10 @@ identity, so every verification pins:
 
 ```sh
 cosign verify-blob \
-  --bundle apse_0.2.1_linux_amd64.sigstore.json \
-  --certificate-identity="https://github.com/snugmo/apse/.github/workflows/release.yml@refs/tags/v0.2.1" \
+  --bundle apse_0.4.0_linux_amd64.sigstore.json \
+  --certificate-identity="https://github.com/snugmo/apse/.github/workflows/release.yml@refs/tags/v0.4.0" \
   --certificate-oidc-issuer="https://token.actions.githubusercontent.com" \
-  apse_0.2.1_linux_amd64
+  apse_0.4.0_linux_amd64
 ```
 
 The bundle carries the signature, the Fulcio certificate, and the
@@ -55,7 +55,7 @@ sign time either way).
 sha256sum -c SHA256SUMS   # first: the hashes match what you downloaded
 cosign verify-blob \
   --bundle SHA256SUMS.sigstore.json \
-  --certificate-identity="https://github.com/snugmo/apse/.github/workflows/release.yml@refs/tags/v0.2.1" \
+  --certificate-identity="https://github.com/snugmo/apse/.github/workflows/release.yml@refs/tags/v0.4.0" \
   --certificate-oidc-issuer="https://token.actions.githubusercontent.com" \
   SHA256SUMS
 ```
@@ -63,7 +63,7 @@ cosign verify-blob \
 ## 3. Verify the build provenance (SLSA)
 
 ```sh
-gh attestation verify apse_0.2.1_linux_amd64 \
+gh attestation verify apse_0.4.0_linux_amd64 \
   --repo snugmo/apse \
   --signer-workflow snugmo/apse/.github/workflows/release.yml
 ```
@@ -79,7 +79,7 @@ release binary — so verifying either one surfaces it:
 
 ```sh
 gh attestation verify sbom.spdx.json --repo snugmo/apse
-gh attestation verify apse_0.2.1_linux_amd64 --repo snugmo/apse
+gh attestation verify apse_0.4.0_linux_amd64 --repo snugmo/apse
 ```
 
 The binary thus carries two attestations (SLSA provenance from the
