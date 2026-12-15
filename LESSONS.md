@@ -1518,3 +1518,22 @@ write-up.
     dangling symlink; the fix is to materialize the content into a
     granted dir, like `hosts`/`hostname` already do.
     — *the DNS field run, 2026-12-14.*
+
+113. **A headless VM without the `render` group breaks two
+    assumptions the test suite made.** (1) The vulkan-wiring
+    integration probe runs `--gpu`, and the `--gpu` precheck fails
+    *before the fork* with the render-group error — a host where the
+    user is not in `render` must skip the probe, not fail it (the
+    suite's skip-guard family). (2) With the user-fonts overlay
+    (decision #60) on, `capability_set` grants `/run/host`, which
+    the **supervisor (S)** builds on the *host* side: a host
+    without `/run/host` (it is not standard; the dev box has it)
+    makes the capability set fail and the supervisor disables
+    itself — and with the supervisor off, every trapped syscall
+    (the loader's `openat`s included) is answered with the notify
+    filter's default `ENOSYS`, which surfaces inside the sandbox as
+    `error while loading shared libraries: …: Error 38` for *every*
+    dynamic binary — a misleading symptom for a host-side problem.
+    The fix for the host: `sudo mkdir /run/host && sudo chown
+    $USER /run/host` (the overlay mounts onto it from there).
+    — *the VM test run, 2026-12-15.*
