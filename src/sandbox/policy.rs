@@ -138,7 +138,22 @@ pub(crate) fn capability_set(config: &SandboxConfig, instance_dir: &Path) -> Res
     // redirected to the scratch upperdir by the overlay itself, so
     // a Read grant is the right shape: the app never needs to write
     // the merged view, and the host's fonts dir stays untouched).
-    if config.profile.fonts {
+    //
+    // `/run/host` is a **sandbox-only** path: the build creates it
+    // in the new root's fresh /run and mounts the overlay there —
+    // it never exists on the host. The grant is therefore keyed on
+    // `mounts::user_fonts_target_exists()`, which answers the same
+    // question in both views (S: the host's /run has no such dir —
+    // false; B: the build has already run — true when the overlay
+    // was mounted), the same shape as the resolv-target guard
+    // above. Granting it unconditionally would make S's copy of
+    // this set fail on a host without /run/host — and a failed
+    // capability set disables the supervisor, whose absence turns
+    // every trapped openat into the notify filter's default ENOSYS
+    // (LESSONS #113's cascade). The skip is safe: with no overlay
+    // there are no inodes to grant, and B's Landlock floor is
+    // built from this same function — both views agree.
+    if config.profile.fonts && mounts::user_fonts_target_exists() {
         caps = caps
             .allow_path("/run/host", AccessMode::Read)
             .context("granting /run/host (the user-fonts overlay)")?;

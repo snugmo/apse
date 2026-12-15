@@ -1508,6 +1508,29 @@ fn bind_etc(root: &str, scratch: &str, machine_id: bool) -> Result<()> {
 /// the same stance as a missing `ro_bind`); the generated
 /// `local.conf` points at both paths either way (fontconfig
 /// tolerates a missing `<dir>`).
+/// Whether the user-fonts overlay target (`/run/host/user-fonts`)
+/// exists **in the current view** — the guard the `capability_set`
+/// fonts grant keys on (policy.rs), so S and B build the same set.
+///
+/// `/run/host` is a **sandbox-only** path: the build creates it in
+/// the new root's fresh `/run` and mounts the overlay there; it
+/// never exists on the host. The two callers therefore see
+/// different things, and that is the point: S (host root — no
+/// `/run/host` there) skips the grant, B (after the build) makes
+/// it. Both are correct: the grant exists to cover the overlay's
+/// inodes, which exist only in B's view; S's copy of the set is
+/// used for the supervisor's string-coverage check, where the
+/// translated sandbox-side path (`/run/host/...`) matches no grant
+/// either way — and the Landlock floor (the real enforcement, built
+/// in B from this same function) has the grant exactly where the
+/// inodes are. Skipping on a missing path is also what nono's
+/// `allow_path` would do by failing — this guard turns that
+/// hard failure (which disabled the whole supervisor, LESSONS
+/// #113) into the intended skip.
+pub(crate) fn user_fonts_target_exists() -> bool {
+    Path::new("/run/host/user-fonts").is_dir()
+}
+
 fn bind_user_fonts(root: &str, scratch: &str, home: &str) -> Result<()> {
     let xdg_data = env_or("XDG_DATA_HOME", &format!("{home}/.local/share"));
     let sources = [
