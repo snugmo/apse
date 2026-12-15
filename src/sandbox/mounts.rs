@@ -1817,7 +1817,7 @@ mod tests {
             echo "WAYLAND: $(ls /run/user/$(id -u) 2>/dev/null | grep -c '^wayland' || true)"
             # Decision #60: the user-fonts overlay + the fontconfig hook.
             echo "FONTS_DIR: $(ls /run/host 2>/dev/null | paste -sd, | sed 's/,$//')"
-            echo "FONTCONF: $(cat ${XDG_CONFIG_HOME:-$HOME/.config}/fontconfig/fonts.conf 2>/dev/null | tr -d '\n' | head -c 60)"
+            echo "FONTCONF: $(grep -c '<fontconfig>' ${XDG_CONFIG_HOME:-$HOME/.config}/fontconfig/fonts.conf 2>/dev/null || true)"
             echo "FONT_SEE: $(ls /run/host/user-fonts 2>/dev/null | wc -l)"
             # DNS: the /etc tree bind carries /etc/resolv.conf verbatim
             # (a symlink on a resolved host); the build satisfies the
@@ -1937,7 +1937,8 @@ mod tests {
             expect_users,
             "/home must hold exactly the app's user:\n{out}"
         );
-        // /var: an empty skeleton dir — no mount, only `run`.
+        // /var: a skeleton dir — no mount, only `run` and `lib`
+        // (the latter for the dbus machine-id symlink, task 8.12).
         assert_eq!(
             get("MNT /var"),
             "ABSENT",
@@ -1948,7 +1949,11 @@ mod tests {
             "y",
             "/var must exist in the new root:\n{out}"
         );
-        assert_eq!(get("VAR_LS"), "run", "/var must hold only run:\n{out}");
+        assert_eq!(
+            get("VAR_LS"),
+            "lib,run",
+            "/var must hold only run and lib:\n{out}"
+        );
         // The uncarried trees are **absent** (the isolation the
         // masks used to provide): a tree never mounted is simply
         // gone, whether or not it exists on the host.
@@ -2024,8 +2029,9 @@ mod tests {
                 "the overlay must serve the host's fonts:\n{out}"
             );
         }
-        assert!(
-            get("FONTCONF").contains("<fontconfig>"),
+        assert_eq!(
+            get("FONTCONF").parse::<usize>().unwrap_or(0),
+            1,
             "the generated fontconfig hook must be readable in the app's config dir:\n{out}"
         );
         // DNS (decision #61, satisfy-target form): the /etc tree bind
