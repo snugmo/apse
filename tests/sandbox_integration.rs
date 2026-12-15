@@ -491,6 +491,25 @@ fn expect_ok(r: Option<ProbeRun>, what: &str) -> ProbeRun {
     run
 }
 
+/// Whether the current process is in the `render` group (primary
+/// or supplementary) — the same test the `apse run --gpu` precheck
+/// makes before the fork.
+fn user_in_render_group() -> bool {
+    use std::ffi::CString;
+    let name = CString::new("render").unwrap();
+    // SAFETY: a valid NUL-terminated name; `getgrnam` returns a
+    // static, libc-owned group entry (or NULL).
+    let grp = unsafe { libc::getgrnam(name.as_ptr().cast()) };
+    if grp.is_null() {
+        return false;
+    }
+    let gid = unsafe { (*grp).gr_gid }; // SAFETY: non-null from getgrnam
+    nix::unistd::getgid().as_raw() == gid
+        || nix::unistd::getgroups()
+            .map(|gs| gs.iter().any(|g| g.as_raw() == gid))
+            .unwrap_or(false)
+}
+
 /// A `KEY=VALUE` line of a probe's output.
 fn kv<'a>(out: &'a str, key: &str) -> Option<&'a str> {
     out.lines().find_map(|l| {
@@ -1299,6 +1318,13 @@ fn vulkan_wiring_is_explicit_and_home_cannot_inject() {
         .collect();
     if host_icds.is_empty() {
         eprintln!("skipping (the host ICD dir holds no JSON)");
+        return;
+    }
+    // The probe runs with --gpu: skip on a host where the user is
+    // not in the `render` group (the run precheck fails before the
+    // fork there — no /dev/dri to render through anyway).
+    if !user_in_render_group() {
+        eprintln!("skipping (the user is not in the `render` group)");
         return;
     }
     let expected = host_icds.join(":");
