@@ -53,18 +53,16 @@ side](#the-wayland-side). In all three, the security context is how the
 how *filesystem, D-Bus and network* are discriminated. Containment is
 layered:
 
-| Layer | What it blocks |
-|---|---|
-| Unprivileged user namespace | the app is its **real uid** — never root, never another user. The single-extent self-map (`<uid> <uid> 1`) leaves in-ns `0` *unmapped*, so no `setuid`/`setgid` to a privileged id is possible and there is no privilege escalation path |
-| Private rootfs (mount namespace) | a **whitelist**: a fresh tmpfs root carrying only explicit binds (decision #54) — the app's content trees (`/usr`, `/etc`, …) read-only, its `$HOME` and XDG dirs a **private per-app state tree** (decision #43); everything else (`/root`, `/boot`, `/var`, `/srv`, `/media`, `/mnt`, other users' homes) is simply *absent* |
-| Landlock (nono) | a **default-deny** filesystem floor: even paths the rootfs *shows* (e.g. `/etc`) cannot be opened or written outside the grants; AF_UNIX sockets: connect/send need a socket grant (per-instance dir, profile sockets) **or** a `ReadWrite` fs grant (the app's own socket — decision #59a), bind needs the fs grant |
-| seccomp-notify (nono) | `openat`, `connect`, `bind`, … are routed to the supervisor and **auto-denied** by default — the choke point for both file and network |
-| cgroup + cgroup namespace | the app lives in its own per-instance sub-cgroup and sees only `0::/`; scoped under systemd (via D-Bus) for visibility/accounting, or a raw-cgroup fallback |
-| pid namespace | the app is **PID 1** of a fresh pidns; it cannot see or signal host processes (signal mode `isolated` by default) |
-| ipc namespace | POSIX shared memory only by default (no semaphores) |
-| net namespace | the shared host netns by default (**egress is allowed** — see [threat model](#threat-model)) or a bare loopback-only netns with network blocked (`--network=none`) |
-| Compositor policy (security context) | privileged Wayland globals/operations for sandboxed clients (see [verify your setup](#compositor-requirements--verify-your-setup)) |
-| Wayland relay (`--proxy`, optional) | a **global allowlist** (hide non-allowlisted globals, reject their binds), the **selection receive-gate** (drop clipboard/primary-selection reads of data the app did not itself copy, optionally after a host-side consent prompt), a **copy-out** desktop notification, the **copy-out gate** (`--copy-out-gate`, hold-and-release of the app's *publication* of a selection — 6.5.9), and the **selection audit log** (see [the relay](#the-transparent-relay-wayland---proxy)) |
+- **Unprivileged user namespace** — the app is its **real uid** — never root, never another user. The single-extent self-map (`<uid> <uid> 1`) leaves in-ns `0` *unmapped*, so no `setuid`/`setgid` to a privileged id is possible and there is no privilege escalation path
+- **Private rootfs (mount namespace)** — a **whitelist**: a fresh tmpfs root carrying only explicit binds (decision #54) — the app's content trees (`/usr`, `/etc`, …) read-only, its `$HOME` and XDG dirs a **private per-app state tree** (decision #43); everything else (`/root`, `/boot`, `/var`, `/srv`, `/media`, `/mnt`, other users' homes) is simply *absent*
+- **Landlock (nono)** — a **default-deny** filesystem floor: even paths the rootfs *shows* (e.g. `/etc`) cannot be opened or written outside the grants; AF_UNIX sockets: connect/send need a socket grant (per-instance dir, profile sockets) **or** a `ReadWrite` fs grant (the app's own socket — decision #59a), bind needs the fs grant
+- **seccomp-notify (nono)** — `openat`, `connect`, `bind`, … are routed to the supervisor and **auto-denied** by default — the choke point for both file and network
+- **cgroup + cgroup namespace** — the app lives in its own per-instance sub-cgroup and sees only `0::/`; scoped under systemd (via D-Bus) for visibility/accounting, or a raw-cgroup fallback
+- **pid namespace** — the app is **PID 1** of a fresh pidns; it cannot see or signal host processes (signal mode `isolated` by default)
+- **ipc namespace** — POSIX shared memory only by default (no semaphores)
+- **net namespace** — the shared host netns by default (**egress is allowed** — see [threat model](#threat-model)) or a bare loopback-only netns with network blocked (`--network=none`)
+- **Compositor policy (security context)** — privileged Wayland globals/operations for sandboxed clients (see [verify your setup](#compositor-requirements--verify-your-setup))
+- **Wayland relay (`--proxy`, optional)** — a **global allowlist** (hide non-allowlisted globals, reject their binds), the **selection receive-gate** (drop clipboard/primary-selection reads of data the app did not itself copy, optionally after a host-side consent prompt), a **copy-out** desktop notification, the **copy-out gate** (`--copy-out-gate`, hold-and-release of the app's *publication* of a selection — 6.5.9), and the **selection audit log** (see [the relay](#the-transparent-relay-wayland---proxy))
 
 ## Architecture
 
