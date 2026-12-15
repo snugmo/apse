@@ -594,25 +594,33 @@ fn write_etc_files(base: &str, hostname: &str, machine_id: Option<&str>) -> Resu
     Ok(())
 }
 
-/// The host's effective `/etc/resolv.conf` content, read
+/// The host's effective `/etc/resolv.conf` **path**, resolved
 /// **host-side** (before the rootfs swap), or `None` when there is
 /// nothing to copy. Follows the symlink a systemd-resolved host
 /// keeps (`/etc/resolv.conf -> ../run/systemd/resolve/stub-resolv.conf`)
 /// to the stub file — which exists on the host (only the sandbox's
-/// fresh `/run` lacks it) — and returns its content. A plain-file
-/// host returns the file as-is; an absent file returns `None`.
-fn host_resolv_conf() -> Option<String> {
+/// fresh `/run` lacks it) — and returns its canonical path. A
+/// plain-file host returns the file itself; an absent file returns
+/// `None`.
+///
+/// The path (not the content) is what the build binds: the bind's
+/// source is the host's real file, read by `getaddrinfo` through the
+/// satisfied symlink — no copy into the scratch, so a scratch that
+/// carries stale state from earlier runs (the dev-VM case: its
+/// teardown `remove_dir_all` keeps failing EACCES) cannot poison the
+/// DNS bind's source.
+fn host_resolv_conf_path() -> Option<std::path::PathBuf> {
     let path = "/etc/resolv.conf";
     // `canonicalize` follows the symlink (and fails on a dangling
     // one — but on the host the stub target exists, so this only
     // fails for a genuinely broken link, which we treat as "no
     // config"). For a plain file it is the file itself.
     let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| Path::new(path).to_path_buf());
-    match std::fs::read_to_string(&resolved) {
-        Ok(s) => Some(s),
-        Err(e) => {
+    match std::fs::metadata(&resolved) {
+        Ok(m) if m.is_file() => Some(resolved),
+        _ => {
             log::warn!(
-                "reading the host's {path} ({resolved:?}) failed ({e}); \
+                "the host's {path} ({resolved:?}) is not a readable file; \
                  the sandbox keeps the /etc tree's version"
             );
             None
@@ -1377,30 +1385,25 @@ fn bind_etc(root: &str, scratch: &str, machine_id: bool) -> Result<()> {
     // resolves against the new root's `/run`, and `getaddrinfo`
     // reads through it — with zero writes to `/etc`.
     //
-    // The content is read **here**, host-side (before the swap), so
-    // the symlink resolves to the stub that exists on the host — and
-    // written into the **scratch** (`{scratch}/etc/`), NOT the
-    // runtime dir: the runtime dir is shared per-instance state that
-    // a previous run's teardown sweep may have wiped (a regular file
-    // in it is "per-run app state — gone"), so a file living there
-    // can vanish between the write and the bind (the dev-VM ENOENT).
-    // The scratch is created fresh by every build and is never swept
-    // mid-build, so the source is stable for the whole build.
+    // The source is the host's **real** resolv.conf path
+    // (`host_resolv_conf_path` — the symlink followed host-side,
+    // before the swap), bound directly: no copy through the
+    // scratch. An earlier revision wrote the content into
+    // `{scratch}/etc/` first; the dev-VM runs then failed with
+    // ENOENT on the bind while the scratch teardown kept failing
+    // EACCES — stale state in the scratch (leftover mounts/files
+    // from earlier runs) poisoned the source path. Binding the
+    // host's own file needs no scratch write at all, so that whole
+    // failure class is gone.
     //
     // Only the **symlink** layout needs this: a plain-file host's
     // `resolv.conf` is already bound through the `/etc` tree (a real
     // file, covered by the `/etc` read grant) and needs no target.
     // A host without a `resolv.conf` is skipped (nothing to copy).
     if host_resolv_conf_is_symlink()
-        && let Some(content) = host_resolv_conf()
+        && let Some(src) = host_resolv_conf_path()
         && let Some(target) = sandbox_resolv_target()
     {
-        let src_dir = format!("{scratch}/etc");
-        std::fs::create_dir_all(&src_dir).with_context(|| format!("creating {src_dir}"))?;
-        let resolv_src = format!("{src_dir}/resolv.conf");
-        write_etc_file(&resolv_src, &content)?;
-        std::fs::set_permissions(&resolv_src, std::fs::Permissions::from_mode(0o644))
-            .with_context(|| format!("setting the mode of {resolv_src}"))?;
         // The symlink's target under the fresh /run (a sandbox-
         // absolute path). `create_dir_all` covers the dir chain;
         // the bind target is a *fresh* path (never a dangling
@@ -1411,7 +1414,23 @@ fn bind_etc(root: &str, scratch: &str, machine_id: bool) -> Result<()> {
             std::fs::create_dir_all(dir)
                 .with_context(|| format!("creating {dir:?} (the DNS symlink's target dir)"))?;
         }
-        mount(&resolv_src, &tgt, "none", libc::MS_BIND, "")
+        // Probe both ends before the mount: a field ENOENT with the
+        // path printed names the side that is missing (the two
+        // earlier field failures were only diagnosable after the
+        // fact; this makes the next one self-announcing).
+        if !src.exists() {
+            bail!(
+                "the DNS bind's source {} vanished before the mount",
+                src.display()
+            );
+        }
+        if !Path::new(&tgt).parent().is_some_and(|d| d.is_dir()) {
+            bail!(
+                "the DNS bind's target dir {} is missing after create_dir_all",
+                tgt
+            );
+        }
+        mount(&src.to_string_lossy(), &tgt, "none", libc::MS_BIND, "")
             .with_context(|| format!("binding {tgt} (the DNS config)"))?;
     }
     Ok(())
