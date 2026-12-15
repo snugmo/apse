@@ -16,6 +16,13 @@ on:
 permissions:
   contents: read
 
+# One release per tag: a re-pushed tag does not race the first run's
+# publish (cancel-in-progress false — a cancelled mid-publish run is
+# worse than two; cote's pattern).
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   build:
     # One-entry matrix on purpose: x86-64 only for now (arm64 removed
@@ -28,6 +35,7 @@ jobs:
           - arch: amd64
             runner: ubuntu-26.04
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
     permissions:
       # The SLSA attestation below: id-token mints the OIDC token the
       # attestation is made under, attestations: write persists it in
@@ -106,6 +114,7 @@ jobs:
   release:
     needs: [build]
     runs-on: ubuntu-26.04
+    timeout-minutes: 30
     permissions:
       # Download the build artifacts the release is made from.
       actions: read
