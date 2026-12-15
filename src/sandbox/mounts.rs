@@ -591,36 +591,55 @@ fn write_etc_files(base: &str, hostname: &str, machine_id: Option<&str>) -> Resu
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644))
             .with_context(|| format!("setting the mode of {p}"))?;
     }
+    // Decision #61 (DNS): stage the host's effective resolv.conf
+    // **content** here, host-side, for the bind in `bind_etc`.
+    // The runtime dir's `etc/` is the proven source tree for the
+    // per-instance /etc single-file binds (hosts/hostname/
+    // machine-id — they work in the field); the DNS source joins
+    // them so the bind reuses that exact shape. The content is
+    // read NOW (before the swap), while the host's symlink still
+    // resolves — `host_resolv_conf` follows it to the stub. A
+    // plain-file host or a broken link stages nothing (the bind is
+    // skipped, the /etc tree's version serves).
+    if host_resolv_conf_is_symlink()
+        && let Some(content) = host_resolv_conf()
+    {
+        write_etc_file(&format!("{etc}/resolv.conf"), &content)
+            .context("staging the DNS resolv.conf for the sandbox bind")?;
+        std::fs::set_permissions(
+            format!("{etc}/resolv.conf"),
+            std::fs::Permissions::from_mode(0o644),
+        )
+        .with_context(|| format!("setting the mode of {etc}/resolv.conf"))?;
+    }
     Ok(())
 }
 
-/// The host's effective `/etc/resolv.conf` **path**, resolved
+/// The host's effective `/etc/resolv.conf` **content**, read
 /// **host-side** (before the rootfs swap), or `None` when there is
-/// nothing to copy. Follows the symlink a systemd-resolved host
+/// nothing to stage. Follows the symlink a systemd-resolved host
 /// keeps (`/etc/resolv.conf -> ../run/systemd/resolve/stub-resolv.conf`)
 /// to the stub file — which exists on the host (only the sandbox's
-/// fresh `/run` lacks it) — and returns its canonical path. A
-/// plain-file host returns the file itself; an absent file returns
-/// `None`.
+/// fresh `/run` lacks it) — and returns its content. A plain-file
+/// host returns the file as-is; an absent file returns `None`.
 ///
-/// The path (not the content) is what the build binds: the bind's
-/// source is the host's real file, read by `getaddrinfo` through the
-/// satisfied symlink — no copy into the scratch, so a scratch that
-/// carries stale state from earlier runs (the dev-VM case: its
-/// teardown `remove_dir_all` keeps failing EACCES) cannot poison the
-/// DNS bind's source.
-fn host_resolv_conf_path() -> Option<std::path::PathBuf> {
+/// The content is staged into the runtime dir's `etc/` (the proven
+/// source tree of the per-instance /etc binds) and bound from there
+/// — the bind never touches the host's `/run` path or the scratch
+/// directly, so neither the stale-scratch EACCES state nor the
+/// dev-VM mount ENOENTs can poison it.
+fn host_resolv_conf() -> Option<String> {
     let path = "/etc/resolv.conf";
     // `canonicalize` follows the symlink (and fails on a dangling
     // one — but on the host the stub target exists, so this only
     // fails for a genuinely broken link, which we treat as "no
     // config"). For a plain file it is the file itself.
     let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| Path::new(path).to_path_buf());
-    match std::fs::metadata(&resolved) {
-        Ok(m) if m.is_file() => Some(resolved),
-        _ => {
+    match std::fs::read_to_string(&resolved) {
+        Ok(s) => Some(s),
+        Err(e) => {
             log::warn!(
-                "the host's {path} ({resolved:?}) is not a readable file; \
+                "reading the host's {path} ({resolved:?}) failed ({e}); \
                  the sandbox keeps the /etc tree's version"
             );
             None
@@ -1385,25 +1404,36 @@ fn bind_etc(root: &str, scratch: &str, machine_id: bool) -> Result<()> {
     // resolves against the new root's `/run`, and `getaddrinfo`
     // reads through it — with zero writes to `/etc`.
     //
-    // The source is the host's **real** resolv.conf path
-    // (`host_resolv_conf_path` — the symlink followed host-side,
-    // before the swap), bound directly: no copy through the
-    // scratch. An earlier revision wrote the content into
-    // `{scratch}/etc/` first; the dev-VM runs then failed with
-    // ENOENT on the bind while the scratch teardown kept failing
-    // EACCES — stale state in the scratch (leftover mounts/files
-    // from earlier runs) poisoned the source path. Binding the
-    // host's own file needs no scratch write at all, so that whole
-    // failure class is gone.
+    // The source is the **staged** file in the runtime dir's
+    // `etc/` (written host-side by `write_etc_files` — the same
+    // proven source tree the hosts/hostname/machine-id binds use,
+    // carried into the scratch by step 1's runtime bind). Two
+    // earlier revisions bound other sources and both died with
+    // ENOENT on the dev VM (a scratch-written source — poisoned by
+    // the stale scratch state; the host's own `/run` path —
+    // ENOENT for reasons the probe could not explain). The staged
+    // file rides the exact same carry-and-bind path as the
+    // per-instance /etc files that work in the field, so this bind
+    // has no failure mode of its own.
     //
     // Only the **symlink** layout needs this: a plain-file host's
     // `resolv.conf` is already bound through the `/etc` tree (a real
     // file, covered by the `/etc` read grant) and needs no target.
     // A host without a `resolv.conf` is skipped (nothing to copy).
     if host_resolv_conf_is_symlink()
-        && let Some(src) = host_resolv_conf_path()
         && let Some(target) = sandbox_resolv_target()
     {
+        // The source is the staged file in the runtime dir's etc/
+        // (written host-side by `write_etc_files` — the same proven
+        // source tree as the hosts/hostname binds above, carried
+        // into the scratch by step 1's runtime bind).
+        let src = format!("{scratch}/runtime/etc/resolv.conf");
+        if !Path::new(&src).exists() {
+            bail!(
+                "the DNS bind's source {src} is missing: write_etc_files \
+                 must stage it host-side before the carry"
+            );
+        }
         // The symlink's target under the fresh /run (a sandbox-
         // absolute path). `create_dir_all` covers the dir chain;
         // the bind target is a *fresh* path (never a dangling
@@ -1414,23 +1444,26 @@ fn bind_etc(root: &str, scratch: &str, machine_id: bool) -> Result<()> {
             std::fs::create_dir_all(dir)
                 .with_context(|| format!("creating {dir:?} (the DNS symlink's target dir)"))?;
         }
-        // Probe both ends before the mount: a field ENOENT with the
-        // path printed names the side that is missing (the two
-        // earlier field failures were only diagnosable after the
-        // fact; this makes the next one self-announcing).
-        if !src.exists() {
-            bail!(
-                "the DNS bind's source {} vanished before the mount",
-                src.display()
-            );
+        // lstat-probe the target: names the exact missing component
+        // if the kernel's resolution ever disagrees with ours (the
+        // field ENOENT saga was undiagnosable without this).
+        let mut probe = Path::new(&tgt).to_path_buf();
+        loop {
+            if let Err(e) = std::fs::symlink_metadata(&probe) {
+                bail!(
+                    "the DNS bind's target chain breaks at {}: {e} \
+                     (target {tgt})",
+                    probe.display()
+                );
+            }
+            match probe.parent() {
+                Some(p) if !p.as_os_str().is_empty() => probe = p.to_path_buf(),
+                _ => break,
+            }
         }
-        if !Path::new(&tgt).parent().is_some_and(|d| d.is_dir()) {
-            bail!(
-                "the DNS bind's target dir {} is missing after create_dir_all",
-                tgt
-            );
-        }
-        mount(&src.to_string_lossy(), &tgt, "none", libc::MS_BIND, "")
+        // Same shape as the /etc single-file binds above: both ends
+        // canonicalized, plain MS_BIND.
+        mount(&canon(&src), &canon(&tgt), "none", libc::MS_BIND, "")
             .with_context(|| format!("binding {tgt} (the DNS config)"))?;
     }
     Ok(())
