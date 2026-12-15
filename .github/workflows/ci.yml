@@ -51,7 +51,7 @@ jobs:
   check:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Rust toolchain (pinned by rust-toolchain.toml)
         # rust-toolchain.toml pins the exact toolchain (with rustfmt +
@@ -88,8 +88,8 @@ jobs:
         # the checksum DB, so no third-party *action* runs here (the
         # release workflow's SHA-pinning policy applies to its own
         # actions; CI runs on the mutable ubuntu-latest label and
-        # uses actions/checkout@v7 by tag — a deliberate CI/deviator
-        # from that policy, documented in AGENTS.md).
+        # now SHA-pins actions/checkout as well — the deliberate
+        # CI/deviator note in AGENTS.md predates that change).
         run: |
           go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
           "$(go env GOPATH)/bin/actionlint"
