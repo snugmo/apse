@@ -1534,6 +1534,13 @@ write-up.
     filter's default `ENOSYS`, which surfaces inside the sandbox as
     `error while loading shared libraries: …: Error 38` for *every*
     dynamic binary — a misleading symptom for a host-side problem.
-    The fix for the host: `sudo mkdir /run/host && sudo chown
-    $USER /run/host` (the overlay mounts onto it from there).
+    **The real fix is in the code, not the host:** `/run/host` is a
+    *sandbox-only* path (the build creates it in the new root's
+    fresh `/run`; it never exists on the host), so the fonts grant
+    must be keyed on a predicate that answers per view
+    (`mounts::user_fonts_target_exists()` — false in S, true in B
+    after the build), the same shape as the resolv-target guard.
+    An unconditional `allow_path("/run/host")` makes S's copy of
+    the set fail on any host without the dir — which is *every*
+    stock host, since nothing standard creates it.
     — *the VM test run, 2026-12-15.*
