@@ -679,8 +679,21 @@ pub(crate) fn sandbox_resolv_target() -> Option<String> {
             _ => {}
         }
     }
-    let s = out.to_string_lossy().into_owned();
-    if s.is_empty() { None } else { Some(s) }
+    let mut s = out.to_string_lossy().into_owned();
+    if s.is_empty() {
+        None
+    } else {
+        // The result is a **sandbox-absolute** path: the RootDir
+        // component was folded away above, and every caller
+        // concatenates it onto a prefix (`{root}{target}` in the
+        // build, the bare string in the policy grants) — a missing
+        // leading `/` would silently fuse two paths
+        // (`.../Goose-1/rootrun/...`, field failure #3).
+        if !s.starts_with('/') {
+            s.insert(0, '/');
+        }
+        Some(s)
+    }
 }
 
 /// The generated fontconfig config for the user-fonts overlay
@@ -1692,6 +1705,25 @@ mod tests {
         };
         let first = abs.split('/').nth(1).unwrap_or_default();
         super::CARRIED.contains(&first)
+    }
+
+    /// The target string is **sandbox-absolute**: the RootDir
+    /// component is folded away by the normalizer, and every caller
+    /// concatenates it onto a prefix (`{root}{target}` in the
+    /// build, the bare string in the policy grants) — a missing
+    /// leading `/` would silently fuse two paths (field failure
+    /// #3: `.../Goose-1/rootrun/...`).
+    #[test]
+    fn the_resolv_target_is_absolute() {
+        if !super::host_resolv_conf_is_symlink() {
+            return; // plain-file host: nothing to satisfy
+        }
+        let t = super::sandbox_resolv_target().expect("a symlinked resolv.conf has a target");
+        assert!(
+            t.starts_with('/'),
+            "the target must be sandbox-absolute: {t:?}"
+        );
+        assert!(!t.contains("rootrun"), "no fused path components: {t:?}");
     }
 
     /// 8.11: the whitelist root, as the app sees it — `/` is a
