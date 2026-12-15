@@ -1444,23 +1444,15 @@ fn bind_etc(root: &str, scratch: &str, machine_id: bool) -> Result<()> {
             std::fs::create_dir_all(dir)
                 .with_context(|| format!("creating {dir:?} (the DNS symlink's target dir)"))?;
         }
-        // lstat-probe the target: names the exact missing component
-        // if the kernel's resolution ever disagrees with ours (the
-        // field ENOENT saga was undiagnosable without this).
-        let mut probe = Path::new(&tgt).to_path_buf();
-        loop {
-            if let Err(e) = std::fs::symlink_metadata(&probe) {
-                bail!(
-                    "the DNS bind's target chain breaks at {}: {e} \
-                     (target {tgt})",
-                    probe.display()
-                );
-            }
-            match probe.parent() {
-                Some(p) if !p.as_os_str().is_empty() => probe = p.to_path_buf(),
-                _ => break,
-            }
-        }
+        // `mount(2)` requires an existing target dentry — the same
+        // rule the /dev node binds follow (DEV_NODES: "create_dir_all
+        // made the dirs but not the files"). The target is a FRESH
+        // path in the new /run tmpfs, so the file must be created
+        // before the bind; without it the kernel's target resolution
+        // answers ENOENT (the four field failures — every revision
+        // created the target's parent dir but never the file itself).
+        std::fs::File::create(&tgt)
+            .with_context(|| format!("creating the DNS bind target {tgt}"))?;
         // Same shape as the /etc single-file binds above: both ends
         // canonicalized, plain MS_BIND.
         mount(&canon(&src), &canon(&tgt), "none", libc::MS_BIND, "")
