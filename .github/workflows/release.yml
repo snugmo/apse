@@ -1,100 +1,10 @@
-# Release — build the apse binary when a git tag is pushed and publish
-# it as a GitHub Release (the x86-64 binary for now, plus SHA256SUMS;
-# the release body is the annotated tag's message).
-#
-# Trigger: push a tag like `v1.2.3` (any tag matching `v*`).
-#
-# The build runs on a NATIVE x86-64 runner (ubuntu-26.04), so no QEMU
-# and no cross toolchain: the whole build (rustc plus the C that ring
-# and wayland-backend compile) runs natively. (flue's release.yaml gets
-# the same property for free from Go's self-contained native
-# cross-compilation, which Rust does not have; a per-arch native
-# runner is the Rust substitute.) The binary does not link any system
-# library — the wayland crates dlopen at runtime — so the runner needs
-# no apt packages, only its default C compiler.
-#
-# The build job is a one-entry matrix (amd64 only) on purpose: arm64
-# was removed for now because ARM64 runner capacity is not guaranteed
-# for every org, and a second `include` entry re-adds it once that is
-# confirmed. Everything downstream (artifact naming, the release job,
-# SHA256SUMS) is already arch-agnostic, so only the matrix and this
-# header change when an arch is (re)added.
-#
-# Runs on pinned runners (not ubuntu-latest): the label migrates
-# (Ubuntu 26.04 in stages since 2026-10-19, and again with each
-# future release), which would turn the runner image into a moving
-# target (the glibc the release binary is linked against would
-# change day to day). Pinning keeps the release reproducible; moving
-# the pin is a deliberate, reviewed change — and the binary's glibc
-# floor only rises with the image's, checked against the Fedora 45
-# target (glibc 2.44). (github.com/actions/runner-images#14748)
-#
-# The release is built with the toolchain pinned by rust-toolchain.toml
-# (rustup installs it, plus rustfmt/clippy — no third-party action,
-# per the GitHub-hosted-runner Rust tutorial,
-# docs.github.com/en/actions/tutorials/build-and-test-code/rust).
-# The `rust-version` in Cargo.toml (the Rust analogue of flue's
-# go.mod `go` directive) is the floor: the build job reports the
-# rustup/rustc/cargo versions in the log and fails if the pin is
-# older than it (cargo would refuse the build anyway). The pin makes
-# the toolchain stable independent of the runner image: a release
-# adopts a newer compiler only when rust-toolchain.toml is
-# deliberately bumped, and never below Cargo.toml.
-#
-# Every action is pinned to a commit SHA (the ref the SHA came from is
-# kept in a trailing comment): a mutable tag on a third-party repo is
-# a supply-chain hole, and the SHAs make each release auditable down
-# to the exact action code that ran. Re-pinning is a deliberate,
-# reviewed change.
-#
-# The SBOM follows the cert-manager-webhook-hostup pattern: the release
-# job workspace-scans the checkout with anchore/sbom-action (syft),
-# which reads Cargo.lock via its rust-cargo-lock cataloger — the SBOM
-# is the dependency graph Cargo resolved (exact versions, PURLs),
-# not the compiled binary; license fields are NOASSERTION there (the
-# cataloger does not resolve per-crate licenses — cargo-deny in CI is
-# the license gate). The SBOM ships as a release asset and gets an
-# in-toto attestation (actions/attest --sbom-path) under the workflow's
-# OIDC identity, stored in GitHub's attestation store like the SLSA
-# provenance.
-#
-# The checkouts use persist-credentials: false: no job pushes to the
-# git remote (the release job's tag fetch works unauthenticated — the
-# repo is public), so the GITHUB_TOKEN never sits in .git/config
-# inside a workspace.
-#
-# Signing and provenance follow flue's pattern: the release job
-# Sigstore-keyless-signs each binary (cosign sign-blob under the
-# GitHub OIDC identity), and one sigstore bundle file per binary
-# (signature, certificate, chain, and the Rekor transparency-log
-# entry) ships in the release and is covered by SHA256SUMS, so a
-# consumer verifies offline with cosign verify-blob --bundle — no
-# registry or network lookup. The build job SLSA-attests the binary
-# (actions/attest with no predicate: the SLSA v1 provenance predicate
-# is generated from the workflow's OIDC claims) into GitHub's
-# attestation store; that attestation is queryable via
-# `gh attestation` / the API and is deliberately not a release asset.
-#
-# The full trust chain, end to end:
-#
-#   build job    SLSA v1 provenance, subject = the release binary
-#                (actions/attest, no predicate → auto-generated).
-#   release job  SBOM (SPDX from Cargo.lock) attested with the binary
-#                as a *second* subject — the attestation binds the
-#                SBOM to the exact artifact it describes, not just to
-#                this workflow (the SBOM and the binary are both
-#                subjects of one in-toto statement).
-#   release job  cosign keyless blob signatures per binary + per
-#                SHA256SUMS, each with its bundle shipped as an
-#                asset; the SHA256SUMS signature covers the whole
-#                asset set (binaries, bundles, SBOM) as a unit.
-#   release job  the signatures are *verified* before publish
-#                (cosign verify-blob against the bundle + this
-#                workflow's OIDC identity), so a broken signing setup
-#                fails the run instead of shipping.
-#
-# Verification recipes for consumers live in docs/verifying.md —
-# identity, issuer, and the exact commands, copy-pasteable.
+# Release — build the apse binary on a `v*` tag push and publish it as
+# a GitHub Release (binary + SHA256SUMS + sigstore bundles + SBOM;
+# the release body is the annotated tag's message). Rationale for the
+# runner/toolchain pinning, the SHA-pinned actions, the SBOM/attest/
+# cosign trust chain, and the arch matrix: AGENTS.md (release.yml
+# layout note) and docs/verifying.md (the consumer-side verification
+# recipes for the assets this workflow produces).
 
 name: Release
 
@@ -137,16 +47,9 @@ jobs:
           tag="${GITHUB_REF_NAME#v}"
           echo "tag=${tag}" >> "${GITHUB_OUTPUT}"
       - name: Rust toolchain (pinned by rust-toolchain.toml)
-        # The runner image ships rustup, so no third-party action is
-        # needed (see the header); the pin in rust-toolchain.toml is
-        # what the release builds with — reproducible across runner
-        # image updates, which is the point of the pin. Install it
-        # explicitly (not auto-install, which rustup is deprecating),
-        # report the exact toolchain in the log so each release is
-        # auditable down to the compiler version, and fail loudly if
-        # the pin is older than the rust-version floor in Cargo.toml
-        # (cargo would refuse the build anyway, with a less actionable
-        # message).
+        # The runner image ships rustup; explicit install (not
+        # auto-install, which rustup is deprecating). The toolchain
+        # versions go in the log so each release is auditable.
         run: |
           set -euo pipefail
           rustup toolchain install
@@ -180,12 +83,10 @@ jobs:
           # here: the CLI parses, and the ELF arch it declares is the
           # one that just executed.
           "$bin" --help >/dev/null
-      # SLSA build provenance for the exact bytes the release is made
-      # from: no predicate input, so the action generates the SLSA v1
-      # provenance predicate from the workflow's OIDC claims (source =
-      # this repo at the pushed tag's commit, builder = this job) and
-      # persists it in GitHub's attestation store — queryable via
-      # `gh attestation` / the API, deliberately not a release asset.
+      # SLSA v1 provenance for the exact artifact bytes, generated from
+      # the workflow's OIDC claims (no predicate input). Stored in
+      # GitHub's attestation store (`gh attestation`), deliberately not
+      # a release asset.
       - name: Attest the release binary (SLSA provenance)
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
@@ -252,12 +153,9 @@ jobs:
         run: |
           set -euo pipefail
           echo "tag=${GITHUB_REF_NAME#v}" >> "${GITHUB_OUTPUT}"
-      # The SBOM documents the Cargo.lock dependency graph this release
-      # was built from (syft's rust-cargo-lock cataloger; see the header
-      # for what that does and does not cover). Written to the
-      # workspace, uploaded as a release asset below, and attested after
-      # this. The SHA is the same v0.24.4 pin as cert-manager-webhook-
-      # hostup's release workflow — one syft version across both repos.
+      # SPDX SBOM of the Cargo.lock dependency graph (syft's
+      # rust-cargo-lock cataloger). License fields are NOASSERTION —
+      # cargo-deny in CI is the license gate.
       - name: Generate SBOM
         uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
         with:
@@ -265,18 +163,8 @@ jobs:
           format: spdx-json
           upload-release-assets: false
           upload-artifact: false
-      # Attest the SBOM with a Sigstore-signed in-toto attestation bound
-      # to this workflow's OIDC identity, stored in GitHub's
-      # attestations API (the same store as the build job's SLSA
-      # provenance — queryable via `gh attestation`) and deliberately
-      # not a separate asset; the SPDX file itself is the release asset.
-      # The release binary (downloaded above) joins as a second
-      # subject: one statement then binds the SBOM to the exact
-      # artifact it describes — the SBOM↔binary link the workflow-
-      # only attestation left open (see the header's trust-chain
-      # diagram). The binary is attested in the build job too (SLSA
-      # provenance, subject = the binary alone); the two attestations
-      # are complementary, not redundant.
+      # Attest the SBOM under this workflow's OIDC identity (the SPDX
+      # file itself is the release asset, the attestation is not).
       - name: Attest the SBOM (bound to the release binary)
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
@@ -290,16 +178,11 @@ jobs:
         uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
         with:
           cosign-release: v3.1.6
-      # One sigstore bundle per signed file, next to it: the bundle
-      # carries the signature, the Fulcio certificate, and the Rekor
-      # transparency-log entry, so a consumer verifies offline with
-      # cosign verify-blob <file> --bundle <file>.sigstore.json — no
-      # registry or network lookup needed. The identity is this
-      # workflow at the pushed ref, under the GitHub Actions OIDC
-      # issuer. The glob excludes *.sigstore.json, so the bundles
-      # created here are not iterated; SHA256SUMS is signed after it
-      # is generated (below), so the whole asset set is covered by a
-      # signature of its own.
+      # One sigstore bundle per signed file (signature + Fulcio
+      # certificate + Rekor entry), so consumers verify offline with
+      # `cosign verify-blob --bundle` — recipes in docs/verifying.md.
+      # The glob skips *.sigstore.json; SHA256SUMS is signed after it
+      # is generated.
       - name: Sign the release binaries (Sigstore keyless)
         run: |
           set -euo pipefail
@@ -315,24 +198,17 @@ jobs:
         # apse_* covers the binaries and their .sigstore.json bundles;
         # the SBOM joins the sums as well (it ships in the release too).
         run: sha256sum apse_* sbom.spdx.json > SHA256SUMS
-      # SHA256SUMS gets its own bundle: the sums cover binaries,
-      # bundles, and the SBOM, and this signature makes the *set*
-      # verifiable as a unit — a consumer trusts one signature over
-      # the whole asset list instead of hashing each file by hand.
+      # Signing the sums makes the whole asset set verifiable as a
+      # unit — one signature over the asset list.
       - name: Sign SHA256SUMS (Sigstore keyless)
         run: |
           set -euo pipefail
           cosign sign-blob --yes --bundle SHA256SUMS.sigstore.json SHA256SUMS
-      # Verify every signature this job just made, before anything is
-      # published: each bundle must verify against the binary/sums it
-      # was made from, under this workflow's OIDC identity. The
-      # certificate's identity is the workflow *file path* at the
-      # pushed ref (verified against the v0.2.0 bundle's Fulcio SAN:
-      # .../workflows/release.yml@refs/tags/v0.2.0) — NOT
-      # ${GITHUB_WORKFLOW}, which is the workflow's *name* ("Release")
-      # and would never match. The same string docs/verifying.md pins
-      # for consumers. A mismatch (broken signing setup, wrong
-      # identity) fails the run here, not in a consumer's hands.
+      # Self-check before publish: a broken signing setup fails the
+      # run here, not in a consumer's hands. NOTE: the certificate's
+      # identity is the workflow *file path* at the pushed ref, NOT
+      # ${GITHUB_WORKFLOW} (the workflow's *name* — it never matches).
+      # docs/verifying.md pins the same string for consumers.
       - name: Verify the signatures (self-check before publish)
         run: |
           set -euo pipefail

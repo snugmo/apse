@@ -1,33 +1,10 @@
-# Socket-activated half of the prompt broker (phase 6.5).
-#
-# Owns $XDG_RUNTIME_DIR/apse-broker, the Unix stream socket an
-# apse proxy (`apse wayland --proxy`) connects to. Each
-# connection carries one N-D-JSON line of one of three kinds
-# (dispatched on the `kind` field): a `clipboard-read`
-# request/response (the clipboard gate dropped a foreign read and
-# wants the user's consent), a one-way `clipboard-write`
-# notification (the app wrote to a selection; the broker notifies
-# and never answers), or a `clipboard-arm` request (from `apse
-# arm`: the broker answers a one-shot ack that pre-authorizes the
-# next matching read into that instance — decision #53). The
-# activated service runs the broker itself (see
+# Socket-activated half of the prompt broker: owns
+# $XDG_RUNTIME_DIR/apse-broker, the Unix stream socket an apse proxy
+# (`apse wayland --proxy`) connects to. One N-D-JSON request per
+# connection, dispatched on the `kind` field (clipboard-read /
+# clipboard-write / clipboard-arm; protocol: README.md and PLAN.md
+# decision #53). The activated service runs the broker itself (see
 # apse-broker.service).
-#
-# The broker is a host-side, in-session service on purpose: it must
-# reach the session bus (notify-send) and must outlive any one app
-# instance.
-#
-# The session decision socket the broker binds at startup (while it
-# waits for the user) lives in $XDG_RUNTIME_DIR/apse, the same
-# user-private directory the per-instance runtime dirs live in. A
-# keybinding / notification action / any program answers with:
-#   apse decide                        # list the pending prompts
-#   apse decide --decision allow       # (or =deny; --prompt <id>
-#                                        # targets a named one)
-#   apse arm                           # pre-authorize the next
-#                                        # paste into the focused
-#                                        # (or named) instance
-# A timeout (default 30 s) is a deny. Every failure path fails closed.
 [Unit]
 Description=apse prompt broker socket
 PartOf=graphical-session.target
@@ -35,9 +12,9 @@ After=graphical-session.target
 PropagatesStopTo=%N.service
 
 [Socket]
-# The socket file itself. (The *decision* socket the broker binds at
-# startup goes under apse/, which the broker process creates and
-# chmods 0700 itself — see apse::broker.)
+# (The *decision* socket the broker binds at startup goes under
+# apse/, which the broker creates and chmods 0700 itself — see
+# apse::broker.)
 ListenStream=%t/apse-broker
 SocketMode=0600
 

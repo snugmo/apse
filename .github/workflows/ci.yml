@@ -1,45 +1,20 @@
-# apse CI.
+# apse CI: compile, the two generated-table sync-checks (wlr_tables.rs
+# via cargo check, interfaces.rs via the generator + git diff), rustfmt,
+# clippy, actionlint, cargo-deny, and the test suite. Rationale for the
+# steps: AGENTS.md (ci.yml layout note) and README.md. The doc-reference
+# check (scripts/check_doc_refs.py) is deliberately NOT here: the
+# shallow clone lacks the history its commit-hash check needs — it is a
+# manual, full-clone tool.
 #
-# The single job does, in this order:
+# Two environment quirks the steps below handle:
+# - Ubuntu 24.04+ enables kernel.apparmor_restrict_unprivileged_userns
+#   =1, which denies the sandbox's uid/gid map; the step enables it
+#   hard so the suite can't silently skip.
+# - The test step runs single-threaded: several tests mutate the
+#   process environment and fork (LESSONS #15/#16).
 #
-# 1. `cargo check --all-targets --locked` — compiles the whole graph
-#    (which extracts the cargo-registry sources the table generator
-#    reads) and, as a side effect, is the sync check for
-#    src/proxy/wlr_tables.rs: that file is a
-#    wayland_scanner::generate_interfaces! expansion over the vendored
-#    protocols/*.xml, rebuilt by the compiler on every build, so a
-#    protocol-XML change that breaks or alters the table is caught
-#    here, not by a file diff.
-#
-# 2. `python3 scripts/gen_interface_table.py` + `git diff --exit-code`
-#    on the output — the sync check for src/proxy/interfaces.rs (the
-#    *static* name -> Interface table; that one is a checked-in file,
-#    so it is diffed instead of recompiled). If a protocol XML (in
-#    wayland-protocols, in wayland-client's wayland.xml, or vendored
-#    under protocols/) adds or renames an interface and the table is
-#    not regenerated, this step fails the build.
-#
-# 3. the usual gates: rustfmt, clippy (deny warnings), actionlint,
-#    cargo-deny (dependency policy), the test suite. (The doc-
-#    reference check, scripts/check_doc_refs.py, is deliberately NOT
-#    here: actions/checkout shallow-clones by default (fetch-depth 1),
-#    so the cited commit hashes don't exist in the clone and the
-#    hash-existence check can't run — it's a manual, full-clone tool.)
-#
-# The test step needs one environment tweak first: Ubuntu 24.04+
-# (the `ubuntu-latest` runner is 26.04) enables
-# kernel.apparmor_restrict_unprivileged_userns=1 by default, which
-# lets an unprivileged process create a user namespace but denies
-# its setgroups write — the sandbox cannot map its uid/gid.
-# Without the tweak the 14 hard-asserting sandbox tests fail; with
-# the new probe-and-skip guards they would skip cleanly instead,
-# but a silently skipped sandbox suite makes this CI meaningless,
-# so we enable the namespaces on the runner rather than accept the
-# skip.
-#
-# Runs on pushes to main only (no other branches, no pull requests):
-# this is a single-developer repo, so the main push is the merge
-# point and the gate for it.
+# Runs on pushes to main only: single-developer repo, main is the merge
+# point.
 
 name: CI
 
@@ -54,14 +29,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Rust toolchain (pinned by rust-toolchain.toml)
-        # rust-toolchain.toml pins the exact toolchain (with rustfmt +
-        # clippy) so local, CI and release builds all use the same
-        # compiler and the same rustfmt/clippy behaviour — an
-        # unpinned "stable" drifted between the dev box and the runner
-        # image once already (LESSONS #102). The runner image ships
-        # rustup, so no third-party action is needed; the install is
-        # explicit (not auto-install, which rustup is deprecating) and
-        # records the exact versions in the log for auditability.
+        # The toolchain comes from rust-toolchain.toml (pinning keeps
+        # rustfmt/clippy identical everywhere — LESSONS #102). The
+        # runner image ships rustup; explicit install (not
+        # auto-install, which rustup is deprecating), versions logged.
         run: |
           rustup toolchain install
           rustup --version && rustc --version && cargo --version
@@ -82,25 +53,18 @@ jobs:
         run: cargo clippy --all-targets --locked -- -D warnings
 
       - name: Actionlint (workflow lint)
-        # The config (.github/actionlint.yaml — the runner labels this
-        # actionlint release's table predates) is read automatically.
-        # Version-pinned `go install`: the module proxy verifies via
-        # the checksum DB, so no third-party *action* runs here (the
-        # release workflow's SHA-pinning policy applies to its own
-        # actions; CI runs on the mutable ubuntu-latest label and
-        # now SHA-pins actions/checkout as well — the deliberate
-        # CI/deviator note in AGENTS.md predates that change).
+        # Version-pinned `go install` (no third-party action; the
+        # module proxy verifies via the checksum DB). The config
+        # (.github/actionlint.yaml) is auto-detected — it declares the
+        # ubuntu-latest label this release's table predates.
         run: |
           go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
           "$(go env GOPATH)/bin/actionlint"
 
       - name: Dependency policy (cargo-deny)
-        # deny.toml: license allow-list (the AGPL-3.0 policy as a
-        # checked fact), RUSTSEC advisories, version bans, sources.
-        # It paid for itself immediately — the first run caught
-        # RUSTSEC-2026-0649 in the pinned serde_json (fixed in
-        # 3349ad1). Version-pinned `cargo install --locked`: crates.io
-        # + the lockfile, no third-party action.
+        # deny.toml: license allow-list, RUSTSEC advisories, version
+        # bans, sources. Version-pinned `cargo install --locked`:
+        # no third-party action.
         run: |
           cargo install cargo-deny --locked --version 0.22.3
           cargo deny check
@@ -116,13 +80,6 @@ jobs:
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
 
       - name: Test
-        # Single-threaded on purpose: several tests mutate the process
-        # environment (`std::env::set_var`/`remove_var` — C `setenv`/
-        # `unsetenv`) to exercise socket activation and the CLI, and
-        # those are undefined behaviour when any *other* test thread
-        # reads the environment concurrently (`temp_dir`, xdg, clap
-        # `getenv`). Single-threading removes the race; the suite is
-        # already dominated by the SANDBOX_LOCK-serialised sandbox
-        # tests, so it costs ~nothing (see LESSONS.md, the
-        # fork/thread-info entry and the env-mutation entry).
+        # Single-threaded on purpose: env mutation + fork in tests are
+        # UB against concurrent test threads (LESSONS #15/#16).
         run: cargo test --locked -- --test-threads=1
