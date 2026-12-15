@@ -20,7 +20,7 @@
 //! verdict answers EPERM rather than hanging the app — #32).
 
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -366,7 +366,12 @@ fn pidfd_getfd(pidfd: RawFd, target_fd: i32) -> Result<OwnedFd> {
 /// this thread. Each notification is dispatched by syscall number
 /// ([`handle_notif`]); a notification for a dead/already-reaped app
 /// is dropped.
-pub(crate) fn supervisor(notify: OwnedFd, caps: CapabilitySet, stop: Arc<AtomicBool>) {
+pub(crate) fn supervisor(
+    notify: OwnedFd,
+    caps: CapabilitySet,
+    stop: Arc<AtomicBool>,
+    scratch_root: std::path::PathBuf,
+) {
     let fd = notify.as_raw_fd();
     let mut pfd = libc::pollfd {
         fd,
@@ -396,7 +401,7 @@ pub(crate) fn supervisor(notify: OwnedFd, caps: CapabilitySet, stop: Arc<AtomicB
         }
         match recv_notif(fd) {
             Ok(notif) => {
-                if let Err(e) = handle_notif(fd, &notif, &caps) {
+                if let Err(e) = handle_notif(fd, &notif, &caps, &scratch_root) {
                     log::warn!("supervisor: handling notification {}: {e:#}", notif.id);
                     // A failed verdict must not hang the app: fail
                     // closed with EPERM.
@@ -414,9 +419,14 @@ pub(crate) fn supervisor(notify: OwnedFd, caps: CapabilitySet, stop: Arc<AtomicB
     }
 }
 
-fn handle_notif(fd: RawFd, notif: &SeccompNotif, caps: &CapabilitySet) -> Result<()> {
+fn handle_notif(
+    fd: RawFd,
+    notif: &SeccompNotif,
+    caps: &CapabilitySet,
+    scratch_root: &Path,
+) -> Result<()> {
     match notif.data.nr {
-        SYS_OPENAT | SYS_OPENAT2 => handle_open(fd, notif, caps),
+        SYS_OPENAT | SYS_OPENAT2 => handle_open(fd, notif, caps, scratch_root),
         SYS_CONNECT | SYS_BIND => handle_connect_bind(fd, notif, caps),
         SYS_SENDTO | SYS_SENDMSG | SYS_SENDMMSG => handle_send(fd, notif, caps),
         // The combined filter traps exactly the syscalls above; any
@@ -434,7 +444,12 @@ fn handle_notif(fd: RawFd, notif: &SeccompNotif, caps: &CapabilitySet) -> Result
 
 /// `openat`/`openat2`: resolve the target path, classify the access
 /// mode, and confirm it lies inside a granted subtree.
-fn handle_open(fd: RawFd, notif: &SeccompNotif, caps: &CapabilitySet) -> Result<()> {
+fn handle_open(
+    fd: RawFd,
+    notif: &SeccompNotif,
+    caps: &CapabilitySet,
+    scratch_root: &Path,
+) -> Result<()> {
     let pid = notif.pid;
     let dirfd = notif.data.args[0];
     let path_ptr = notif.data.args[1];
@@ -442,6 +457,15 @@ fn handle_open(fd: RawFd, notif: &SeccompNotif, caps: &CapabilitySet) -> Result<
     let raw = read_notif_path(pid, path_ptr)
         .with_context(|| format!("reading the open path from pid {pid} (notif {})", notif.id))?;
     let resolved = resolve_notif_path(pid, dirfd, &raw)?;
+    // The chroot path-translation (decision #62): the app runs
+    // chrooted into the new root, so a *relative* openat resolves
+    // through `/proc/<pid>/...` to the host-side scratch path
+    // (`{scratch}/root/...`) — a string no grant contains, which
+    // would false-deny a path the Landlock floor (inode-based)
+    // allows. Translate the scratch-root prefix away before the
+    // coverage check; the translation can only narrow what is
+    // allowed (see `strip_scratch_root`).
+    let checked = strip_scratch_root(&resolved, scratch_root).unwrap_or(resolved.clone());
 
     let access = if notif.data.nr == SYS_OPENAT2 {
         let size = notif.data.args[3] as usize;
@@ -457,13 +481,59 @@ fn handle_open(fd: RawFd, notif: &SeccompNotif, caps: &CapabilitySet) -> Result<
         classify_access_from_flags(notif.data.args[2] as i32)
     };
 
-    if caps.path_covered_with_access(&resolved, access) {
-        log::debug!("supervisor: allow {access} {resolved:?}");
+    if caps.path_covered_with_access(&checked, access) {
+        log::debug!("supervisor: allow {access} {checked:?}");
         continue_notif(fd, notif.id).map_err(anyhow::Error::from)
     } else {
-        log::info!("supervisor: deny {access} {resolved:?} (not a granted subtree): EACCES");
+        log::info!("supervisor: deny {access} {checked:?} (not a granted subtree): EACCES");
         respond_notif_errno(fd, notif.id, libc::EACCES).map_err(anyhow::Error::from)
     }
+}
+
+/// The chroot path translation (decision #62): strip this run's
+/// scratch-root prefix (`{scratch}/root`) from a resolved path, so
+/// the host-side string the app's chrooted `openat`s resolve to is
+/// checked as the sandbox-side path the grants were built for.
+///
+/// **The translation can only narrow, never widen** — the holes it
+/// must not open, and why:
+///
+/// - It only ever fires on a path that starts with the literal
+///   prefix `{scratch}/root/` (component-aligned — `/rootx/...`
+///   does not match). The scratch dir is `0700`, user-owned, and
+///   the build's; the app cannot create, write, or guess paths
+///   under it (it is chrooted *inside* `{scratch}/root` and has no
+///   way to name its own parent), so a path presented with this
+///   prefix can only be one the resolution machinery produced for
+///   a real sandbox-side target.
+/// - What replaces it is strictly the suffix: the same dentry seen
+///   from inside the root. The suffix is then checked against the
+///   grants exactly like any other path — a suffix outside every
+///   grant is still denied (the translation moves the string, it
+///   never invents permission).
+/// - `..` traversal cannot sneak through: the strip is a pure
+///   prefix removal; the suffix keeps whatever components it had,
+///   and `path_covered_with_access` matches component-wise on the
+///   canonical grant paths — a `..` in the suffix resolves to
+///   nothing the grants contain unless a grant itself covers it.
+/// - The Landlock floor is unchanged and inode-based — it was the
+///   floor that allowed these inodes all along; this only stops the
+///   *supervisor's* string check from false-denying them. A path
+///   the floor denies stays denied regardless of the string.
+///
+/// `None` when the path does not carry the prefix (the common case:
+/// absolute sandbox-side paths resolve straight through).
+fn strip_scratch_root(path: &Path, scratch_root: &Path) -> Option<PathBuf> {
+    let rest = path.strip_prefix(scratch_root).ok()?;
+    let s = rest.to_string_lossy().into_owned();
+    // Component-aligned: an empty suffix would be the root itself
+    // (not a path the app can present), and a suffix starting mid-
+    // component is not the prefix at all.
+    if s.is_empty() {
+        return None;
+    }
+    let stripped = std::path::PathBuf::from(format!("/{s}"));
+    Some(stripped)
 }
 
 /// `connect`/`bind`: only AF_UNIX is mediated (by pathname, against
@@ -817,6 +887,58 @@ mod tests {
     /// A read of a base-granted path goes through the openat
     /// notification and is allowed — the app sees the host's file.
     ///
+    /// decision #62: the chroot path translation. The scratch-root
+    /// prefix is stripped component-aligned; a suffix outside every
+    /// grant is still denied (the translation narrows, never widens);
+    /// `..` in the suffix resolves to nothing the grants contain.
+    #[test]
+    fn strip_scratch_root_narrows_but_never_widens() {
+        let root = std::path::Path::new("/var/tmp/.apse/Goose-1/root");
+        // The field case: the app's chrooted openat resolved through
+        // /proc to the host-side scratch path.
+        assert_eq!(
+            strip_scratch_root(
+                std::path::Path::new(
+                    "/var/tmp/.apse/Goose-1/root/var/home/jnohlgard/.local/state/goose/logs/x.jsonl"
+                ),
+                root,
+            )
+            .as_deref(),
+            Some(std::path::Path::new(
+                "/var/home/jnohlgard/.local/state/goose/logs/x.jsonl"
+            )),
+        );
+        // Not the prefix: no translation.
+        assert_eq!(
+            strip_scratch_root(std::path::Path::new("/etc/hosts"), root),
+            None,
+        );
+        // Component-aligned only: `/rootx/...` is NOT the prefix.
+        assert_eq!(
+            strip_scratch_root(
+                std::path::Path::new("/var/tmp/.apse/Goose-1/rootx/etc/hosts"),
+                root,
+            ),
+            None,
+        );
+        // The root itself: no suffix, no translation.
+        assert_eq!(
+            strip_scratch_root(std::path::Path::new("/var/tmp/.apse/Goose-1/root"), root),
+            None,
+        );
+        // `..` in the suffix: kept verbatim — the coverage check
+        // matches it component-wise against the grants and finds
+        // nothing (a denied path stays denied).
+        assert_eq!(
+            strip_scratch_root(
+                std::path::Path::new("/var/tmp/.apse/Goose-1/root/../../etc/shadow"),
+                root,
+            )
+            .as_deref(),
+            Some(std::path::Path::new("/../../etc/shadow")),
+        );
+    }
+
     /// The probe is `/etc/os-release` (granted via the base `/etc`
     /// read grant), not `/etc/hostname`: the latter is a bare newline
     /// on this host, which would make any content assertion vacuous.

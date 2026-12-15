@@ -947,8 +947,18 @@ fn s_branch(state: RunState, child: Pid) -> Result<i32> {
             {
                 Ok(caps) => {
                     let stop2 = Arc::clone(&stop);
+                    // decision #62: the chroot path translation —
+                    // the app's chrooted openats resolve through
+                    // /proc to the host-side scratch path; the
+                    // supervisor strips this prefix before the
+                    // coverage check. Same string the build used
+                    // (`rootfs_scratch_dir` + "/root").
+                    let scratch_root = std::path::PathBuf::from(format!(
+                        "{}/root",
+                        mounts::rootfs_scratch_dir(state.config)
+                    ));
                     supervisor = Some(std::thread::spawn(move || {
-                        supervise::supervisor(notify, caps, stop2)
+                        supervise::supervisor(notify, caps, stop2, scratch_root)
                     }));
                 }
                 Err(e) => {
