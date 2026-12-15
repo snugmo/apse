@@ -43,21 +43,12 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     cli.validate()?;
 
-    // Restore the process name. Every self re-exec in the stack
-    // (the MCS narrowing, the SIGHUP rebuild) execs `/proc/self/exe`,
-    // and the kernel sets the comm to the executed path's basename —
-    // "exe" — which would break name-based observation of re-exec'd
-    // processes (ps, the journal, the audit log's comm field). The
-    // write runs on every main() pass, so a re-exec'd instance
-    // fixes its own name on the second pass; A and B inherit the
-    // name at fork, and B's later app exec takes the app's. A
-    // failed write only costs the cosmetic name (unconfined mode:
-    // the name is already "apse" from the binary, the write is a
-    // no-op).
-    // The bare name (no newline): this kernel's comm writer no longer
-    // strips a trailing one (7.2.11 `comm_write` copies into a
-    // zero-padded buffer and passes it to `set_task_comm` as-is), so
-    // a newline would land *inside* the 15-char comm.
+    // Restore the process name: every self re-exec in the stack
+    // execs `/proc/self/exe`, and the kernel sets the comm to the
+    // executed path's basename — "exe". The bare name (no newline):
+    // this kernel's comm writer copies the buffer into `set_task_comm`
+    // as-is, so a trailing newline would land inside the 15-char comm.
+    // A failed write only costs the cosmetic name.
     let comm = c"apse";
     // SAFETY: both pointers are c-string literals — valid and
     // NUL-terminated; `comm` is valid for the byte count written.
@@ -449,8 +440,7 @@ fn run_proxy(args: &WaylandArgs) -> Result<()> {
         &public,
         &apse::proxy::RelayConfig {
             tagged_path: tagged_path.clone(),
-            // One full clone here (what the loop used to do); every
-            // relay the loop spawns then shares it by refcount.
+            // One clone; every relay the loop spawns shares it by refcount.
             policy: Arc::new(policy.clone()),
             clipboard,
             audit,

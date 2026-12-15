@@ -495,34 +495,15 @@ fn handle_open(
 /// the host-side string the app's chrooted `openat`s resolve to is
 /// checked as the sandbox-side path the grants were built for.
 ///
-/// **The translation can only narrow, never widen** — the holes it
-/// must not open, and why:
+/// **The translation can only narrow, never widen**: it fires only on
+/// a literal, component-aligned `{scratch}/root/` prefix (the app
+/// cannot create or name paths under that `0700` dir); what replaces
+/// it is strictly the suffix — the same dentry seen from inside the
+/// root — which is then checked against the grants exactly like any
+/// other path. The Landlock floor is unchanged (inode-based); this
+/// only stops the *supervisor's* string check from false-denying.
 ///
-/// - It only ever fires on a path that starts with the literal
-///   prefix `{scratch}/root/` (component-aligned — `/rootx/...`
-///   does not match). The scratch dir is `0700`, user-owned, and
-///   the build's; the app cannot create, write, or guess paths
-///   under it (it is chrooted *inside* `{scratch}/root` and has no
-///   way to name its own parent), so a path presented with this
-///   prefix can only be one the resolution machinery produced for
-///   a real sandbox-side target.
-/// - What replaces it is strictly the suffix: the same dentry seen
-///   from inside the root. The suffix is then checked against the
-///   grants exactly like any other path — a suffix outside every
-///   grant is still denied (the translation moves the string, it
-///   never invents permission).
-/// - `..` traversal cannot sneak through: the strip is a pure
-///   prefix removal; the suffix keeps whatever components it had,
-///   and `path_covered_with_access` matches component-wise on the
-///   canonical grant paths — a `..` in the suffix resolves to
-///   nothing the grants contain unless a grant itself covers it.
-/// - The Landlock floor is unchanged and inode-based — it was the
-///   floor that allowed these inodes all along; this only stops the
-///   *supervisor's* string check from false-denying them. A path
-///   the floor denies stays denied regardless of the string.
-///
-/// `None` when the path does not carry the prefix (the common case:
-/// absolute sandbox-side paths resolve straight through).
+/// `None` when the path does not carry the prefix (the common case).
 fn strip_scratch_root(path: &Path, scratch_root: &Path) -> Option<PathBuf> {
     let rest = path.strip_prefix(scratch_root).ok()?;
     let s = rest.to_string_lossy().into_owned();
@@ -598,32 +579,18 @@ fn handle_connect_bind(fd: RawFd, notif: &SeccompNotif, caps: &CapabilitySet) ->
 
 /// Is `op` on the pathname AF_UNIX socket `path` allowed?
 ///
-/// Two grant sources, in order:
-///
-/// 1. The explicit socket grants (`caps.unix_socket_allowed`) — the
-///    per-instance dir's subtree (the tagged Wayland socket) and the
-///    profile's `unix_sockets`. These are `Connect`-mode: client-side
-///    use of an existing socket.
-/// 2. The **filesystem grants**: a pathname socket the app may
-///    *write* (inside a `ReadWrite` fs grant — `/tmp`, the private
-///    home/XDG tree, the instance dir, the profile's `rw_binds`) is
-///    the app's **own** socket, and the app must be able to create
-///    and use it. Without this fallback every `bind(2)` was denied
-///    everywhere — no apse grant ever had `ConnectBind` mode — which
-///    broke every app that offers a service at a pathname socket
-///    (Chromium's SingletonSocket; the field case that found this).
-///    Landlock already enforces the write side of the same grants,
-///    so this only stops the supervisor from contradicting the floor:
-///    a path the floor would deny the write to is denied here too.
-///    `Send` follows the same rule (a connected/dgram send on the
-///    app's own socket).
+/// Two grant sources, in order: the explicit socket grants
+/// (`caps.unix_socket_allowed`), then the **filesystem grants** — a
+/// pathname socket the app may *write* is the app's **own** socket
+/// (decision #59a: without this fallback every `bind(2)` is denied,
+/// since no apse grant has `ConnectBind` mode), and `Send` follows
+/// the same rule. Landlock already enforces the write side of the
+/// same grants, so the fallback only stops the supervisor from
+/// contradicting the floor.
 ///
 /// The path is matched as the app presents it (the sandbox-side
 /// string); the fs grants are canonicalised at construction, so a
-/// divergent canonicalisation would under-match — the same caveat
-/// the openat mediation lives with (its paths come resolved through
-/// `resolve_notif_path`; the sockaddr path is whatever the app put
-/// in the sockaddr).
+/// divergent canonicalisation would under-match.
 fn socket_op_allowed(caps: &CapabilitySet, path: &Path, op: UnixSocketOp) -> bool {
     if caps.unix_socket_allowed(path, op) {
         return true;

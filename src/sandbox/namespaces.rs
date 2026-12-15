@@ -60,28 +60,11 @@ pub(crate) fn cgroup_name_for(app_id: &str, instance_id: &str) -> String {
 }
 
 /// The derivation key of the per-instance `/etc/machine-id`
-/// (task 8.12): a stable FNV-1a 64 of the mode and the identity
-/// inputs, hex-encoded to the 32-character sd-id128 string form
-/// (the same shape `systemd-id128 machine-id --app-specific=<id>`
-/// takes as its key — the derivation itself is the keyed hash the
-/// app-specific id is built from, `sd_id128_get_machine(3)`).
-///
-/// The key is **per-instance by default** (the host's machine-id
-/// never reaches the app, and the id is stable across runs of the
-/// same instance); `--machine-id=per-app` drops the instance id
-/// from the key so every instance of one app shares an identity —
-/// the licensing-friendly mode (machine-id-keyed licensing would
-/// otherwise read each instance as a separate seat, and repeated
-/// activations of one license key from many machine-ids in a short
-/// window are exactly what vendor abuse detection flags).
-///
-/// FNV-1a (the same hash `mcs::instance_category` uses) is a
-/// *key derivation*, not a security primitive: the property that
-/// matters is that the host machine-id cannot be recovered from the
-/// derived id (a one-way keyed hash over it), which FNV-1a over a
-/// secret-prefixed input gives in practice for this purpose. A
-/// cryptographically stronger KDF would need a new dependency; the
-/// id is an identity, not a secret.
+/// (task 8.12, decision #59): a stable FNV-1a 64 of the mode and the
+/// identity inputs, hex-encoded to the 32-character sd-id128 form.
+/// FNV-1a is a *key derivation*, not a security primitive — the id is
+/// an identity, not a secret (PLAN.md decision #59 covers the mode
+/// semantics and the licensing rationale).
 pub(crate) fn machine_id_key(
     mode: super::MachineIdMode,
     app_id: &str,

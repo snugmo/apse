@@ -110,11 +110,11 @@ fn write_map_file(path: &str, contents: &str) -> Result<()> {
     Ok(())
 }
 
-/// Verify the post-map credential state (the old `drop_ns_root` was
-/// a privilege drop; with the single-extent map there is nothing to
-/// drop — the identity is the real uid from the start, locked in by
-/// the map itself). Everything here is a *check*, and a failure
-/// aborts the sandbox setup (exit 126) before the app is exec'd.
+/// Verify the post-map credential state. With the single-extent map
+/// there is nothing to drop — the identity is the real uid from the
+/// start, locked in by the map itself. Everything here is a
+/// *check*, and a failure aborts the sandbox setup (exit 126)
+/// before the app is exec'd.
 pub(crate) fn verify_locked(creds: &Credentials) -> Result<()> {
     check_resids(creds)?;
     check_caps_present()?;

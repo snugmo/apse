@@ -76,10 +76,9 @@ fn check(name: &str, expected: &Interface) {
 
 #[test]
 fn a1_signature_table_is_usable() {
-    // The statics must match each other (generated table vs. the backend's
-    // hand-written core tables for wl_display / wl_registry / wl_callback):
-    // if they disagreed, the client and a wayland-rs server would speak
-    // different wire formats for the same message.
+    // Generated table vs. the backend's hand-written core tables: if they
+    // disagreed, the client and a wayland-rs server would speak different
+    // wire formats for the same message.
     check("wl_registry", &WL_REGISTRY_INTERFACE);
     check("wl_data_offer", &WL_DATA_OFFER_INTERFACE);
     check("wl_data_device", &WL_DATA_DEVICE_INTERFACE);

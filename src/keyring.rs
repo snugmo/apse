@@ -156,16 +156,13 @@ pub fn bus_address(cfg: &Config) -> String {
 }
 
 /// The keyring store's home on the **host**:
-/// `$XDG_DATA_HOME/apse-keyring/<app-id>` (or `cfg.state_dir` when
-/// set, the test override). **Deliberately not the per-app state
-/// tree**: that tree's subdirs are bound over the sandbox's home and
-/// XDG dirs (decision #43), and the app runs as its real uid — a
-/// keyring file (or the plaintext passphrase file) parked inside a
-/// tree the sandbox can reach would defeat the whole "the sandbox
-/// uses the keyring but cannot extract it" boundary. This tree is
-/// bound nowhere and granted nowhere; the daemon reaches it
-/// host-side. Per-app, not per-instance: the secrets belong to the
-/// app, and instance 2 should not re-provision.
+/// `$XDG_DATA_HOME/apse-keyring/<app-id>` (or `cfg.state_dir`, the
+/// test override). **Deliberately not the per-app state tree**: its
+/// subdirs are bound over the sandbox's home/XDG dirs (decision
+/// #43), and a keyring file inside a tree the sandbox can reach
+/// would defeat the "uses the keyring but cannot extract it"
+/// boundary. This tree is bound and granted nowhere; per-app, not
+/// per-instance.
 fn keyring_root(cfg: &Config) -> Result<String> {
     match &cfg.state_dir {
         Some(d) => Ok(d.clone()),
@@ -192,9 +189,8 @@ fn default_passphrase_file(cfg: &Config) -> Result<String> {
     Ok(format!("{}/keyring-passphrase", keyring_root(cfg)?))
 }
 
-/// Generate a passphrase: 32 random bytes, hex-encoded (64 chars) —
-/// the same shape as the `openssl rand -hex 32` this replaces. 32
-/// bytes of entropy is far past what the daemon's KDF needs; the
+/// Generate a passphrase: 32 random bytes, hex-encoded (64 chars).
+/// 32 bytes of entropy is far past what the daemon's KDF needs; the
 /// keyring is local-only behind the private bus. No fallback path:
 /// a short read from `getrandom` is a hard error (a degenerate
 /// "random" passphrase is worse than none).

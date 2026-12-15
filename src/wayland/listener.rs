@@ -16,11 +16,7 @@ pub fn obtain_listener(args: &WaylandArgs) -> Result<(String, String, UnixListen
     let instance_id = args.instance_id.clone();
     if args.socket_activation {
         // The IDs come from --app-id/--instance-id (or the
-        // APSE_APP_ID / APSE_INSTANCE_ID environment variables). They
-        // used to be derived from the fd name, but that only worked for
-        // "app@instance" instance names and the socket unit sets
-        // FileDescriptorName=%i, so the name normally contains no '@' and
-        // the derivation panicked.
+        // APSE_APP_ID / APSE_INSTANCE_ID environment variables).
         // SAFETY: the crate consumes the activation fds and unsets
         // LISTEN_FDS, so nothing else will use them.
         match unsafe { sd_notify::listen_fds_with_names_and_unset_env() } {

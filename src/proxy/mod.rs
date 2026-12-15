@@ -469,11 +469,7 @@ struct RelayContext<'a> {
 ///
 /// The event loop borrows it; each accepted connection gets a
 /// clone for its relay thread (`spawn_relay`), which hands it
-/// (moved) to `Relay::new`. The per-connection clone is cheap —
-/// the path is a string copy, the policy is an `Arc`, the
-/// clipboard policy and the copy-out flag are `Copy`, and the
-/// audit/broker/release-map fields are the same values the loop
-/// used to clone argument-by-argument.
+/// (moved) to `Relay::new`. The per-connection clone is cheap.
 #[derive(Clone)]
 pub struct RelayConfig {
     /// The tagged listener's path: each relay's upstream
@@ -503,18 +499,13 @@ pub struct RelayConfig {
     pub release_map: Option<ReleaseMap>,
 }
 
-/// The shared state the copy-out gate's hold lifecycle mutates (Phase
-/// 9.4b): the gate itself, the clipboard gate (attribution
+/// The shared state the copy-out gate's hold lifecycle mutates
+/// (Phase 9.4b): the gate itself, the clipboard gate (attribution
 /// re-arm), the audit, the optional broker, the event loop's release
 /// map, and this relay's release-socketpair end. [`Relay::run`] and
 /// the unit tests build one from the same fields, so the hold trio's
-/// two big methods (`expire_held`, `release_held`) drive them without
-/// a full `Relay`. (`clear_release_map_entry` stays a separate
-/// three-argument primitive: it needs only the last two fields, and
-/// two more call sites — the destroy expiry in
-/// [`RelayContext::observe_selection_write`] and the relay-thread
-/// teardown in [`spawn_relay`] — have nothing else to build a context
-/// from.)
+/// two big methods (`expire_held`, `release_held`) can drive them
+/// without a full `Relay`.
 struct HeldCtx<'a> {
     /// The copy-out gate (Phase 6.5.9): holds the app's
     /// `set_selection` writes per selection until released or
@@ -1063,34 +1054,18 @@ impl<'a> RelayContext<'a> {
 
     // ---- Phase 6 + 9: a selection write or clear (the app's
     // `set_selection`). ----
-    // A client `set_selection` with a non-NULL source is the app
-    // placing data on that selection — the one direction that
-    // moves data *out* of the sandbox (the read-gate below covers
-    // the reverse); a NULL source clears it. No interceptor
-    // touches `set_selection`: the request is always forwarded.
-    // But two things happen here:
-    //
-    // * Phase 9: one audit record per event (`set` or `clear`).
-    //   The `set` records the *declaration* — the data itself is
-    //   served later, per mime, as the `serve` records (a `send`
-    //   event on the app's source objects), which is where the
-    //   payload size is measured. A `set` is always `own` (the
-    //   source is one this client created).
-    // * Phase 6: a copy-out *notification* (fire-and-forget) for a
-    //   `set` only — a `clear` places nothing, so there is nothing
-    //   to warn about. Fail-open: a missing/unreachable broker
-    //   only loses the notice; the write is forwarded regardless.
-    //   Rate-limited (Phase 6 follow-up): the gate fires at most
-    //   one per selection per window (one second by default) — a
-    //   rapid copier's burst of writes collapses to that; the
-    //   audit record above still lands for every write.
-    // Phase 6.5.9: the app destroying the source of a held write
-    // (a `wl_data_source.destroy` or a
-    // `zwp_primary_selection_source_v1.destroy`) expires it —
-    // the data the hold names is gone, so there is nothing left
-    // to release. A `set` that was *held* is the only write the
-    // relay never forwarded, so the source object is still alive
-    // (the compositor never learned of it) and can be destroyed.
+    // A client `set_selection` with a non-NULL source places data
+    // on that selection — the one direction that moves data *out*
+    // of the sandbox (the read-gate below covers the reverse); a
+    // NULL source clears it. Here: one audit record per event (the
+    // `set` records the *declaration*; the payload is served later
+    // as `serve` records, which is where its size is measured), a
+    // fire-and-forget copy-out notification for a `set` only
+    // (fail-open; rate-limited to one per selection per window),
+    // and the Phase 6.5.9 hold. A source `destroy` of a held write
+    // expires it — the data it names is gone. A *held* `set` was
+    // the only write the relay never forwarded, so its source
+    // object is still alive and can be destroyed.
     fn observe_selection_write(&mut self, parsed: &ParsedMessage) -> bool {
         if let Some((selection, write)) =
             ClipboardGate::set_selection(parsed.dir, parsed.sender, parsed.desc, parsed.msg)
@@ -1225,28 +1200,12 @@ impl<'a> RelayContext<'a> {
 
     // ---- Phase 2 + 3 (+ 5): the interceptors. ----
     // Only `wl_registry` and the `receive` requests of the two
-    // selection protocols (`wl_data_offer`, and
-    // `zwp_primary_selection_offer_v1` since Phase 5) are
-    // decided on; everything else is a straight pass-through.
-    //
-    // Phase 2, the global allowlist: a hidden global is never
-    // announced to the client, so the only way it could be
-    // reached is a `bind` of a name the client was never shown —
-    // the proxy rejects that with a fatal `invalid_object` error
-    // instead of letting the compositor create the object by name.
-    //
-    // Phase 3, the clipboard receive-gate: a `receive` (client →
-    // server) is the only request that hands a client-created fd
-    // to the selection owner for the owner to write into. Under
-    // `deny` the request is forwarded only when the data it reads
-    // is provably the app's own (a read-back of the selection or
-    // drag the app itself set); otherwise it is consumed silently
-    // — the compositor never serves it, the app's fd (an
-    // in-memory channel, see the fd sanity check) stays empty,
-    // and the app sees an empty clipboard read instead of
-    // crashing. An error here (a `receive` fd that is not an
-    // in-memory channel, in either policy) fails the connection
-    // closed.
+    // selection protocols are decided on; everything else is a
+    // straight pass-through. Phase 2 (the global allowlist) rejects
+    // a `bind` of a hidden global with a fatal `invalid_object`;
+    // Phase 3 (the receive-gate) consumes a `receive` of a foreign
+    // selection silently under `deny` (the app's fd stays empty —
+    // an empty read, not a crash). See [`RelayContext::intercept`].
     /// The interceptors (Phase 2+3+5+6+9): the selection read gate,
     /// the serve audit (the copy-out), and the global allowlist.
     /// Everything not matched is forwarded. (`down` is the socket
@@ -1768,9 +1727,7 @@ pub fn bind_listener(path: &Path) -> io::Result<UnixListener> {
 /// security context; the app's own connection (on the public socket)
 /// carries none.
 fn spawn_relay(app: UnixStream, cfg: &RelayConfig) -> io::Result<()> {
-    // The per-connection clone (the loop keeps its own): cheap — the
-    // policy is an `Arc`, and the rest is the same payload the loop
-    // used to pass argument-by-argument.
+    // The per-connection clone (the loop keeps its own).
     let cfg = cfg.clone();
     let tagged_path = &cfg.tagged_path;
     let copy_out_gate = cfg.copy_out_gate;

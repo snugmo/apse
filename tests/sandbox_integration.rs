@@ -1,61 +1,18 @@
-//! The in-process sandbox, integration-tested end to end through
-//! the real `apse run` subcommand (the built binary, spawned as a
-//! subprocess) with a small python3 probe as the app. The probe
-//! prints structured `KEY=VALUE` lines from inside the sandbox; the
-//! tests assert on them:
-//!
-//! * **identity** — non-root uid (locked: `setuid(0)` fails), the
-//!   single-extent `uid_map`, PID 1 of its own pid namespace, the
-//!   cgroup-namespace root `0::/`, the `apse-<app>-<instance>` hostname;
-//! * **the whitelist rootfs** — a fresh tmpfs root carrying only
-//!   the explicit binds (decision #54): the host's content trees
-//!   arrive as their own mounts, the uncarried trees (`/root`,
-//!   `/srv`, `/media`, `/mnt`, `/boot`) are simply absent, fresh
-//!   `/dev` (only the standard nodes), fresh `/sys` (`/sys/fs`
-//!   empty), fresh `/run` (only the per-instance tree), fresh
-//!   `/tmp`, a namespaced `/proc`; the app's `$HOME` is a private
-//!   per-app tree disconnected from the real home (decision #43);
-//! * **the Landlock floor** — writes denied outside the granted
-//!   subtrees (the ungranted `/run/user/<uid>` root) and allowed
-//!   inside them (the instance dir, `/tmp`, the private `$HOME`,
-//!   decision #43); read-granted paths unwritable; the seccomp
-//!   filter active (`PR_GET_SECCOMP` reports the filter mode);
-//! * **the network** — `shared` keeps the host netns (a host-side
-//!   listener is reachable through loopback); `--network=none`
-//!   denies `bind`/`connect` (even on loopback) and its netns
-//!   holds only loopback;
-//! * **the per-instance `/etc` (task 8.10)** — the generated
-//!   `hosts`/`hostname` (bound over the new root's `/etc` tree)
-//!   carry the sandbox's own name (`/etc/hostname` matches the UTS
-//!   hostname, the name resolves to loopback from the `hosts`
-//!   line), read-only;
-//! * **the tagged Wayland socket** — the app sees only the tagged
-//!   socket (`WAYLAND_DISPLAY` points at it; the only other entry
-//!   in the instance dir is the `etc` dir, task 8.10) and
-//!   connects through it; after the run the socket is no longer
-//!   served. Skipped without a running wlroots compositor;
-//! * **lifecycle** — `READY=1` sd-notify when the app is up;
-//!   SIGTERM forwarded to a handling app (clean exit 0), and
-//!   escalated to SIGKILL two seconds later for one that ignores
-//!   it (exit 137).
-//!
-//! Everything runs as a regular user (unprivileged user + mount +
-//! pid + cgroup + ipc + uts + net namespaces, the single-extent
-//! map, the Landlock floor, the seccomp-notify filter). The suite
-//! skips cleanly when `/usr/bin/python3` is absent, when the
-//! session `XDG_RUNTIME_DIR` is not the systemd-standard
-//! `/run/user/<uid>` (LESSONS.md #22), or when the environment
-//! will not grant an unprivileged user namespace — the run then
-//! fails before the fork, with a diagnostic naming the refused
-//! `unshare` or the setgroups write it denied (Ubuntu's AppArmor
-//! case; see `.github/workflows/ci.yml`).
+//! Integration tests of the in-process sandbox through the real
+//! `apse run` subcommand (the built binary as a subprocess) with a
+//! python3 probe as the app: identity, the whitelist rootfs
+//! (decision #54), the Landlock+seccomp floor, the network modes,
+//! the per-instance /etc (task 8.10) and derived machine-id
+//! (task 8.12), the tagged Wayland socket, and the lifecycle
+//! (sd-notify + TERM→KILL escalation). Plus the Vulkan wiring
+//! (decision #56).
 //!
 //! The *why* — the S→A→B pipeline, the whitelist rootfs, the
-//! Landlock + seccomp floor, the signal/lifecycle behaviour —
-//! lives in `README.md` (Architecture, What the sandboxed app
-//! sees, Threat model) and the decision log in `PLAN.md` (Phase
-//! 8.4 describes this suite; decisions #28, #43); keep this header
-//! a map, not a re-statement.
+//! floor, the lifecycle — lives in `README.md` and the decision
+//! log in `PLAN.md` (Phase 8.4 describes this suite; decisions
+//! #28, #43, #54). Skips cleanly when python3, a running
+//! wlroots compositor, or an unprivileged user namespace is
+//! unavailable (see `.github/workflows/ci.yml`).
 
 use std::io::{Read as _, Write as _};
 use std::net::TcpListener;
@@ -113,10 +70,8 @@ fn host_instance_dir(inst: &str) -> Option<PathBuf> {
     Some(session_xdg()?.join("apse").join(instance_name(inst)))
 }
 
-/// Remove a host instance directory — pre-run hermeticity (a fresh
-/// per-instance tree, no stale socket or state from a previous run)
-/// and post-run tidiness. A missing or half-removed directory is
-/// not an error.
+/// Remove a host instance directory — pre-run hermeticity and
+/// post-run tidiness; a missing directory is not an error.
 fn clean_instance(inst: &str) {
     if let Some(p) = host_instance_dir(inst) {
         let _ = std::fs::remove_dir_all(&p);
@@ -459,11 +414,10 @@ fn run_probe(
     }
     // Skip rather than fail when the environment simply will not
     // grant an unprivileged userns: either the `unshare` itself was
-    // refused, or (Ubuntu 24.04+'s AppArmor case) the unshare
-    // succeeded but the kernel/LSM denied the setgroups write that
-    // precedes the maps. A uid_map/gid_map rejection is *not* in
-    // this check — that is a design failure that must fail loudly
-    // (the same split as the probe in sandbox::userns::tests).
+    // refused, or (Ubuntu's AppArmor case) the setgroups write that
+    // precedes the maps was denied. A uid_map/gid_map rejection is
+    // *not* in this check — that is a design failure that must fail
+    // loudly (the same split as the probe in sandbox::userns::tests).
     if !status.success()
         && (err.contains("unshare(") || err.contains("setgroups: Permission denied"))
     {
@@ -618,9 +572,8 @@ fn identity_is_namespaced() {
         "the uid_map is not the single extent (0 must be unmapped):\n{}",
         run.out
     );
-    // decision #43: the app's CWD is its home, not the host's launch
-    // dir (which the private-home build replaces and would leave a
-    // dangling CWD for a fork+chdir+exec app).
+    // decision #43: the app's CWD is its home, not the (replaced)
+    // host launch dir — a dangling CWD would kill a fork+chdir+exec app.
     assert_eq!(
         kv(&run.out, "CWD_IS_HOME"),
         Some("YES"),
@@ -632,9 +585,8 @@ fn identity_is_namespaced() {
 
 #[test]
 fn rootfs_is_a_whitelist() {
-    // Decision #43: the app's $HOME is its private per-app home,
-    // disconnected from the real home. Plant a marker in the real
-    // home; the probe must not see it through its $HOME.
+    // decision #43: plant a marker in the real home; the probe's
+    // private $HOME must not see it.
     let home = std::env::var("HOME").unwrap_or_default();
     let marker = format!("{home}/.apse-hermetic-probe");
     let planted = Path::new(&home).is_dir() && std::fs::write(&marker, b"hermetic").is_ok();
@@ -719,10 +671,8 @@ fn rootfs_is_a_whitelist() {
         "wrong /var/run shape (the host has {host_varrun}):\n{}",
         run.out
     );
-    // The uncarried trees are **absent** — the isolation the
-    // masks used to provide, one step stronger: a tree the
-    // whitelist does not carry has no entry at all (there is
-    // nothing to list), whatever the host has.
+    // The uncarried trees are **absent** — a tree the whitelist
+    // does not carry has no entry at all, whatever the host has.
     for n in ["root", "srv", "media", "mnt", "boot"] {
         assert_eq!(
             kv(&run.out, &format!("ABSENT_{}", n.to_uppercase())),
@@ -816,10 +766,9 @@ fn landlock_denies_outside_the_grants() {
         "a write inside the private $HOME failed (decision #43):\n{}",
         run.out
     );
-    // The private home is the per-app state tree: the write lands
-    // under $XDG_STATE_HOME/apse/<app>/home/ on the host, never in
-    // the real home (computed exactly as the supervisor does — same
-    // env).
+    // The write must land in the per-app state tree
+    // ($XDG_STATE_HOME/apse/<app>/home/), never the real home
+    // (computed as the supervisor does — same env).
     let home = std::env::var("HOME").unwrap_or_default();
     let xdg = std::env::var("XDG_STATE_HOME").unwrap_or_else(|_| format!("{home}/.local/state"));
     let landed = Path::new(&xdg)
@@ -848,8 +797,7 @@ fn landlock_denies_outside_the_grants() {
 #[test]
 fn network_shared_reaches_the_host() {
     // The host-side listener, answered by a helper thread (the app
-    // waits for the reply, so the answer must come while the run is
-    // still inside the sandbox).
+    // waits for the reply while the run is still in the sandbox).
     let listener = TcpListener::bind(("127.0.0.1", 0)).expect("binding the host-side listener");
     let port = listener.local_addr().expect("the listener's port").port();
     let responder = std::thread::spawn(move || -> bool {
@@ -1130,16 +1078,13 @@ fn wayland_tagged_socket_is_the_only_socket() {
 /// Spawn a lifecycle run (session XDG + a `NOTIFY_SOCKET` datagram
 /// in a scratch dir) and wait until the app is *demonstrably* up.
 ///
-/// `READY=1` alone is not that: S sends it when B is *about to* exec
-/// (B reports its pid pre-exec), and a TERM forwarded in that window
-/// hits the pid-namespace init before the app has installed a
-/// handler — the default action is ignored there — so the 2 s
-/// escalation would SIGKILL the app (exit 137) instead of the clean
-/// 0 the test asserts. Both lifecycle apps print `UP` as their first
-/// line, after handler install, so the wait extends to that line.
-/// Returns `(child, notify, up)`, `up` being the app output
-/// consumed while waiting; the stdout handle is put back on the
-/// child, so a test's post-run read continues after it.
+/// `READY=1` alone is not enough: S sends it when B is *about to*
+/// exec, and a TERM forwarded in that window hits the pid-namespace
+/// init before the app's handler exists — the 2 s escalation would
+/// then SIGKILL it (exit 137) instead of the clean 0. So the wait
+/// extends to the app's first `UP` line, printed after handler
+/// install. Returns `(child, notify, up)`; the stdout handle goes
+/// back on the child so a post-run read continues after it.
 fn spawn_lifecycle(inst: &str, app: &str) -> Option<(Child, UnixDatagram, String)> {
     let xdg = session_xdg()?;
     // Scratch dir for the notify datagram only; the XDG itself stays
@@ -1180,10 +1125,9 @@ fn spawn_lifecycle(inst: &str, app: &str) -> Option<(Child, UnixDatagram, String
         eprintln!("skipping (no READY=1 within 15 s)");
         return None;
     }
-    // The app's first line (both apps print `UP` after handler
-    // install): a forwarded TERM is only meaningful once it exists.
-    // The read cannot hang: these apps print or exit within
-    // milliseconds of the exec, and an EOF (a failed exec) ends it.
+    // The app's first line (`UP`, after handler install). The read
+    // cannot hang: the apps print or exit within milliseconds of the
+    // exec, and an EOF (a failed exec) ends it.
     let mut out = child.stdout.take().expect("the stdout pipe");
     let mut seen = String::new();
     let deadline = Instant::now() + Duration::from_secs(15);
@@ -1291,15 +1235,12 @@ fn lifecycle_term_escalates_to_kill() {
 }
 
 /// Decision #56 (task 10.1): the Vulkan wiring. `--vulkan` pins the
-/// loader's search explicitly — `VK_ICD_FILENAMES` curated from the
+/// loader's search explicitly (`VK_ICD_FILENAMES` curated from the
 /// host's ICD dir, `VK_LAYER_PATH` at the mirrored implicit-layer
-/// dir — so the app never falls back to the loader's default
-/// discovery (the app's private home is writable; the default would
-/// read `$HOME/.config/vulkan/icd/`, letting it inject its own
-/// "driver"). This test asserts the env is set to the curated values
-/// and — the negative that matters — that an ICD JSON planted in the
-/// app's private home is *not* loaded (the explicit list is what
-/// makes that true).
+/// dir) so the app cannot inject a "driver" through the loader's
+/// default discovery in its writable private home. Asserts the env
+/// is the curated values and — the negative that matters — that an
+/// ICD JSON planted in the app's home is *not* in the list.
 ///
 /// Skipped when the host has no `/usr/share/vulkan/icd.d` (no Vulkan
 /// loader installed) — the wiring is meaningless without it.

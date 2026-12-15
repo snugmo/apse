@@ -1,25 +1,15 @@
 //! End-to-end tests of the broker's session decision socket: the
-//! real `apse broker` (interactive mode) as a subprocess, with the
-//! daemon's side driven by raw N-D-JSON decider sessions (the
-//! `decide` subcommand wraps the same lines) and the proxy's side
-//! by held open `clipboard-read` connections — covering the
-//! per-thread, poll-driven run loop:
-//!
-//! 1. several prompts can be pending at once;
-//! 2. they are listed, oldest first, with their ids;
-//! 3. a prompt is resolved by id (or oldest, untargeted) and the
-//!    waiting proxy receives the answer;
-//! 4. an unanswered prompt expires: `deny/timeout` to the proxy,
-//!    the prompt leaves the queue;
-//! 5. a decide with nothing to resolve is refused with a reason;
-//! 6. a `clipboard-arm` pre-authorizes one matching read
-//!    (one-shot: re-arm replaces, mismatch/expiry neither consume
-//!    nor cover, `--auto-decide` refuses).
+//! real `apse broker` (interactive mode) as a subprocess, the
+//! daemon's side driven by raw decider sessions and the proxy's
+//! side by held-open `clipboard-read` connections — multi-prompt
+//! listing/deciding, the unanswered-prompt timeout, refused
+//! decides, and the one-shot `clipboard-arm` (re-arm replaces;
+//! mismatch/expiry neither consume nor cover; `--auto-decide`
+//! refuses).
 //!
 //! The *why* (the daemon's protocol, the decision socket, the
 //! one-shot arm) lives in README.md (The prompt broker and the
-//! decider) and PLAN.md (6.5.8 / decision #53); keep this header a
-//! map, not a re-statement.
+//! decider) and PLAN.md (6.5.8 / decision #53).
 
 use std::io::Write as _;
 use std::os::unix::fs::PermissionsExt as _;
@@ -73,9 +63,8 @@ fn wait_for_file(path: &Path) {
 fn spawn_broker(xdg: &TempDir, timeout_ms: u64) -> Broker {
     let dir = xdg.path();
     std::fs::create_dir_all(dir).unwrap();
-    // The broker validates its runtime dir through the XDG spec
-    // (the daemon's decision socket is user-private by design):
-    // the dir must be 0700, and tempfile's default is 0755.
+    // The broker validates its runtime dir through the XDG spec:
+    // it must be 0700, and tempfile's default is 0755.
     std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
     let child = Command::new(env!("CARGO_BIN_EXE_apse"))
         .args([
@@ -246,14 +235,12 @@ fn multi_prompt_session_is_listed_and_decided() {
     let mut b = UnixStream::connect(broker_socket(dir)).unwrap();
     proxy_read_request(&mut b, "app-b", "inst-b", "text/uri-list");
 
-    // The queue fills as the connections' threads register; wait
-    // (bounded) until both prompts are pending.
+    // The queue fills as the connections' threads register.
     wait_until(|| pending_prompts(dir).len() == 2);
     let list = pending_prompts(dir);
-    // The prompt ids are handed out under the queue lock (lock order,
-    // not arrival order); the *listing* must be in arrival order
-    // (LESSONS #17). So assert order by app, and use the listed ids
-    // for the decides below.
+    // The prompt ids are handed out under the queue lock (lock
+    // order); the *listing* must be in arrival order (LESSONS #17).
+    // So assert order by app and use the listed ids for the decides.
     assert_eq!(
         list.iter().map(|p| p.app.as_str()).collect::<Vec<_>>(),
         vec!["app-a", "app-b"],
@@ -339,7 +326,6 @@ fn an_unanswered_prompt_times_out_and_leaves_the_queue() {
     proxy_read_request(&mut a, "app-a", "inst-a", "text/plain");
     wait_until(|| pending_prompts(dir).len() == 1);
 
-    // The deadline passes without a decision: the proxy is denied.
     a.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     assert_eq!(
         proxy_decision(&mut a),

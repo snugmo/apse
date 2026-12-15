@@ -1,107 +1,43 @@
 //! The selection receive-gate (Phase 3; extended in Phase 5).
 //!
-//! A `receive` request — `wl_data_offer.receive` (stable protocol) or
-//! its primary-selection twin `zwp_primary_selection_offer_v1.receive`
-//! (`wp_primary_selection_unstable_v1`, the protocol wlroots/sway
-//! implements for X-style primary selection) — hands an fd created by
-//! the *app* to the compositor, and the compositor makes the
-//! **current selection owner** write the selection data into that
-//! fd: the owner may be the host desktop or another sandboxed app,
-//! whose data may include host secrets — exactly what the sandbox
-//! must not reach. Both protocols have the same shape (a
-//! `*device_manager` that creates `*source` objects, a per-seat
-//! `*device` whose `set_selection` is echoed by a `data_offer` +
-//! `selection` pair, and an `*offer` whose `receive(mime, fd)` is
-//! the only request that hands an app-created fd to the selection
-//! owner), so the gate inspects every `receive` of both:
-//!
-//! * [`ClipboardPolicy::Allow`] (the default): pass-through — the
-//!   request is relayed unchanged (subject to the fd sanity check
-//!   below).
-//! * [`ClipboardPolicy::Deny`]: the request is relayed only if the
-//!   data is provably the app's own — a read-back of the selection
-//!   the app itself put on the clipboard (it already has that data,
-//!   so nothing leaks and its own copy/paste keeps working). Every
-//!   other read is **dropped silently**: the compositor never serves
-//!   it, the app's fd stays empty (an immediate EOF for the standard
-//!   memfd), and the app sees an empty clipboard read instead of
-//!   crashing.
+//! A `receive` request (`wl_data_offer.receive`, or its
+//! primary-selection twin `zwp_primary_selection_offer_v1.receive`)
+//! hands an fd created by the *app* to the compositor, and the
+//! compositor makes the **current selection owner** write the
+//! selection data into it — possibly host secrets. Under
+//! [`ClipboardPolicy::Deny`] the request is relayed only if the data
+//! is provably the app's own; every other read is dropped silently
+//! (the app's fd stays empty — an empty read, not a crash).
 //!
 //! ## Proving the origin
 //!
-//! Neither protocol has a "who owns this selection" field: the
-//! `selection` event carries an *offer* object — which the
-//! compositor creates separately on *every* client connection — not
-//! the source behind it. The proof is therefore temporal:
-//!
-//! * The gate tracks every source this client created
-//!   (`wl_data_device_manager.create_data_source`, stable;
-//!   `zwp_primary_selection_device_manager_v1.create_source`,
-//!   primary): such an object can only ever serve the client's own
-//!   data.
-//! * When the client sends its own source as the new selection
-//!   (a `set_selection`/`start_drag` on that protocol's device), the
-//!   gate marks the *next* offer that protocol announces
-//!   (`data_offer`) as **own** — the compositor echoes selection
-//!   changes in the order they happened, and the two protocols echo
-//!   independently, so their pendings never cross (a stable
-//!   `set_selection` cannot attribute a primary `data_offer`, and
-//!   vice versa).
-//! * Every other offer is **foreign**, including drag-and-drop
-//!   offers (announced before a `wl_data_device.enter` — the
-//!   primary-selection protocol has no drag), so a foreign drag
-//!   cannot feed the sandbox either.
-//!
-//! A compromised app cannot forge the proof: an offer is marked own
-//! only if the compositor actually echoed *that app's*
-//! `set_selection`/`start_drag` as the new selection of that
-//! protocol. (The one inescapable race — a hostile *other* client
-//! winning a selection-change race between the app's request and
-//! the compositor's processing of it — inverts at most one
-//! attribution, and such a client is outside the threat model; for
-//! the primary selection the confirming `selection` goes only to the
-//! keyboard-focused client, so an unfocused app simply cannot read
-//! back what it set.)
-//!
-//! The gate also tracks the client's **active drag** — the source
-//! argument of the last `wl_data_device.start_drag`, until that
-//! source's `cancelled`/`dnd_finished` event or its `destroy` (a
-//! new `start_drag` replaces it; the protocol allows one drag at a
-//! time). A `wl_data_source` is shared by the clipboard and the
-//! drag, and the wire does not say which — so the audit labels the
-//! `send` (serve) records on that source `selection=drag` rather
-//! than the shared `clipboard` label, while every other source's
-//! serves stay `clipboard`.
+//! Neither protocol has a "who owns this selection" field; the proof
+//! is temporal: a source this client created can only serve its own
+//! data, and the *next* offer that protocol announces after the
+//! client's own `set_selection`/`start_drag` is marked **own**; every
+//! other offer (including drag offers) is **foreign**. The gate also
+//! tracks the active drag so the audit can label its serve records
+//! `selection=drag` (a `wl_data_source` is shared by the clipboard
+//! and the drag, and the wire does not say which).
 //!
 //! ## The fd sanity check (always on, both policies)
 //!
-//! Regardless of policy, the fd of a `receive` must be an
-//! **ephemeral in-memory channel**: a memfd, an anonymous pipe, or a
-//! socket. The fd has been passed to the proxy (SCM_RIGHTS), so the
-//! kernel tells us what it is: `/proc/self/fd/<n>` reads
-//! `memfd:…` (or, on newer kernels, `/memfd:… (deleted)`),
-//! `pipe:[…]`, or `socket:[…]` for those, and a path for anything
-//! else. Anything else — a regular file, a named fifo, a device — is
-//! rejected and the connection is torn down: compositors do not
-//! inspect the fd they are handed, so without this check an app
-//! could steer selection data into a path in its own mount space
-//! instead of an in-memory channel that dies with it.
+//! The fd of a `receive` must be an **ephemeral in-memory channel**
+//! (memfd / anonymous pipe / socket, via `/proc/self/fd/<n>`);
+//! anything else is a fatal protocol error — compositors do not
+//! inspect the fd they are handed, so without the check an app
+//! could steer selection data into a path in its own mount space.
 //!
 //! ## The consent window (Phase 4)
 //!
-//! [`ClipboardGate::unlock`] opens the gate for foreign reads — of
-//! *either* protocol — until a given instant. The prompt broker
-//! calls it with the 1500 ms "intent window" when the user approves
-//! one read; the window is selection-wide on purpose, so an approved
-//! paste covers the burst of follow-on reads (one `receive` per mime
-//! type, or retries) without re-prompting for each of them.
+//! [`ClipboardGate::unlock`] opens the gate for foreign reads of
+//! *either* protocol until an instant: the broker's 1500 ms "intent
+//! window" covers an approved paste's burst of follow-on reads.
 //!
 //! The *why* — why the temporal proof is sound under the threat
-//! model (the attacker is the *sandboxed* app; the other desktop
-//! clients are the user's own), and the copy-out exposure the drops
-//! close — lives in `README.md` (The transparent relay, Threat model)
-//! and the decision log in `PLAN.md`; keep this module doc a map,
-//! not a re-statement.
+//! model, and the copy-out exposure the drops close — lives in
+//! `README.md` (The transparent relay, Threat model) and the
+//! decision log in `PLAN.md`.
 
 use std::collections::HashSet;
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
@@ -277,11 +213,8 @@ pub struct ClipboardGate {
     /// of the last `wl_data_device.start_drag`, until that source's
     /// `cancelled`/`dnd_finished` event or its `destroy` (a new
     /// `start_drag` replaces it — the protocol allows one drag at a
-    /// time). A `wl_data_source` is shared by the clipboard and the
-    /// drag and the wire does not say which, so the audit labels the
-    /// `send` (serve) records on this source `selection=drag`
-    /// rather than the shared `clipboard` label (the 6.5.5
-    /// refinement).
+    /// time). Lets the audit label this source's serve records
+    /// `selection=drag` (the wire does not say clipboard vs drag).
     drag_source: Option<u32>,
 }
 
@@ -517,16 +450,10 @@ impl ClipboardGate {
             }
             (Dir::ServerToClient, "wl_data_source", "cancelled")
             | (Dir::ServerToClient, "wl_data_source", "dnd_finished") => {
-                // The drag this source owned has ended (the 6.5.5
-                // refinement): `cancelled` — the source is no longer
-                // valid (replaced, cancelled, or a drop the
-                // destination did not accept) — or `dnd_finished`,
-                // the source is free to be destroyed. (A
+                // The drag this source owned has ended. (A
                 // `dnd_drop_performed` does *not* end it: a "move"
                 // drop transfers its data on the drop, so the
-                // serve(s) behind it are still the drag's.) If this
-                // source is the active drag's, it no longer is — a
-                // matching event on any other source is a no-op.
+                // serve(s) behind it are still the drag's.)
                 if self.drag_source == Some(msg.sender_id) {
                     self.drag_source = None;
                 }
@@ -609,15 +536,11 @@ impl ClipboardGate {
         }
     }
 
-    /// Gate one `receive` request — `wl_data_offer.receive` (stable
-    /// clipboard) or `zwp_primary_selection_offer_v1.receive`
-    /// (primary selection, Phase 5). Both have the same shape (a
-    /// mime string and an fd argument), the same drop semantics, and
-    /// the same attribution state (`own_offers` is shared, object
-    /// IDs are unique per connection), so one implementation serves
-    /// both; `primary` only selects *which* protocol's selection
-    /// state the audit attribution reads (the two echo sequences
-    /// are tracked separately).
+    /// Gate one `receive` request — `wl_data_offer.receive`
+    /// (clipboard) or `zwp_primary_selection_offer_v1.receive`
+    /// (primary selection): one implementation serves both (`primary`
+    /// only selects which protocol's selection state the audit
+    /// attribution reads).
     ///
     /// An error is a protocol violation (the fd is not an in-memory
     /// channel, or the message is malformed): the caller must fail
@@ -694,35 +617,19 @@ impl ClipboardGate {
     /// copy-out detector; Phase 9: the audit's write/clear
     /// distinction).
     ///
-    /// Two client requests place data on a selection, and both are
-    /// writes (copy-outs) the audit must record:
-    ///
-    /// * a `set_selection` on either selection protocol whose source
-    ///   argument is **not NULL** — the app placing data on that
-    ///   selection (`Set`); a NULL source is a `Clear` (not a write:
-    ///   nothing is placed, the previous data is simply removed);
-    /// * a `wl_data_device.start_drag` — the app starting a drag,
-    ///   which places the drag's data on the *drag* selection (a
-    ///   `Set`; a drag has no clear form, and its source argument is
-    ///   never NULL in a valid request).
-    ///
-    /// Every other message — including the server's `selection`
-    /// *event*, which only ever echoes a prior write — returns
-    /// `None`.
+    /// A non-NULL-source `set_selection` (either protocol) and a
+    /// `start_drag` are `Set` (the app placing data); a NULL-source
+    /// `set_selection` is `Clear`. Every other message — including
+    /// the server's `selection` *event*, which only ever echoes a
+    /// prior write — returns `None`.
     ///
     /// The source of a `Set` is guaranteed to be one *this* client
-    /// created: the relay's bookkeeping (run before this, in
-    /// `forward`) rejects any reference to an object the client
-    /// does not own, and a client can only set a selection or start
-    /// a drag with a source it created itself. So a `Set` is
-    /// unambiguously the app writing — no origin-tracking state is
-    /// needed (nor wanted: a write must be reported even for a
-    /// source the read-gate later attributes foreign, because the
-    /// *write* is what matters).
+    /// created (the relay's bookkeeping, run before this, rejects
+    /// any reference to an object the client does not own), so a
+    /// `Set` is unambiguously the app writing.
     ///
-    /// Returns the human-facing name — `"clipboard"` (the stable
-    /// selection), `"primary"` (the X-style primary selection), or
-    /// `"drag"` (a drag-and-drop) — and the kind; `None` otherwise.
+    /// Returns `"clipboard"`, `"primary"`, or `"drag"` and the kind;
+    /// `None` otherwise.
     pub(crate) fn set_selection(
         dir: Dir,
         sender: &Interface,

@@ -995,10 +995,9 @@ mod tests {
     #[test]
     fn wayland_empty_env_values_are_rejected() {
         // An *empty* APSE_* variable is a value for clap, not "unset"
-        // (a common environment.d typo). It used to be accepted, which
-        // tagged the socket with an empty ID matching no compositor
-        // policy and silently disabled the sandbox: each ID is now
-        // rejected at parse time.
+        // (a common environment.d typo): each ID is rejected at parse
+        // time rather than tagging the socket with an empty ID that
+        // matches no compositor policy and silently disables the sandbox.
         let valid: [(&str, &str); 3] = [
             ("APSE_APP_ID", "a"),
             ("APSE_INSTANCE_ID", "i"),

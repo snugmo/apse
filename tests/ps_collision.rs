@@ -1,11 +1,6 @@
 //! Task 11.2 (decision #58): the duplicate-instance collision error
-//! must name the fix — `--instance-id <name>` and `apse ps` — instead
-//! of the old generic "stop that process first". One integration test:
-//! bind a *live* socket (a listener left connected — `connect`
-//! succeeds), then assert `prepare_bind_path` refuses it with a
-//! message that carries both pointers. The liveness agreement itself
-//! (what `ps` calls live is what `run` would collide with) is unit-
-//! covered in `src/ps.rs`.
+//! must name the fix — `--instance-id <name>` and `apse ps`. The
+//! liveness agreement itself is unit-covered in `src/ps.rs`.
 
 use std::os::unix::net::{UnixListener, UnixStream};
 

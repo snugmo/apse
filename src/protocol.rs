@@ -4,10 +4,8 @@
 //! ([`crate::broker`]), the `decide`/`arm` CLI, and the relay's
 //! per-instance arm socket (the arm handler in [`crate::proxy`], which
 //! serves `ArmRelease`/`ArmReleaseAck` — the daemon never sees them).
-//! PLAN.md phase 9, task 9.3 moved the protocol here out of the daemon
-//! module: the structs and the codec are the protocol's, not the
-//! daemon's. The name is unambiguous next to `proxy::wire` (the
-//! *Wayland* wire codec — a different protocol entirely).
+//! Unambiguous next to `proxy::wire` (the *Wayland* wire codec — a
+//! different protocol entirely).
 //!
 //! ## The grammar
 //!

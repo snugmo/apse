@@ -157,29 +157,14 @@ struct RunState<'a> {
 /// (PLAN.md §3; decisions #9, #10, #12, #14). Returns the command's
 /// exit code.
 ///
-/// Topology (PLAN §3.2):
-///
-/// ```text
-/// S (apse — outside every namespace; the GPU precheck and the
-/// per-instance runtime dir live here)
-/// ├─ A: user → mount → pid → cgroup ns; builds the rootfs; forks B;
-/// │     reaps B, exits with B's status
-/// │  └─ B: ipc → uts → net (per mode) → fresh /proc → verify → exec (PID 1)
-/// ```
-///
-/// The pdeathsig cascade (decision #42) covers S dying without a
-/// controlled exit (a SIGKILL, a crash): A carries
-/// pdeathsig←S(`SIGUSR1`) and kills B, and B carries
-/// pdeathsig←A — re-armed across its confined exec by the
-/// `LD_PRELOAD` shim (`apse::pdeathsig`) — so no member of the
-/// lineage is left unsupervised.
-///
-/// `S` never enters a namespace, so the app remains a normal,
-/// reappable child. When `B` (PID 1) dies the kernel's pidns
-/// teardown does *not* kill `A` on this kernel (decision #14) —
-/// `A` reaps `B` and exits with `B`'s status by choice, so there
-/// are no orphans, and the exit code (or 128+signal) propagates
-/// through both forks.
+/// Topology: the S → A → B triple fork (PLAN §3.2) — S stays
+/// outside every namespace (a normal, reappable child), A claims the
+/// user/mount/pid/cgroup namespaces, builds the rootfs and forks B,
+/// and B (PID 1 of the new pidns) execs the app. When B dies the
+/// kernel's pidns teardown does *not* kill A on this kernel
+/// (decision #14) — A reaps B and exits with B's status by choice.
+/// The pdeathsig cascade (decision #42, see `a_tear_down` and
+/// `apse::pdeathsig`) covers S dying without a controlled exit.
 ///
 /// Setup failures inside a child are reported on stderr and exit
 /// with 126 (the shell convention for "cannot execute").
@@ -238,16 +223,11 @@ fn build_run_state<'a>(command: &'a [OsString], config: &'a SandboxConfig) -> Re
         }
     };
 
-    // Phase 6 (#35): before any fork, move `S` into a transient
-    // systemd scope on the user session bus. Afterwards both this
-    // function's `sub_cgroup` and A's pre-unshare cgroup capture
-    // (decision #20) root under the scope, and systemd removes the
-    // scope *and its children* recursively when `S` — the last
-    // member — exits. Any failure degrades to the raw-cgroup tier:
-    // the sandbox itself is unchanged, the run simply has no unit
-    // visibility/accounting, and the instance sub-cgroup is created
-    // under `S`'s current cgroup instead (see `ScopeTier::
-    // Unavailable`). A run is never aborted over this.
+    // Phase 6 (#35): move `S` into a transient systemd scope before
+    // any fork, so the cgroup capture (decision #20) roots under it
+    // and systemd removes scope + children when `S` exits. Any
+    // failure degrades to the raw-cgroup tier (see `ScopeTier::
+    // Unavailable`); a run is never aborted over this.
     let scope_unit = format!("apse-{}-{}.scope", config.app_id, config.instance_id);
     match crate::systemd::attach_scope(&scope_unit, &format!("apse sandbox: {}", config.app_id)) {
         crate::systemd::ScopeTier::Joined { unit } => {
@@ -365,24 +345,12 @@ fn build_run_state<'a>(command: &'a [OsString], config: &'a SandboxConfig) -> Re
         ) {
             Ok(t) => t,
             Err(e) => {
-                // No fork happened, so this run leaves nothing that
-                // outlives the process — except what it created in
-                // the instance dir itself. But the dir may be
-                // *owned by a live process*: the "served by a live
-                // process" reject means a duplicate run (or a
-                // sidecar sharing the instance dir) is alive and
-                // the dir is theirs — sweeping it would destroy
-                // their files (the live run's shim, its `etc/`
-                // carry): the 2026-11-19 duplicate-run incident
-                // (decision #49). Cleanup therefore runs only when
-                // this run created the dir (everything in it is
-                // then ours — the tagged socket file was already
-                // unlinked by the preparation's `inspect_err`);
-                // the form is non-destroying (our own named files,
-                // `rmdir`), so even the one race — a sidecar
-                // creating the same dir concurrently — cannot lose
-                // anything (its files stay, the `rmdir` just
-                // fails).
+                // Cleanup only when this run created the dir: a
+                // pre-existing one may be owned by a live duplicate
+                // run or sidecar (decision #49). The form is
+                // non-destroying (our own named files, `rmdir`), so
+                // a concurrent sidecar that created the same dir
+                // loses nothing either way.
                 if !runtime_dir_preexisting {
                     remove_owned_runtime_dir(&runtime_dir, shim.as_deref(), spec.listen.as_deref());
                 }
@@ -470,19 +438,12 @@ fn a_branch(state: RunState) -> ! {
         state.aw
     );
     // decision #42: the pdeathsig cascade, first link
-    // (A←S): whenever S dies — a SIGKILL, a crash, anything
-    // the AppKillGuard cannot intercept — the kernel queues
-    // SIGUSR1 at us. SIGUSR1, deliberately not SIGTERM: A
-    // keeps the pre-fork block on TERM/INT/HUP (below), and
-    // a pdeathsig that lands in a block stays *pending*
-    // forever and would never be delivered, while the block
-    // itself must stay (a group-wide Ctrl-C must not kill
-    // A before it reaps B). Nothing else in the pipeline
-    // sends USR1, so the signal means exactly "S is gone".
-    // A never execs, so the setting survives (unlike B's —
-    // see the shim). 7.2 `fork` resets the value to 0 (it
-    // is *not* inherited), so B arms its own link itself,
-    // explicitly, right before its exec.
+    // (A←S): whenever S dies the kernel queues SIGUSR1 at us.
+    // SIGUSR1, deliberately not SIGTERM: A keeps the pre-fork
+    // block on TERM/INT/HUP, and a pdeathsig that lands in a
+    // block stays pending forever. Nothing else sends USR1, so
+    // it means exactly "S is gone". `fork` resets the value to 0
+    // (it is *not* inherited), so B arms its own link itself.
     if !apse::pdeathsig::set(libc::SIGUSR1) {
         let e = std::io::Error::last_os_error();
         error!(
@@ -513,12 +474,8 @@ fn a_branch(state: RunState) -> ! {
     // The cgroup ns is unshared **before** the rootfs build
     // (decision #12): the instance sub-cgroup is created and
     // entered here, and the membership must be in place before
-    // the unshare takes the snapshot. (The old reason the order
-    // was strict — the self-bind's ro flag would have frozen
-    // cgroup2 mid-write — is gone with the whitelist root: the
-    // build never touches cgroup2, and the app's `/sys` carries
-    // none of it.) B, a fork of A, inherits the namespace and
-    // the membership.
+    // the unshare takes the snapshot. B, a fork of A, inherits
+    // the namespace and the membership.
     let cgroup_name = namespaces::cgroup_name_for(&state.config.app_id, &state.config.instance_id);
     if let Err(e) = namespaces::enter_cgroupns(&cgroup_name) {
         error!("cgroup namespace setup failed: {e:#}");
@@ -543,22 +500,13 @@ fn a_branch(state: RunState) -> ! {
         ForkResult::Child => b_branch(state),
         ForkResult::Parent { child } => {
             // decision #42: install the pdeathsig handler
-            // now — *after* the second fork, so B does not
-            // inherit it (B's USR1 stays at its default
-            // disposition: a delivery to B kills B, which
-            // is the pre-exec answer to "A is gone"; B's
-            // exec resets the handler again, and in
-            // confined mode the loader re-arms the
-            // *signal*). The handler only sets a flag (a
-            // single word store — the only
-            // async-signal-safe action it takes); the
-            // actual teardown runs in normal context
-            // below, woken by the `EINTR` the delivery
-            // causes in A's blocking operations. `sa_mask`
-            // is A's current block, so the TERM/INT/HUP
-            // block is not dropped for the handler's
-            // duration (an empty `sa_mask` would unblock
-            // them while the handler runs).
+            // *after* the second fork, so B does not inherit it
+            // (B's USR1 stays at its default disposition: a
+            // delivery to B kills B). The handler only sets a
+            // flag; the teardown runs in normal context below,
+            // woken by the `EINTR` the delivery causes. `sa_mask`
+            // is A's current block, so the TERM/INT/HUP block is
+            // not dropped while the handler runs.
             {
                 let mask = match &state.fwd_mask {
                     Some(m) => *m,
@@ -582,25 +530,18 @@ fn a_branch(state: RunState) -> ! {
             }
             // A is done with the B→A pipe's write end (B holds
             // the only writer now) — close our copy *before*
-            // blocking on the read below: if B dies before
-            // writing (any setup failure) its copy is released
-            // at exit, and with ours closed the read sees EOF
-            // instead of blocking forever (our copy would
-            // otherwise be the pipe's last writer, holding the
-            // read open past B's death — a zombie B releases
-            // its fds at exit, so only A's copy would remain).
+            // blocking on the read: otherwise our copy would be
+            // the pipe's last writer, holding the read open past
+            // B's death instead of seeing EOF.
             unsafe { libc::close(state.pw) };
-            // Read the listener's fd number B wrote, complete
-            // the handoff (decision #23) — as B's direct
-            // parent, the one process Yama `restricted` lets
-            // `pidfd_getfd` B, extract a copy of B's listener
-            // into our own table and `SCM_RIGHTS` it to S —
-            // and send B the verdict (decision #26): this
-            // runs while B is still pre-exec (blocked in
-            // `wait_ack`), so the extract cannot race the
-            // exec. On failure we tell B to die: the Landlock
-            // floor B installed still holds, and we just reap
-            // and propagate B's status.
+            // Read the listener's fd number B wrote and complete
+            // the handoff (decision #23): extract a copy of B's
+            // listener via `pidfd_getfd` (the one process Yama
+            // `restricted` lets do it — B's direct parent) and
+            // `SCM_RIGHTS` it to S, then send B the verdict
+            // (decision #26) while B is still pre-exec. On
+            // failure we tell B to die: the Landlock floor B
+            // installed still holds.
             //
             // Drop our copy of the verdict read end now that B
             // has it: B becomes the pipe's only reader, and B
@@ -741,22 +682,15 @@ fn b_branch(state: RunState) -> ! {
         // namespaced (the app is PID 1).
         mounts::mount_namespaced()?;
         userns::verify_locked(&state.creds)?;
-        // The app's CWD (decision #43). B inherits
-        // S's CWD — the host's launch dir — which
-        // sits under the real home and no longer
-        // resolves once the rootfs build replaces the
-        // real home with the private tree. An app
-        // that forks and `chdir(cwd)`s before its
-        // exec (foot's slave) then dies on the bad
-        // chdir before it ever reaches the exec.
-        // Point the CWD at the app's home instead:
-        // the `$HOME` string resolves through the
-        // rootfs binds to the private home. Done
-        // here, before the seccomp-notify filter and
-        // the Landlock floor are installed (either
-        // could mediate a chdir): the mount namespace
-        // is already up (inherited from A), so the
-        // target resolves to the private tree.
+        // The app's CWD (decision #43): the inherited CWD is the
+        // host's launch dir, which no longer resolves once the
+        // rootfs build replaces the real home — an app that forks
+        // and `chdir(cwd)`s before its exec (foot's slave) would
+        // die on the bad chdir. Point the CWD at the app's home
+        // instead. Done before the seccomp-notify filter and the
+        // Landlock floor are installed (either could mediate a
+        // chdir); the mount namespace is already up, so the target
+        // resolves to the private tree.
         {
             let home = std::env::var("HOME").unwrap_or_default();
             let target = if !home.is_empty() && std::path::Path::new(&home).is_dir() {
@@ -830,23 +764,14 @@ fn b_branch(state: RunState) -> ! {
         error!("sandbox setup failed: {e:#}");
         std::process::exit(126);
     }
-    // decision #42: B's link in the cascade (B←A).
-    // 7.2 `fork` reset the value to 0, so this set
-    // is an arming, not a re-arm (the belt). In
-    // confined mode the shim (the bridle) re-arms
-    // it *after* the transition: the confined exec
-    // changes the process's SID, and the kernel
-    // *unconditionally* zeros `pdeath_signal` on any
-    // SID change — no permission can prevent it
-    // (source-level detail: `apse::pdeathsig`). In
-    // unconfined mode the exec changes no SID, the
-    // belt survives as is, and no shim is built
-    // (above) or loaded.
-    // `prctl` is not trapped by the filter
-    // installed above, so the constructor is safe
-    // to run under it; the loader's `openat` of the
-    // `.so` is trapped and allowed (the file sits in
-    // the app's own writable runtime dir).
+    // decision #42: B's link in the cascade (B←A). The `fork`
+    // reset the value to 0, so this arms it; in confined mode the
+    // shim re-arms it across the exec (the kernel unconditionally
+    // zeros `pdeath_signal` on any SID change — see
+    // `apse::pdeathsig`). `prctl` is not trapped by the filter
+    // installed above; the loader's `openat` of the `.so` is
+    // trapped and allowed (the file is in the app's own runtime
+    // dir).
     if !apse::pdeathsig::set(libc::SIGUSR1) {
         let e = std::io::Error::last_os_error();
         warn!("B: re-arming the pdeathsig failed: {e}");
@@ -880,16 +805,12 @@ fn s_branch(state: RunState, child: Pid) -> Result<i32> {
     unsafe { libc::close(state.ar) };
     unsafe { libc::close(state.aw) };
     // 5.4/Phase 6: this thread already has the forwardable
-    // signals (TERM/INT/HUP) blocked — the block was moved
-    // ahead of the session-bus scope call (before any fork or
-    // thread exists) so that even the zbus/tokio worker
-    // threads inherit it, and no default-action delivery can
-    // kill the process during the handoff. The forwarder
-    // thread (below) reads them from a signalfd and turns
-    // each into a signal at the app; if the earlier block
-    // failed, `fwd_mask` is `None` and forwarding is disabled
-    // (the pre-5.4 behavior) — the run itself does not
-    // depend on it.
+    // signals (TERM/INT/HUP) blocked (pre-fork, so every thread
+    // inherits it — no default-action delivery can kill the
+    // process during the handoff). The forwarder thread (below)
+    // turns each into a signal at the app; if the earlier block
+    // failed, `fwd_mask` is `None` and forwarding is disabled —
+    // the run itself does not depend on it.
     log::debug!(
         "S[{}]: arm=S (kept ss={}); waiting for the listener",
         std::process::id(),
@@ -1009,13 +930,12 @@ fn s_branch(state: RunState, child: Pid) -> Result<i32> {
     };
 
     // Reap A, which carries B's status. `EINTR` is retried,
-    // never fatal (decision #41): S blocks only the three
-    // signals it forwards, so any other signal that reaches
-    // it (a terminal session's TSTP/TTIN/TTOU/CHLD — even a
-    // plain SIGSTOP→SIGCONT cycle) interrupts the blocking
-    // wait, and a fatal `EINTR` here used to kill S — and
-    // with it the forwarder thread, whose TERM→KILL
-    // escalation is the only thing keeping B finite.
+    // never fatal (decision #41): any signal outside the three
+    // forwarded ones — a terminal session's TSTP/TTIN/TTOU/CHLD,
+    // even a SIGSTOP→SIGCONT cycle — interrupts the blocking
+    // wait, and a fatal `EINTR` here would kill S, and with it
+    // the forwarder thread, whose TERM→KILL escalation is the
+    // only thing keeping B finite.
     let code = match waitpid_retry(child, "the sandbox child", None)? {
         WaitStatus::Exited(_, code) => code,
         // 128+signal, the shell convention.
@@ -1073,17 +993,11 @@ fn s_branch(state: RunState, child: Pid) -> Result<i32> {
     if let Some(parent) = std::path::Path::new(&scratch).parent() {
         let _ = std::fs::remove_dir(parent);
     }
-    // 5.4: the per-instance runtime dir is no longer needed
-    // (the tagged socket, and whatever the app created in
-    // it). The step-1 carry is a *bind*, so the dir is still
-    // at its host path (decision #28). But the dir is
-    // *shared*: a long-lived sidecar (the `--proxy` relay,
-    // `dbus-proxy`, `xwayland`) may bind its public socket
-    // here too, and a blind `remove_dir_all` would destroy a
-    // running sidecar's socket file (decision #40) — so the
-    // removal spares the live ones; and it may be *owned by
-    // another run* (decision #51) — then only this run's own
-    // artifacts may go.
+    // 5.4: the per-instance runtime dir teardown, routed by
+    // ownership: the dir may be shared with live sidecars
+    // (decision #40 — their sockets are spared) and may be
+    // owned by another run (decision #51 — only this run's own
+    // artifacts may go).
     teardown_runtime_dir(
         &state.runtime_dir,
         own_tagged.as_deref(),
@@ -1118,23 +1032,12 @@ pub(crate) fn run_sandboxed(command: &[OsString], config: &SandboxConfig) -> Res
     }
 }
 
-/// Teardown of the per-instance runtime dir (5.4), routing the
-/// removal by **ownership** (decisions #40, #49, #51):
-///
-/// * the dir **this run created**: full sweep
-///   ([`remove_runtime_dir`]) — everything in it is this run's, the
-///   live sidecar sockets are spared by the liveness probe;
-/// * the dir **pre-existing this run**: it belongs to another run
-///   (live or dead) or a sidecar, so its contents are left in
-///   place; only this run's **own** tagged socket is unlinked by
-///   path (it either created the file or re-bound it over a stale
-///   one — in which case the previous owner is provably dead, the
-///   preparation's probe refused to continue otherwise).
-///
-/// The pre-existing-dir arm is the same protection the *pre-fork*
-/// failure path got in decision #49, extended to the *post-run*
-/// path — a run that found the dir already there must never sweep
-/// it. All steps are best-effort: a failure here only loses
+/// Teardown of the per-instance runtime dir, routing the removal by
+/// **ownership** (decisions #40, #49, #51): a dir **this run
+/// created** is swept fully ([`remove_runtime_dir`], live sidecar
+/// sockets spared by the liveness probe); a **pre-existing** one is
+/// left in place — only this run's own tagged socket is unlinked by
+/// path. All steps are best-effort: a failure here only loses
 /// hygiene, never the run's result.
 fn teardown_runtime_dir(dir: &str, own_tagged: Option<&str>, preexisting: bool) {
     if !preexisting {
@@ -1155,35 +1058,16 @@ fn teardown_runtime_dir(dir: &str, own_tagged: Option<&str>, preexisting: bool) 
 }
 
 /// Best-effort removal of the per-instance runtime dir that spares
-/// the **live** sockets of the sidecars sharing it (decision #40)
-/// — the `--proxy` relay, the `dbus-proxy` sidecar, and the
-/// `xwayland` satellite all bind their public socket inside the same
-/// dir the `run` pipeline creates, and a running sidecar's
-/// `--listen` path outlives every `run` (a blind `remove_dir_all`
-/// would leave the app finding no compositor):
-///
-/// * every **socket** file in the dir is liveness-probed with
-///   `connect(2)` — the same test
-///   [`crate::wayland::listener::bind_socket`] uses when it refuses
-///   to steal a socket — and kept while a live process serves it
-///   (a successful connect; the probe connection is dropped
-///   straight away). A refused connect is a stale socket of a dead
-///   server and is removed. A probe that fails for any other
-///   reason keeps the file: never destroy what cannot be
-///   identified.
-/// * S's **own** tagged socket (`own_tagged`; it is served by the
-///   compositor's dup, not by this process, and the compositor's
-///   now-dying dup could still accept a probe) is unlinked by path
-///   without probing.
-/// * everything else — the app's per-run state, dead sidecars'
-///   leftovers, subdirectories — is removed recursively.
-/// * finally the dir itself is `rmdir`'d: it survives (logged)
-///   while a kept socket remains in it, and is removed the first
-///   time a run tears down with nothing live left — the cleanup is
-///   lazy, and the sidecar never has to do it for itself.
-///
-/// All steps are best-effort: a failure here only loses hygiene,
-/// never the run's result.
+/// the **live** sockets of the sidecars sharing it (decision #40):
+/// every socket file is liveness-probed with `connect(2)` (the same
+/// test [`crate::wayland::listener::bind_socket`] uses) and kept
+/// while a live process serves it; a refused connect (stale) and
+/// everything else (per-run state, leftovers, subdirectories) is
+/// removed. S's **own** tagged socket is unlinked by path without
+/// probing. The dir itself survives while a kept socket remains —
+/// the cleanup is lazy, and a later run's teardown removes it.
+/// A probe that fails for any other reason keeps the file: never
+/// destroy what cannot be identified.
 fn remove_runtime_dir(dir: &str, own_tagged: Option<&str>) {
     let dir = std::path::Path::new(dir);
     let mut kept = 0usize;
@@ -1205,20 +1089,14 @@ fn remove_runtime_dir(dir: &str, own_tagged: Option<&str>) {
 /// Best-effort removal of an instance runtime dir **this run
 /// created** — the pre-fork failure path (decision #49). Removes
 /// only what this run can have put in it: its pdeathsig-restore
-/// shim files (built by `ensure_shim` before the fork) and the
-/// `--listen`'s intermediate subdirectories (a `listen` with a
-/// directory component; the socket file itself was already
-/// unlinked by the preparation's `inspect_err`) — then `rmdir`s
-/// the dir itself.
+/// shim files and the `--listen`'s intermediate subdirectories —
+/// then `rmdir`s the dir itself.
 ///
-/// It never sweeps shared state: it is called only when the dir
-/// did not exist before this run, so nothing in it belongs to a
-/// live run or sidecar. The non-destroying form covers the one
-/// race — a sidecar that creates the *same* instance dir in the
-/// same interval: its files (a signal-suffixed shim of its own,
-/// its live socket) are untouched by our by-name removals, the
-/// intermediate-dir `rmdir` fails `ENOTEMPTY`, and the dir
-/// survives (logged) until a later run's lazy teardown.
+/// It never sweeps shared state, and the non-destroying form covers
+/// the one race — a sidecar creating the *same* dir concurrently:
+/// its files are untouched by our by-name removals, the `rmdir`
+/// fails `ENOTEMPTY`, and the dir survives (logged) until a later
+/// run's lazy teardown.
 fn remove_owned_runtime_dir(dir: &str, shim: Option<&std::path::Path>, listen: Option<&str>) {
     if let Some(so) = shim {
         // The `.so` and its source (same stem, `.c` extension).
@@ -1360,20 +1238,11 @@ struct AppSignalFlags {
 
 /// The signal-forwarder thread (Phase 5.4).
 ///
-/// S has blocked SIGTERM/SIGINT/SIGHUP on every thread of the
-/// `apse` process (the S main thread before it spawned anyone,
-/// every spawned thread inherits it), so the kernel delivers them
-/// to the signalfd instead of acting on them. Each one becomes a
-/// stop request for the **app**:
-///
-/// * TERM/INT — a courtesy TERM to the app, then an escalation to
-///   SIGKILL if the app is still alive after a 2s grace: the app is
-///   PID 1 of its own pid namespace and **ignores** default-action
-///   signals that come from outside the namespace (decision #13), so
-///   the escalation is the actual stop. The `term` flag is set
-///   regardless (S exits 0 when no app was running to forward to).
-/// * HUP — the same termination, plus the `hup` flag: S exits with
-///   129 (128+SIGHUP), the long-standing `apse` semantics.
+/// S blocks SIGTERM/SIGINT/SIGHUP on every thread, so the kernel
+/// delivers them to the signalfd. Each becomes a stop request for
+/// the **app**: TERM/INT → [`terminate_app`] (the `term` flag is set
+/// regardless — S exits 0 when no app was running); HUP → the same
+/// termination plus the `hup` flag (S exits 129, 128+SIGHUP).
 ///
 /// The thread exits when `stop` is set (the app is reaped); the
 /// signalfd closes with the thread (`O_CLOEXEC`).
@@ -1480,22 +1349,16 @@ fn a_pdeath_check(b_host_pid: i32) {
     }
 }
 
-/// decision #42: A's answer to "S is gone": kill B and exit.
+/// decision #42: A's answer to "S is gone": kill B and exit 137
+/// (128+`SIGKILL`).
 ///
-/// B is the only process that matters here, and a `SIGKILL` from
-/// A reaches it both pre-exec and post-exec (decision #13: a
-/// pid-ns init ignores *default-action* signals from outside its
-/// namespace, but `SIGKILL`/`SIGSTOP` from an ancestor namespace
-/// are delivered — A is in the host ns, an ancestor of B's). B's
-/// descendants (the app's children) die with the pid namespace
-/// when its init is killed (the kernel's `zap_pid_ns_processes`);
-/// A cannot sweep the instance sub-cgroup itself — the fresh
-/// rootfs has no cgroup2 view (decision #12: on 7.2 the cgroup2
-/// filesystem is not re-rooted by the cgroup ns) — and S, the
-/// process that can (the [`AppKillGuard`]), is exactly the one
-/// that is dead. The exit code is 137 (128+`SIGKILL`), the
-/// convention for "killed"; it is consumed by nobody (S, the only
-/// reader of A's status, is dead), it just marks the run.
+/// A `SIGKILL` from A reaches B both pre- and post-exec (decision
+/// #13: a pid-ns init ignores *default-action* signals from outside
+/// its namespace, but `SIGKILL` from an ancestor namespace is
+/// delivered); B's descendants die with the pid namespace (the
+/// kernel's `zap_pid_ns_processes`). A cannot sweep the instance
+/// sub-cgroup itself — the fresh rootfs has no cgroup2 view — and
+/// the process that can ([`AppKillGuard`]) is the one that is dead.
 fn a_tear_down(b_host_pid: i32) -> ! {
     warn!(
         "A: the supervisor is gone (pdeathsig) — killing the app \
@@ -1545,23 +1408,17 @@ fn waitpid_retry(pid: Pid, what: &str, interrupted: Option<&AtomicI32>) -> Resul
 
 /// The app-kill backstop (decision #41).
 ///
-/// B is the sandbox's pid namespace's PID 1: while it lives, the
-/// app (and its descendants) live, and no signal from outside the
-/// namespace can default-kill it (decision #13) — a reparented B is
-/// immortal in practice, and the supervision that keeps B finite
-/// (the forwarder thread's TERM→KILL escalation) runs inside S, so
-/// *any* exit of S with the app still alive (an error `?`, a
-/// panic) orphans the whole app.
-///
-/// Armed the moment the handoff completes, dropped at the end of
-/// S's run: its sweep kills every process still in the instance
+/// The supervision that keeps B finite (the forwarder's TERM→KILL
+/// escalation) runs inside S, so *any* exit of S with the app still
+/// alive (an error `?`, a panic) orphans the whole app — a reparented
+/// B cannot be default-killed from outside its pid ns (decision
+/// #13). Armed the moment the handoff completes, dropped at the end
+/// of S's run: its sweep kills every process still in the instance
 /// sub-cgroup (`cgroup.procs` is recursive: B and all of its
-/// descendants, decision #20); the kernel's own zap of a dying
-/// pidns init is *not* relied on (decision #14: the SIGKILL to
-/// surviving members is a no-op on this kernel). On the normal
-/// path the sweep is an empty no-op; it fires — loudly, with a
-/// warning — only when a live process is found, i.e. exactly the
-/// incident it exists to end.
+/// descendants, decision #20). The kernel's own zap of a dying pidns
+/// init is *not* relied on (decision #14: it is a no-op on this
+/// kernel). On the normal path the sweep is an empty no-op; it fires
+/// — loudly — only when a live process is found.
 struct AppKillGuard {
     /// `None` until the handoff completes (no armed guard, no app).
     sub_cgroup: Option<String>,

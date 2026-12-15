@@ -1,51 +1,17 @@
 //! End-to-end tests of the transparent proxy relay (`apse wayland
 //! --proxy`): a fake compositor (`wayland-server`) behind the tagged
 //! socket, a real `wayland-client` in front of the public socket, the
-//! relay between them. The groups and their outcomes (the per-test
-//! docs spell each one out):
-//!
-//! 1. **pass-through** — the registry handshake, bound globals, a
-//!    reply-as-event (`wl_display.sync` → `wl_callback.done`), an
-//!    out-of-band fd argument (`wl_shm.create_pool`, written back
-//!    through), and a second session after the first has gone
-//!    (per-connection isolation);
-//! 2. **the global allowlist** — only allowlisted globals
-//!    announced, the allowed path working end to end, a hidden
-//!    global's `global_remove` never reaching the client, a `bind`
-//!    of a hidden name a fatal `invalid_object` that tears the relay
-//!    down;
-//! 3. **the selection receive-gate** — on `wl_data_device` and on
-//!    `wp_primary_selection_unstable_v1` (the gate covers both
-//!    protocols' `receive`): an app's own `set_selection` read-back
-//!    flows under every policy (its memfd gets the data); a foreign
-//!    read is consumed under `ClipboardPolicy::Deny` (empty memfd,
-//!    the compositor never sees it) and flows under `Allow`; the
-//!    selection audit records one size-only line per
-//!    `set`/`read`/`serve`/`clear` in each session;
-//! 4. **broker consent** — an auto-allow broker makes the foreign
-//!    read flow end to end, a counting stand-in that answers `deny`
-//!    proves the gate asked before dropping, and a stand-in that
-//!    answers after the proxy's deadline proves every failure path
-//!    fails closed (session intact, empty clipboard);
-//! 5. **the paste arm (6.5.8)** — a one-shot `clipboard-arm`
-//!    pre-sent through the real `BrokerCore` before the session: the
-//!    dropped foreign read is consumed by the arm, allowed without a
-//!    prompt, audited `gate=armed` (not `approved`), the data
-//!    flowing end to end;
-//! 6. **the copy-out gate (6.5.9)** — the opposite direction: the
-//!    app's `set_selection` (the *publication* of a selection — the
-//!    data would move out of the sandbox on a later `receive`) is
-//!    held until released on the per-instance arm socket (`apse arm
-//!    --out`) or expired (the app destroys its source; the TTL leg
-//!    is a unit test). The hold never reaches the compositor; the
-//!    release forwards the stored request and the app's read-back of
-//!    the echo flows end to end.
+//! relay between them. Groups: pass-through, the global allowlist,
+//! the selection receive-gate (both clipboard and primary-selection
+//! protocols) with its audit log, broker consent, the paste arm
+//! (6.5.8), the copy-out gate (6.5.9), the drag serve-label
+//! refinement, the two-fd datagram regression, and the copy-out
+//! rate limit — each spelled out by its test's doc comment.
 //!
 //! The *why* — the relay's design, the receive-gate and audit-log
 //! rationale, the 6.5.8/6.5.9 arm flows — lives in `README.md` (The
 //! transparent relay, The prompt broker and the decider) and the
-//! decision log in `PLAN.md` (6.5.5, 6.5.8 / decision #53, 6.5.9);
-//! keep this header a map, not a re-statement.
+//! decision log in `PLAN.md` (6.5.5, 6.5.8 / decision #53, 6.5.9).
 
 use std::io::{Read as _, Seek, SeekFrom, Write as _};
 use std::os::fd::{AsFd, OwnedFd};
@@ -1130,9 +1096,6 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for ClipboardApp {
         }
     }
 
-    // The `data_offer` event creates a `wl_data_offer` child; the
-    // macro above only handles events, so the user-data
-    // specialization has to be given explicitly.
     wayland_client::event_created_child!(ClipboardApp, wl_data_device::WlDataDevice, [
         wl_data_device::EVT_DATA_OFFER_OPCODE => (wl_data_offer::WlDataOffer, ()),
     ]);
@@ -1221,9 +1184,6 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for BurstApp {
         }
     }
 
-    // The `data_offer` event creates a `wl_data_offer` child; the
-    // macro above only handles events, so the user-data
-    // specialization has to be given explicitly.
     wayland_client::event_created_child!(BurstApp, wl_data_device::WlDataDevice, [
         wl_data_device::EVT_DATA_OFFER_OPCODE => (wl_data_offer::WlDataOffer, ()),
     ]);
@@ -1598,34 +1558,13 @@ fn clipboard_deny_is_audited_with_a_drop() {
 // The copy-out gate (6.5.9): hold-and-release of the app's publication
 // ------------------------------------------------------------------------
 //
-// The gate is the opposite direction of the receive-gate: the app's
-// `set_selection` — the *publication* of a selection, the one
-// request that moves data *out* of the sandbox — is **held** by the
-// relay: the compositor never sees it, the host selection stays what
-// it was, the data never leaves the sandbox. The hold is released by
-// an `apse arm --out` on the relay's per-instance arm socket (the
-// event loop pokes the holding relay; it forwards the stored
-// request and answers a frame) or expired (the app destroys its
-// source, or the 30 s TTL elapses — the TTL leg is the unit test
-// `relay_expire_held_audits_and_clears_on_ttl`).
-//
-// All six tests run under `ClipboardPolicy::Deny` with the gate on,
-// against the data-device fake compositor:
-//
-//   - [`gate_hold_keeps_selection_on_compositor`] — the hold:
-//     `gate=held` audited, the compositor's log stays empty;
-//   - [`gate_release_forwards_and_echoes`] — the release: the ack,
-//     the compositor's echo, the app's read-back of it end to end;
-//   - [`gate_destroy_expires_hold`] — a `destroy` of the held
-//     source expires the hold (`gate=expired`); a later arm has
-//     nothing to release;
-//   - [`gate_arm_nothing_pending`] — an arm with no relay:
-//     `released: false`, no audit;
-//   - [`gate_replace_keeps_latest`] — a second copy replaces the
-//     pending one; only the latest is forwarded;
-//   - [`gate_two_instances_isolated`] — two relays, one hold: the
-//     selection-keyed release map isolates them (one `gate=held`,
-//     one `gate=released`).
+// The gate holds the app's `set_selection` (the one request that
+// moves data *out* of the sandbox) until released over the
+// per-instance arm socket (`apse arm --out`) or expired (source
+// destroy, or the 30 s TTL — that leg is the unit test
+// `relay_expire_held_audits_and_clears_on_ttl`). All six tests run
+// under `ClipboardPolicy::Deny` with the gate on; each test's doc
+// comment names its case.
 //
 // The *why* (why the arm socket is at the parent level, the release
 // map, the audit values) lives in `README.md` (The transparent
@@ -1800,9 +1739,6 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for GateApp {
         }
     }
 
-    // The `data_offer` event creates a `wl_data_offer` child; the
-    // macro above only handles events, so the user-data
-    // specialization has to be given explicitly.
     wayland_client::event_created_child!(GateApp, wl_data_device::WlDataDevice, [
         wl_data_device::EVT_DATA_OFFER_OPCODE => (wl_data_offer::WlDataOffer, ()),
     ]);
@@ -2336,17 +2272,12 @@ fn gate_two_instances_isolated() {
 // The drag: serve records on the active drag source are labeled `drag`
 // ------------------------------------------------------------------------
 //
-// A `wl_data_source` is shared by the clipboard and the drag, and
+// A `wl_data_source` is shared by the clipboard and the drag and
 // the wire does not say which, so the relay tracks the client's
-// active drag source (a `start_drag` that has not ended) and labels
-// its `send` (serve) records `selection=drag` (the 6.5.5
-// refinement). This drives it through the full three-party path — a
-// fake compositor that completes a drag (enter → receive → send,
-// then dnd_drop_performed + dnd_finished) and a real
-// `wayland-client` app that starts the drag and serves its own data
-// — and asserts the serve record carries `selection=drag` while the
-// (stable-protocol) read record next to it still carries
-// `selection=clipboard`.
+// active drag source and labels its serve records `selection=drag`
+// (the 6.5.5 refinement). The full three-party path is driven and
+// the serve asserted `selection=drag` while the stable-protocol
+// read next to it stays `selection=clipboard`.
 //
 // The *why* of the refinement and the audit fields: `PLAN.md`
 // (6.5.5) and `README.md` (The transparent relay).
@@ -2656,9 +2587,6 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for DragApp {
         // unused here.
     }
 
-    // The `data_offer` event creates a `wl_data_offer` child; the
-    // macro above only handles events, so the user-data
-    // specialization has to be given explicitly.
     wayland_client::event_created_child!(DragApp, wl_data_device::WlDataDevice, [
         wl_data_device::EVT_DATA_OFFER_OPCODE => (wl_data_offer::WlDataOffer, ()),
     ]);
@@ -2882,8 +2810,7 @@ fn run_drag_session(audit: apse::proxy::AuditConfig) {
 /// `set` and the `serve` are on the drag source and are labeled
 /// `selection=drag`; the `read` is on the stable-protocol offer and
 /// stays `selection=clipboard` — the exact contrast the refinement
-/// exists to make (before the refinement, the serve also carried
-/// `selection=clipboard`).
+/// exists to make.
 #[test]
 fn drag_serve_is_audited_as_drag() {
     let lines = Arc::new(Mutex::new(Vec::new()));
@@ -2912,23 +2839,18 @@ fn drag_serve_is_audited_as_drag() {
 // Two fd-bearing messages in one datagram
 // ------------------------------------------------------------------------
 //
-// Regression for the fd-misrouting defect in `Relay::forward()`
-// (the write-up: `docs/postmortems/fd-swap-fix-plan.md`, LESSONS.md
-// #1–#3): a client batches every buffered message *and* fd into one
-// `sendmsg` on flush, so a multi-mime paste is two `receive`
-// requests with two fds in one datagram, and `forward()` must hand
-// the i-th message the i-th fd in arrival order (it once peeled the
-// *tail* of the queue while the parse consumed the *front* — a full
-// swap).
+// Regression test (write-up: `docs/postmortems/fd-swap-fix-plan.md`,
+// LESSONS.md #1–#3): `Relay::forward()` must hand the i-th message
+// the i-th fd in arrival order, because a flush sends every buffered
+// message *and* fd in one `sendmsg` (a multi-mime paste is two
+// `receive`s with two fds in one datagram).
 //
 // Driven through the real three-party path: the fake compositor
 // (`Srv4`) announces two `wl_data_offer`s, one per mime, each with
 // its own sentinel payload, and the app issues the two `receive`s
-// back to back in one dispatch pass (no flush in between), so the
-// next flush carries both requests and both fds in one `sendmsg`.
-// The fake writes its sentinel into whichever fd each `receive` is
-// handed; the assertion is per-fd content — under the tail-slice
-// defect the two sentinels come back swapped.
+// back to back in one dispatch pass (no flush in between). The fake
+// writes its sentinel into whichever fd each `receive` is handed;
+// the assertion is per-fd content — a mispairing swaps them.
 
 /// One sentinel per offer, distinct (even in length), so a
 /// cross-wired pairing is unambiguous.
@@ -3207,9 +3129,6 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for TwoOfferApp {
         }
     }
 
-    // The `data_offer` event creates a `wl_data_offer` child; the
-    // macro above only handles events, so the user-data
-    // specialization has to be given explicitly.
     wayland_client::event_created_child!(TwoOfferApp, wl_data_device::WlDataDevice, [
         wl_data_device::EVT_DATA_OFFER_OPCODE => (wl_data_offer::WlDataOffer, ()),
     ]);
@@ -3383,9 +3302,7 @@ fn two_fd_messages_in_one_datagram_keep_their_fds() {
     let _ = proxy.join();
 
     // The heart of it: each app fd holds the payload of the offer
-    // *its own* `receive` asked about — not the other offer's. The
-    // Phase 1 tail-slice defect paired the first message with the
-    // second fd (and vice versa), and these come back swapped.
+    // *its own* `receive` asked about — a mispairing swaps them.
     assert_eq!(
         fd_a,
         PLAIN_SENTINEL.to_vec(),
@@ -3396,9 +3313,7 @@ fn two_fd_messages_in_one_datagram_keep_their_fds() {
         HTML_SENTINEL.to_vec(),
         "the second fd must hold the second offer's payload"
     );
-    // Sanity: both reads reached the compositor, in message order
-    // (the relay forwards messages in order even when it mispairs
-    // their fds, so this holds pre-fix as well).
+    // Sanity: both reads reached the compositor, in message order.
     assert_eq!(
         *received.lock().unwrap(),
         vec![
@@ -3416,13 +3331,10 @@ fn two_fd_messages_in_one_datagram_keep_their_fds() {
 // ------------------------------------------------------------------------
 //
 // The same three-party scenario as the clipboard tests, on the
-// primary-selection protocol: a fake compositor that speaks the
-// zwp_* protocol, and an app that copies (its own primary
-// selection) and reads it back, then reads the selection after the
-// compositor switches it to a foreign (host-owned) source. The
-// receive-gate covers both protocols' `receive` requests (Phase 5),
-// so the outcomes must be identical to the clipboard tests' for each
-// policy.
+// primary-selection protocol (a zwp_* fake compositor, an app that
+// copies and reads its own selection back, then the foreign one).
+// The gate covers both protocols' `receive`, so the outcomes must
+// match the clipboard tests' for each policy.
 
 use wayland_protocols::wp::primary_selection::zv1::client::{
     zwp_primary_selection_device_manager_v1 as cl_zps_mgr,
@@ -3960,20 +3872,19 @@ fn primary_selection_deny_allows_own_readback_and_drops_foreign() {
 ///
 /// * `AutoAllow`: the *real* broker daemon's per-connection path
 ///   (`apse::broker::handle_connection` with `AutoDecide::Allow`) on
-///   its own socket. The foreign read must flow end to end — only
+///   its own socket; the foreign read must flow end to end — only
 ///   an allow could do that under a deny gate.
 /// * `AutoDeny`: a stand-in that counts the proxy's asks and
-///   answers `deny`: the session comes out exactly like a plain
-///   deny — the counter proves the gate *asked* before dropping.
+///   answers `deny` — the counter proves the gate *asked* before
+///   dropping.
 /// * `Timeout`: a stand-in that answers only after the proxy's
 ///   (short) deadline. Fail-closed: the read is dropped, the
 ///   session completes, the app sees an empty clipboard.
-/// * `Armed`: the test first sends a one-shot `clipboard-arm` for
-///   the instance over the broker socket (served by the *real*
-///   `BrokerCore::arm`); the dropped foreign read is consumed by the
-///   arm and answered `allow` with `via=armed` — end to end like the
-///   auto-allow case, no prompt ever involved; the difference shows
-///   up in the audit record (`armed`, not `approved`).
+/// * `Armed`: the test first sends a one-shot `clipboard-arm` (served
+///   by the *real* `BrokerCore::arm`); the dropped foreign read is
+///   consumed by the arm and answered `allow` with `via=armed` —
+///   the difference from the auto-allow case shows up in the audit
+///   record (`armed`, not `approved`).
 ///
 /// The arm's protocol and security model: `PLAN.md` (decision #53);
 /// the broker's protocol: `README.md` (The prompt broker and the

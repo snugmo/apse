@@ -175,9 +175,7 @@ pub fn validate_display(display: u16) -> Result<()> {
 /// the X transport (`SocketReopen`) adopts the fd *as-is* — only the
 /// create-from-scratch path (`SocketUNIXCreate`) listens. A bound
 /// but un-listened socket makes Xwayland's accept loop fail with
-/// `EINVAL` on every wake (a hot spin at 100% CPU spewing
-/// `accept() failed`) — observed, then fixed (sway, which spawns
-/// Xwayland the same way, listens before handing the fd over).
+/// `EINVAL` on every wake (a hot spin at 100% CPU).
 ///
 /// A stale socket file from a crashed run is removed first (a
 /// `bind(2)` onto an existing unix socket path is `EADDRINUSE`).
@@ -519,21 +517,12 @@ pub fn run(cfg: Config) -> Result<()> {
 /// and — in confined mode — carries `apse_xsocket_t` at the
 /// instance's MCS category (decision #48).
 ///
-/// Type vs level: a fresh dir is born the *type* (the module's named
-/// filetrans: a dir named `x` that `apse_t` creates under the
-/// `user_tmp_t` instance dir) but only the parent's low level `s0`;
-/// the *level* is not recoverable by remove+recreate (a fresh dir is
-/// born `s0` again) — only a `setxattr` is (the relabel below). The
-/// one case where birth does not fix the *type* is a stale dir left
-/// by a pre-filetrans satellite (mixed-version window, `user_tmp_t`):
-/// that one is removed and recreated (the fresh inode takes the
-/// filetrans label, needing only the `apse_t` → `user_tmp_t` grants —
-/// LESSONS #86). Under the old module the follow-on level relabel is
-/// denied — we warn and continue at `s0` (the historical baseline). A
-/// dir a *live* X socket serves is never touched (the decision-#40
-/// liveness probe) — its label matches the module the serving
-/// satellite ran under, and unlinking its socket would break that
-/// server.
+/// A fresh dir is born the right *type* (the module's named
+/// filetrans) but only the parent's low level `s0`; the *level* needs
+/// a `setxattr` (the relabel below). A stale dir left by a
+/// pre-filetrans satellite is removed and recreated (the fresh inode
+/// takes the filetrans label — LESSONS #86). A dir a *live* X socket
+/// serves is never touched (the decision-#40 liveness probe).
 fn ensure_xdir(xdir: &str, cfg: &Config) -> Result<()> {
     let path = std::path::Path::new(xdir);
     if path.exists()
