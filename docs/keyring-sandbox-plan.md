@@ -185,6 +185,19 @@ Reuse the existing sandbox machinery rather than a new one:
   but we keep the standard session conf deliberately), so if a
   denial ever says so, bind that one file (the `bind_etc` pattern),
   not the tree.
+- **No `/etc/passwd` needed either** — source-verified: every
+  identity check in the daemon is **numeric**, not name-based.
+  `gkd-capability.c` uses `getuid()`/`getgid()` (syscalls) via
+  cap-ng; `gkd-control-server.c` compares the `SCM_CREDENTIALS`
+  peer uid against `getuid()`; the store directories resolve from
+  **env** (`XDG_DATA_HOME`/`HOME`/`XDG_RUNTIME_DIR`), never from
+  NSS. The only passwd path is GLib's `g_get_home_dir()` fallback
+  to `getpwuid()` when `HOME` is unset — which our sidecar never
+  hits. **The one requirement: `HOME` must be set in the daemon's
+  env** (today inherited; the sandbox build must carry it
+  explicitly), or `g_get_home_dir()` would fall through to the
+  absent passwd database. `syslog`/`openlog` log by pid and do not
+  require a passwd entry.
 - **`XDG_RUNTIME_DIR` must be set inside the sandbox** — the
   daemon's control directory defaults to `$XDG_RUNTIME_DIR/keyring`
   (`gkd_util_init_master_directory`; 0700, validated, `mkdtemp`
