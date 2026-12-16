@@ -1527,18 +1527,20 @@ fn app_env(
     // instance's private bus socket exists (the `keyring` sidecar
     // bound it), point the app at it instead of the host session bus
     // — the app's `org.freedesktop.secrets` is then its *own*
-    // keyring, never the desktop's. The socket lives in the instance
-    // runtime dir, which the rootfs carry binds into the fresh
-    // `/run`, so the in-sandbox path is the systemd-standard one
-    // (decision #28) and the Landlock socket-subtree grant already
-    // covers the connect (policy.rs). Absent socket → the env is
-    // left alone (the app falls back to whatever the profile/session
-    // set, i.e. no bus — the default unreachable-session-bus stance).
+    // keyring, never the desktop's. The socket lives in the
+    // instance's stable `bus/` dir, which both the keyring-daemon
+    // sandbox and the rootfs build bind at the identical path
+    // (plan §4, revised 2026-12-16), so the in-sandbox path is the
+    // systemd-standard one (decision #28) and the Landlock
+    // instance-dir subtree grant already covers the connect
+    // (policy.rs). Absent socket → the env is left alone (the app
+    // falls back to whatever the profile/session set, i.e. no bus —
+    // the default unreachable-session-bus stance).
     if config.keyring {
-        let sand = mounts::sandbox_instance_dir(config);
+        let cfg = apse::keyring::Config::new(config.app_id.clone(), config.instance_id.clone());
         env.insert(
             "DBUS_SESSION_BUS_ADDRESS".into(),
-            format!("unix:path={}/{}", sand, apse::keyring::DEFAULT_BUS_SOCKET),
+            apse::keyring::bus_address(&cfg),
         );
     }
     env

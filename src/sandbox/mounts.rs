@@ -741,7 +741,7 @@ pub(crate) fn build_rootfs(cfg: &SandboxConfig) -> Result<()> {
     //    (sized by the profile).
     rebuild_dev(&root, &scratch, cfg.gpu)?;
     rebuild_sys(&root, &scratch)?;
-    rebuild_run(&root, &scratch, uid, &inst_name)?;
+    rebuild_run(&root, &scratch, uid, &inst_name, cfg.keyring)?;
     rebuild_tmp(&root, &cfg.profile)?;
     // 5) The app's home and XDG dirs (decision #43): the
     //    per-app state tree bound over the standard locations.
@@ -1152,7 +1152,7 @@ fn rebuild_sys(root: &str, scratch: &str) -> Result<()> {
     Ok(())
 }
 
-fn rebuild_run(root: &str, scratch: &str, uid: u32, inst_name: &str) -> Result<()> {
+fn rebuild_run(root: &str, scratch: &str, uid: u32, inst_name: &str, keyring: bool) -> Result<()> {
     // 4c) /run: a fresh tmpfs with **only** the per-instance dir.
     //     The host's Wayland sockets sit directly under
     //     $XDG_RUNTIME_DIR and are deliberately invisible here —
@@ -1177,6 +1177,37 @@ fn rebuild_run(root: &str, scratch: &str, uid: u32, inst_name: &str) -> Result<(
         libc::MS_BIND,
         "",
     )?;
+    // Task 6.6 (keyring): the bus socket's **stable dir** — the
+    // sidecar's `<instance dir>/bus`, the same dir the keyring
+    // daemon sandbox binds at the identical path. The app's
+    // `DBUS_SESSION_BUS_ADDRESS` resolves through it, so the app
+    // needs the same dentry the daemon creates the socket in: a
+    // *directory* bind (the socket's unlink+rebind churn — a daemon
+    // crash/restart — is invisible to it; a single-file bind would
+    // pin an inode that dies with the daemon).
+    //
+    // The source is the **carry** (`{scratch}/runtime/bus`), NOT
+    // the host path: step 1's carry bound the whole instance dir
+    // *before* the fresh `/run` tmpfs was mounted (this function's
+    // first lines) — after that mount the host's `{host_runtime}`
+    // resolves to the fresh tmpfs's empty stand-in dir under the
+    // default XDG, the very trap the carry documents. The carry is
+    // a plain bind of the host dir, so `{scratch}/runtime/bus` is
+    // the same dentry as the host's `bus/` — and binding *it* over
+    // the carried instance dir shares the socket's dentry, so the
+    // daemon's unlink+rebind churn stays visible. If the sidecar
+    // never created the dir (no `apse keyring` run for this
+    // instance), there is nothing to bind — the app's env is left
+    // unset by the caller.
+    if keyring {
+        let src = format!("{scratch}/runtime/bus");
+        let tgt = format!("{inst_dir}/bus");
+        if Path::new(&src).is_dir() {
+            std::fs::create_dir_all(&tgt).context("creating the bus socket dir in the sandbox")?;
+            mount(&src, &tgt, "none", libc::MS_BIND, "")
+                .context("binding the bus socket dir into the sandbox")?;
+        }
+    }
     Ok(())
 }
 
