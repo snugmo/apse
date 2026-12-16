@@ -170,11 +170,32 @@ Reuse the existing sandbox machinery rather than a new one:
   (the `DEV_NODES` subset), a fresh `/tmp` (`apse_tmp_t` — already
   labeled, `b17c991`), and the two host paths the daemons need: the
   bus socket **file** (single-file bind, §4) and the keyring dir.
-- **No `/etc` tree bind** — the daemons don't need it (dbus-daemon
-  reads its session conf from `/usr/share/dbus-1`; gnome-keyring
-  reads nothing from `/etc`). Verify on the dev VM; if either wants
-  `/etc`, bind the specific files (the `bind_etc` pattern), not the
-  tree.
+- **No `/etc` tree bind** — source-verified 2026-12-16: the
+  keyring daemon reads **zero configuration files** (no `/etc`, no
+  gsettings/dconf, no p11-kit module configs — it has its own
+  built-in PKCS#11 stack, `gkd-pkcs11.c`). Everything it touches is
+  env-derived: `$XDG_DATA_HOME/keyrings` (the secret store,
+  `gkm_util_locate_keyrings_directory`), `$XDG_DATA_HOME/keystore`
+  (certs), `$XDG_RUNTIME_DIR/keyring` (its control directory), and
+  the stdin passphrase. The sweep's `pkcs11_modules_conf_t` denials
+  were the *app's* p11-kit client reads, never the daemon's.
+  The only `/etc` file that could matter in the chain belongs to the
+  **bus** child: `dbus-daemon --session` reads
+  `/etc/dbus-1/session.conf` (optional — built-in defaults exist,
+  but we keep the standard session conf deliberately), so if a
+  denial ever says so, bind that one file (the `bind_etc` pattern),
+  not the tree.
+- **`XDG_RUNTIME_DIR` must be set inside the sandbox** — the
+  daemon's control directory defaults to `$XDG_RUNTIME_DIR/keyring`
+  (`gkd_util_init_master_directory`; 0700, validated, `mkdtemp`
+  fallback). Today's sidecar does **not** set it on the keyring
+  child, so it inherits the host's — and if the desktop's
+  gnome-keyring-daemon is running, ours would use the *desktop's*
+  `$XDG_RUNTIME_DIR/keyring` directory (latent collision; the field
+  runs worked, worth checking on the dev VM). The sandbox fixes it
+  for free: point `XDG_RUNTIME_DIR` at a path inside the rootfs (the
+  instance dir or a dedicated runtime dir) so the daemon never
+  touches the desktop's directory.
 - **Landlock/seccomp:** the nono capability set is arbitrary (PLAN.md
   already notes this) — grants: the bus socket path (RW), the keyring
   dir (RW), `/dev/null`+`/dev/urandom` (RW), the binaries (R/X).
