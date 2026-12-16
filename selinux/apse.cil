@@ -1055,7 +1055,17 @@
 ; apse_t/apse_app_t is needed. The app reaches the Secret Service by
 ; connecting to the bus socket (the existing apse_t/apse_app_t socket
 ; rules); the daemons own that socket.
-(allow apse_t apse_keyringd_t (process (transition noatsecure rlimitinh siginh)))
+; The exec-context write (`/proc/self/attr/exec`) is checked against
+; the **`dyntransition`** permission, NOT `transition` (which is for
+; the file-driven `type_transition`). The 2026-12-16 field run proved
+; it: the write succeeded but the kernel ignored it and the daemons
+; kept `apse_t` — because this rule granted only `transition`, while
+; the two transitions that *do* land (`apse_app_t`, `xserver_t`)
+; grant `transition dyntransition` together. Add `dyntransition`
+; (and the `nnp_transition` the app's rule carries, since the daemons
+; exec with no-new-privs like any child).
+(allow apse_t apse_keyringd_t (process (transition dyntransition noatsecure rlimitinh siginh)))
+(allow apse_t apse_keyringd_t (process2 (nnp_transition)))
 (allow apse_t apse_keyringd_t (process (getattr signal sigkill signull)))
 (allow apse_keyringd_t apse_t (fd (use)))
 ; The keyring daemons' object grants (docs/keyring-sandbox-plan.md
