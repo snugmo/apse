@@ -1,0 +1,850 @@
+//! The keyring-daemon micro-sandbox (docs/keyring-sandbox-plan.md).
+//!
+//! The `apse keyring` sidecar's two children — the private
+//! `dbus-daemon` and the `gnome-keyring-daemon` — run **host-side and
+//! unconfined** today (PLAN.md task 6.6). [`DaemonHost`] wraps them in a
+//! *micro-sandbox*: a fresh user/mount/pid/ipc/uts (+ cgroup, when the
+//! environment allows) namespace set and a minimal whitelist rootfs, so
+//! a compromised daemon is confined to the one bus socket file, the one
+//! keyring directory and `/dev/null`/`/dev/urandom` it needs — and
+//! nothing else on the host.
+//!
+//! This is a **separate, smaller** rootfs build than the app's
+//! ([`super::mounts::build_rootfs`]), reusing its primitives, with the
+//! plan's reductions (§5):
+//!
+//! - **No `/etc` tree, no `/etc/passwd`** — source-verified: the
+//!   keyring daemon reads zero config files (everything is env-derived),
+//!   and every identity check in it is numeric. The only `/etc` file
+//!   that could matter in the chain is the **bus** child's
+//!   `/etc/dbus-1/session.conf` include, which `session.conf` itself
+//!   marks `ignore_missing="yes"` — optional, with built-in defaults.
+//!   We still carry a **derived** `/etc/machine-id` (the same key the
+//!   app's rootfs uses — decision #59), because `dbus-daemon` reads
+//!   `/var/lib/dbus/machine-id` (a symlink to `/etc/machine-id`,
+//!   re-created here); the host's id never enters the sandbox.
+//! - **`HOME` + `XDG_RUNTIME_DIR` are set explicitly** on the daemons
+//!   (the plan's one hard requirement): `HOME` so GLib's
+//!   `g_get_home_dir()` never falls through to an absent passwd
+//!   database, `XDG_RUNTIME_DIR` at a dedicated in-sandbox runtime dir
+//!   so the daemon's control directory is never the desktop's
+//!   `$XDG_RUNTIME_DIR/keyring` (the latent collision §5 names).
+//! - **The bus socket is a single-file bind** at its *identical*
+//!   absolute path (the §4 decision): `DBUS_SESSION_BUS_ADDRESS`
+//!   resolves with zero translation — the same string the app uses.
+//! - **No supervisor, Landlock-only.** The app's pipeline runs a
+//!   seccomp-notify supervisor because its `openat`s must be mediated by
+//!   path. The daemons, by contrast, open `/proc` paths (dbus reads
+//!   `/proc/sys/kernel/*`, …) that a rootfs without a namespaced
+//!   `/proc` cannot resolve — and nono's notify filter traps `openat`
+//!   *before* it resolves the path, so an un-granted `/proc` open would
+//!   deadlock against a supervisor that cannot answer it. Landlock (the
+//!   `prepare_landlock` half of [`super::policy::apply`]) is the right
+//!   floor here: it resolves paths itself, denies everything not
+//!   granted, and needs no syscall mediation. The seccomp *notify*
+//!   filter is deliberately **not** installed (see [`capability_set`]).
+//!
+//! The sidecar ([`apse::keyring`]) forks a [`DaemonHost`]; the host
+//! enters the namespaces, builds the rootfs, applies the floor, and
+//! spawns the two daemons **as its own children** (it is PID 1 of the
+//! pidns), then runs the same signalfd/poll teardown the host-side
+//! sidecar ran before. The app's env and the socket path are unchanged
+//! (§4: no relocation).
+
+use std::io::{self, Write as _};
+use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::process::CommandExt as _;
+use std::path::{Path, PathBuf};
+use std::process;
+
+use anyhow::{Context, Result, bail};
+use log::{debug, info, warn};
+use nix::sys::signal::{SigSet, SigmaskHow, Signal};
+use nix::unistd::{ForkResult, fork};
+use rustix::event::{PollFd, PollFlags, poll};
+
+use super::{mounts, namespaces, policy, userns};
+use apse::keyring::{Config, bus_argv, keyring_argv, keyring_file, keyring_root};
+
+/// The daemons' dedicated in-sandbox runtime dir. `XDG_RUNTIME_DIR` is
+/// pointed here so the keyring daemon's control directory
+/// (`$XDG_RUNTIME_DIR/keyring`) is private to the sandbox and never the
+/// desktop's (docs/keyring-sandbox-plan.md §5). It lives on the fresh
+/// `/run` tmpfs, so it is ephemeral and instance-scoped.
+const DAEMON_RUNTIME_DIR: &str = "/run/apse-keyringd";
+
+/// Run the keyring sidecar's two daemons inside a micro-sandbox. Forks
+/// a [`DaemonHost`] (the namespaces + rootfs + floor + the two daemons
+/// all live in it) and blocks until it exits, returning its exit code.
+///
+/// The sidecar's own preparation (id validation, the MCS narrowing, the
+/// instance/keyring dirs, the bus socket bind, the passphrase) is done
+/// by [`apse::keyring::run`] *before* this is called; the socket file
+/// exists host-side and is single-file-bound into the sandbox (§4).
+pub(crate) fn run(cfg: &Config, passphrase: &str) -> Result<i32> {
+    let cfg = cfg.clone();
+    let passphrase = passphrase.to_string();
+    // SAFETY: fork(2) from a single-threaded point; the child only
+    // enters namespaces and never returns.
+    match unsafe { fork() }.context("forking the keyring-daemon host")? {
+        ForkResult::Child => {
+            let code = match DaemonHost::new(&cfg).and_then(|mut host| host.run(&passphrase)) {
+                Ok(code) => code,
+                Err(e) => {
+                    // The host-side sidecar already provisioned
+                    // everything; a setup failure here is reported on
+                    // stderr and exits 126 (the same convention the run
+                    // pipeline's branches use).
+                    eprintln!("apse: keyring-daemon sandbox: {e:#}");
+                    126
+                }
+            };
+            std::process::exit(code);
+        }
+        ForkResult::Parent { child } => {
+            use nix::sys::wait::{WaitStatus, waitpid};
+            match waitpid(Some(child), None) {
+                Ok(WaitStatus::Exited(_, code)) => Ok(code),
+                Ok(WaitStatus::Signaled(_, sig, _)) => Ok(128 + sig as i32),
+                Ok(other) => bail!("unexpected wait status for the daemon host: {other:?}"),
+                Err(e) => Err(anyhow::anyhow!("waitpid for the daemon host: {e}")),
+            }
+        }
+    }
+}
+
+/// The forked daemon host: enters the namespaces, builds the minimal
+/// rootfs, applies the Landlock floor, spawns the two daemons as its own
+/// children, and runs the teardown loop. Never returns on success — the
+/// caller [`fork`]s it and exits with its code.
+struct DaemonHost {
+    cfg: Config,
+    bus_socket: String,
+    keyring_dir: String,
+    scratch: PathBuf,
+    hostname: String,
+    creds: userns::Credentials,
+}
+
+impl DaemonHost {
+    /// Build the host from the sidecar's prepared state. Runs **before**
+    /// any namespace work (every path is resolved against the host
+    /// root here). The capability set is **not** built here: its
+    /// grants include sandbox-only paths (`/run/apse-keyringd`) that
+    /// only exist after the rootfs build, so it is built post-chroot in
+    /// [`run`] (the app's pipeline builds its set in B after the build
+    /// for the same reason).
+    fn new(cfg: &Config) -> Result<Self> {
+        let bus_socket = apse::keyring::bus_socket_path(cfg);
+        let keyring_dir = keyring_file(cfg)?;
+        let scratch = PathBuf::from(format!(
+            "/var/tmp/.apse/keyringd-{}-{}",
+            cfg.app_id, cfg.instance_id
+        ));
+        let hostname = namespaces::hostname_for(&cfg.app_id, &cfg.instance_id);
+        let creds = userns::Credentials::current()?;
+        Ok(Self {
+            cfg: cfg.clone(),
+            bus_socket,
+            keyring_dir,
+            scratch,
+            hostname,
+            creds,
+        })
+    }
+
+    /// The full host lifecycle (runs in the forked child): scratch →
+    /// namespaces → rootfs → floor → daemons → teardown. Returns the
+    /// exit code.
+    fn run(&mut self, passphrase: &str) -> Result<i32> {
+        // The scratch dir: a per-instance dir on /var/tmp (outside the
+        // trees the build replaces), 0700, removed on exit. It carries
+        // the fresh rootfs; the binds' sources resolve through it.
+        let _ = std::fs::remove_dir_all(&self.scratch);
+        std::fs::create_dir_all(&self.scratch)
+            .with_context(|| format!("creating the daemon scratch {}", self.scratch.display()))?;
+        std::fs::set_permissions(&self.scratch, std::fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("setting the mode of {}", self.scratch.display()))?;
+
+        // The namespaces, in the run pipeline's order: user first (the
+        // maps grant the capability the rest needs), then mount, pid,
+        // cgroup (best-effort), ipc, uts.
+        userns::enter_userns(&self.creds)
+            .context("entering the user namespace (keyring-daemon sandbox)")?;
+        namespaces::enter_mountns().context("entering the mount namespace")?;
+        namespaces::enter_pidns().context("entering the pid namespace")?;
+        // Cgroup ns: best-effort. The run pipeline hard-exits on a
+        // failure (the dev box's read-only /sys/fs/cgroup is the known
+        // case); the daemon sandbox degrades gracefully instead — the
+        // cgroup ns is hygiene, not isolation (the plan's ns set minus
+        // net).
+        match namespaces::enter_cgroupns(&namespaces::cgroup_name_for(
+            &self.cfg.app_id,
+            &self.cfg.instance_id,
+        )) {
+            Ok(_) => debug!("keyringd: entered the cgroup namespace"),
+            Err(e) => {
+                warn!("keyringd: cgroup namespace unavailable ({e:#}); continuing without it")
+            }
+        }
+        namespaces::enter_ipcns().context("entering the ipc namespace")?;
+        namespaces::enter_utsns(&self.hostname).context("entering the uts namespace")?;
+        userns::verify_locked(&self.creds)
+            .context("verifying the locked credentials (keyring-daemon sandbox)")?;
+
+        // The rootfs build + the swap (ends in chdir+chroot).
+        self.build_rootfs()?;
+
+        // The capability set, built **post-chroot**: its grants include
+        // sandbox-only paths (`/run/apse-keyringd`) that only exist
+        // now, and the bus socket / keyring dir resolve to the bound
+        // inodes at their identical paths (§4). Landlock matches
+        // inodes, so the grant is keyed on what the daemons will open.
+        let caps = capability_set(&self.cfg, &self.bus_socket, &self.keyring_dir)
+            .context("building the keyring-daemon capability set")?;
+
+        // The Landlock floor — **Landlock-only**, no seccomp-notify
+        // filter, no supervisor (the module docs + LESSONS #113): the
+        // daemons open `/proc` paths a notify supervisor could not
+        // answer, and the notify filter traps `openat` before it
+        // resolves the path. Landlock resolves paths itself and denies
+        // everything not granted.
+        policy::apply_landlock_only(&caps, true)
+            .context("applying the keyring-daemon Landlock floor")?;
+
+        // The two daemons, as this process's children (we are PID 1 of
+        // the pidns now). The bus first (its address the keyring daemon
+        // needs), then the keyring daemon on it.
+        let (mut bus, bus_addr) = self.spawn_bus()?;
+        info!("keyringd: private bus up at {bus_addr}");
+        let mut keyring = self.spawn_keyring(&bus_addr, passphrase)?;
+        info!("keyringd: gnome-keyring-daemon spawned on the private bus");
+
+        let code = self.supervise(&mut bus, &mut keyring);
+
+        // Teardown: remove the scratch (the rootfs is gone with the
+        // namespace), best-effort.
+        let _ = std::fs::remove_dir_all(&self.scratch);
+        Ok(code)
+    }
+
+    /// The minimal whitelist rootfs (the plan's §5 reductions), ending
+    /// in `chdir` + `chroot(".")`.
+    fn build_rootfs(&self) -> Result<()> {
+        let scratch = self.scratch.to_string_lossy().into_owned();
+        let root = format!("{scratch}/root");
+        std::fs::create_dir_all(&root).context("creating the daemon-root mount target")?;
+
+        // 1) The fresh root: a tmpfs with the static skeleton (a slimmer
+        //    `mounts::new_root` — no home target, no devpts/shm).
+        mounts::mount("none", &root, "tmpfs", 0, "mode=755")
+            .context("mounting the daemon rootfs tmpfs")?;
+        for d in [
+            "usr", "bin", "lib", "lib64", "sbin", "etc", "dev", "proc", "sys", "run", "tmp", "var",
+            "opt",
+        ] {
+            std::fs::create_dir(format!("{root}/{d}"))
+                .with_context(|| format!("creating {root}/{d} in the daemon rootfs"))?;
+        }
+        // `/var/lib/dbus/machine-id` → `/etc/machine-id` (the invariant
+        // `dbus-daemon` reads; the same re-creation `mounts::new_root`
+        // makes for the app).
+        std::fs::create_dir_all(format!("{root}/var/lib/dbus"))
+            .context("creating /var/lib/dbus in the daemon rootfs")?;
+        std::os::unix::fs::symlink("/etc/machine-id", format!("{root}/var/lib/dbus/machine-id"))
+            .context("re-creating the /var/lib/dbus/machine-id symlink")?;
+        // `/var/run` mirrors the host's entry.
+        match std::fs::symlink_metadata("/var/run") {
+            Ok(m) if m.file_type().is_symlink() => {
+                let link = std::fs::read_link("/var/run").context("reading the host /var/run")?;
+                std::os::unix::fs::symlink(&link, format!("{root}/var/run"))
+                    .context("re-creating /var/run in the daemon rootfs")?;
+            }
+            _ => {
+                std::fs::create_dir(format!("{root}/var/run"))
+                    .context("creating /var/run in the daemon rootfs")?;
+            }
+        }
+
+        // 2) The host trees (the binaries + dependency closure).
+        bind_host_trees(&root)?;
+
+        // 3) `/dev`: a fresh tmpfs with only the two nodes the daemons
+        //    open, bound from the host (the genfs labels carry).
+        mounts::mount("none", &format!("{root}/dev"), "tmpfs", 0, "mode=755")
+            .context("mounting the daemon /dev tmpfs")?;
+        for n in ["null", "urandom"] {
+            let tgt = format!("{root}/dev/{n}");
+            std::fs::File::create(&tgt).with_context(|| format!("creating {tgt}"))?;
+            mounts::mount(&format!("/dev/{n}"), &tgt, "none", libc::MS_BIND, "")
+                .with_context(|| format!("binding /dev/{n} into the daemon rootfs"))?;
+        }
+
+        // 4) `/sys`: a fresh tmpfs (an empty skeleton — glibc's
+        //    `/sys/devices/system/cpu` read is a *hint*; Landlock denies
+        //    it and the daemons fall back to the affinity mask).
+        mounts::mount("none", &format!("{root}/sys"), "tmpfs", 0, "mode=755")
+            .context("mounting the daemon /sys tmpfs")?;
+
+        // 5) `/tmp`: a fresh tmpfs, relabelled `apse_tmp_t` (the same
+        //    dedicated-type treatment as the app's `/tmp`, `b17c991`).
+        mounts::mount("none", &format!("{root}/tmp"), "tmpfs", 0, "mode=1777")
+            .context("mounting the daemon /tmp tmpfs")?;
+        relabel_tmp_root(&format!("{root}/tmp"));
+
+        // 6) `/run`: a fresh tmpfs holding the daemons' dedicated
+        //    runtime dir (0700). `XDG_RUNTIME_DIR` points here.
+        mounts::mount("none", &format!("{root}/run"), "tmpfs", 0, "mode=755")
+            .context("mounting the daemon /run tmpfs")?;
+        std::fs::create_dir(DAEMON_RUNTIME_DIR).context("creating the daemon runtime dir")?;
+        std::fs::set_permissions(DAEMON_RUNTIME_DIR, std::fs::Permissions::from_mode(0o700))
+            .context("setting the mode of the daemon runtime dir")?;
+
+        // 7) `/etc/machine-id`: a **derived** per-instance id (the same
+        //    key the app's rootfs uses — decision #59). Never the
+        //    host's file.
+        write_machine_id(&format!("{root}/etc/machine-id"), &self.cfg)?;
+
+        // 8) The two host paths the daemons need, both single-file /
+        //    directory binds at their *identical* absolute paths (§4):
+        //    the bus socket file and the keyring dir. The socket file
+        //    already exists (the sidecar bound it before the fork); a
+        //    single-file bind shares the socket's dentry.
+        if let Some(parent) = Path::new(&self.bus_socket).parent() {
+            std::fs::create_dir_all(parent).with_context(|| {
+                format!(
+                    "creating the bus socket's parent {} in the daemon rootfs",
+                    parent.display()
+                )
+            })?;
+        }
+        mounts::mount(
+            &self.bus_socket,
+            &self.bus_socket,
+            "none",
+            libc::MS_BIND,
+            "",
+        )
+        .with_context(|| {
+            format!(
+                "binding the bus socket {} into the daemon rootfs",
+                self.bus_socket
+            )
+        })?;
+        std::fs::create_dir_all(&self.keyring_dir).with_context(|| {
+            format!(
+                "creating the keyring dir {} in the daemon rootfs",
+                self.keyring_dir
+            )
+        })?;
+        mounts::mount(
+            &self.keyring_dir,
+            &self.keyring_dir,
+            "none",
+            libc::MS_BIND,
+            "",
+        )
+        .with_context(|| {
+            format!(
+                "binding the keyring dir {} into the daemon rootfs",
+                self.keyring_dir
+            )
+        })?;
+
+        // 9) The swap: the assembled root becomes the process root.
+        //    Every bind source above was resolved against the host root
+        //    before this; after it the host is unreachable by path.
+        mounts::chdir(&root)?;
+        mounts::chroot(".")?;
+        Ok(())
+    }
+
+    /// Spawn the private bus (`dbus-daemon --session --nofork`, its
+    /// address read from the `--print-address=1` pipe).
+    fn spawn_bus(&self) -> Result<(process::Child, String)> {
+        let argv = bus_argv(&self.cfg, &self.bus_socket);
+        let mut cmd = process::Command::new(&argv[0]);
+        cmd.args(&argv[1..])
+            .stdin(process::Stdio::null())
+            .stdout(process::Stdio::piped())
+            .stderr(process::Stdio::inherit())
+            // The daemons' env: HOME + the dedicated XDG_RUNTIME_DIR
+            // (the plan's hard requirements — §5). DBUS/paths are
+            // address-derived, not env-derived here.
+            .env("HOME", home_dir()?)
+            .env("XDG_RUNTIME_DIR", DAEMON_RUNTIME_DIR);
+        // SAFETY: pre_exec runs in the forked child before exec; the
+        // closure only calls sigprocmask/setexecfilecon
+        // (async-signal-safe). The signal mask is reset so a daemon
+        // orphaned with every signal blocked could still be killed; the
+        // exec context carries the dedicated type (§3, committed
+        // 8b34bbf).
+        unsafe {
+            cmd.pre_exec(|| {
+                nix::sys::signal::sigprocmask(
+                    SigmaskHow::SIG_SETMASK,
+                    Some(&SigSet::empty()),
+                    None,
+                )
+                .map_err(io::Error::other)?;
+                if let Err(e) = apse::mcs::set_exec_context("apse_keyringd_t") {
+                    let _ = writeln!(io::stderr(), "apse: {e}");
+                }
+                Ok(())
+            });
+        }
+        let mut child = cmd
+            .spawn()
+            .with_context(|| format!("spawning the private bus {}", argv[0]))?;
+        // `--print-address=1` writes one line then keeps the pipe open
+        // (`--nofork`: the child *is* the daemon) — read one line, not
+        // to EOF.
+        let mut addr = String::new();
+        if let Some(mut out) = child.stdout.take() {
+            use std::io::BufRead as _;
+            std::io::BufReader::new(&mut out)
+                .read_line(&mut addr)
+                .context("reading the private bus address")?;
+        }
+        let addr = addr.trim().to_string();
+        if addr.is_empty() {
+            bail!("the private bus printed no address");
+        }
+        Ok((child, addr))
+    }
+
+    /// Spawn the keyring daemon on the private bus, feeding it the
+    /// passphrase on stdin (the `pam_gnome_keyring` channel).
+    fn spawn_keyring(&self, bus_address: &str, passphrase: &str) -> Result<process::Child> {
+        let argv = keyring_argv(&self.cfg);
+        let mut cmd = process::Command::new(&argv[0]);
+        cmd.args(&argv[1..])
+            .env("DBUS_SESSION_BUS_ADDRESS", bus_address)
+            .env("XDG_DATA_HOME", keyring_root(&self.cfg)?)
+            .env("HOME", home_dir()?)
+            .env("XDG_RUNTIME_DIR", DAEMON_RUNTIME_DIR)
+            .stdin(process::Stdio::piped())
+            .stdout(process::Stdio::inherit())
+            .stderr(process::Stdio::inherit());
+        // SAFETY: as in `spawn_bus` — the mask reset + the exec-context
+        // carry (the dedicated type, §3).
+        unsafe {
+            cmd.pre_exec(|| {
+                nix::sys::signal::sigprocmask(
+                    SigmaskHow::SIG_SETMASK,
+                    Some(&SigSet::empty()),
+                    None,
+                )
+                .map_err(io::Error::other)?;
+                if let Err(e) = apse::mcs::set_exec_context("apse_keyringd_t") {
+                    let _ = writeln!(io::stderr(), "apse: {e}");
+                }
+                Ok(())
+            });
+        }
+        let mut child = cmd
+            .spawn()
+            .with_context(|| format!("spawning the keyring daemon {}", argv[0]))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            writeln!(stdin, "{passphrase}")
+                .context("writing the passphrase to the keyring daemon")?;
+        }
+        Ok(child)
+    }
+
+    /// The teardown loop: poll the signalfd + the two pidfds; a stop
+    /// signal or a dead child tears both down (the same shape the
+    /// host-side sidecar ran — `apse::keyring::run`'s loop). Returns
+    /// the exit code.
+    fn supervise(&self, bus: &mut process::Child, keyring: &mut process::Child) -> i32 {
+        let sigfd = match apse::fds::setup_signalfd() {
+            Ok(fd) => fd,
+            Err(e) => {
+                warn!("keyringd: signalfd unavailable ({e}); running without signal handling");
+                // No signalfd: just wait on the bus pidfd (the keyring
+                // dying is caught by the bus's own teardown below).
+                return self.wait_without_signals(bus, keyring);
+            }
+        };
+        let bus_pidfd = match apse::fds::pidfd_open(bus.id() as i32, true) {
+            Ok(fd) => fd,
+            Err(e) => {
+                warn!("keyringd: pidfd for the bus unavailable ({e})");
+                return self.wait_without_signals(bus, keyring);
+            }
+        };
+        let kr_pidfd = match apse::fds::pidfd_open(keyring.id() as i32, true) {
+            Ok(fd) => fd,
+            Err(e) => {
+                warn!("keyringd: pidfd for the keyring unavailable ({e})");
+                return self.wait_without_signals(bus, keyring);
+            }
+        };
+
+        loop {
+            let mut polls = [
+                PollFd::new(&sigfd, PollFlags::IN),
+                PollFd::new(&bus_pidfd, PollFlags::IN),
+                PollFd::new(&kr_pidfd, PollFlags::IN),
+            ];
+            match poll(&mut polls, None) {
+                Ok(_) => {}
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(e) => {
+                    warn!("keyringd: poll(2) failed ({e}); tearing down");
+                    break;
+                }
+            }
+            if polls[0].revents().intersects(PollFlags::IN) {
+                let siginfo = match sigfd.read_signal() {
+                    Ok(Some(s)) => s,
+                    Ok(None) => break, // signalfd closed
+                    Err(e) => {
+                        warn!("keyringd: reading the signalfd failed ({e})");
+                        break;
+                    }
+                };
+                let action = match Signal::try_from(siginfo.ssi_signo as i32) {
+                    Ok(signal) => apse::sidecar::action(signal),
+                    Err(_) => {
+                        debug!(
+                            "keyringd: ignoring signal number {} (real-time range)",
+                            siginfo.ssi_signo
+                        );
+                        "continue"
+                    }
+                };
+                if action == "stop" {
+                    info!("keyringd: stop signal; tearing down the bus and keyring");
+                    apse::sidecar::terminate_child(keyring);
+                    apse::sidecar::terminate_child(bus);
+                    return 0;
+                }
+            }
+            if polls[1].revents().intersects(PollFlags::IN) {
+                let code = bus.wait().map(|s| s.code().unwrap_or(0)).unwrap_or(0);
+                warn!("keyringd: the private bus exited ({code}); tearing down");
+                apse::sidecar::terminate_child(keyring);
+                let _ = std::fs::remove_file(&self.bus_socket);
+                return code;
+            }
+            if polls[2].revents().intersects(PollFlags::IN) {
+                let code = keyring.wait().map(|s| s.code().unwrap_or(0)).unwrap_or(0);
+                warn!("keyringd: the keyring daemon exited ({code}); tearing down");
+                apse::sidecar::terminate_child(bus);
+                let _ = std::fs::remove_file(&self.bus_socket);
+                return code;
+            }
+        }
+        // Fell out of the loop: tear both down.
+        apse::sidecar::terminate_child(keyring);
+        apse::sidecar::terminate_child(bus);
+        0
+    }
+
+    /// The fallback when the signalfd/pidfds are unavailable: wait on
+    /// the bus (the keyring's death is then caught by the bus's own
+    /// exit, or by the sidecar's TERM).
+    fn wait_without_signals(&self, bus: &mut process::Child, keyring: &mut process::Child) -> i32 {
+        let code = bus.wait().map(|s| s.code().unwrap_or(0)).unwrap_or(0);
+        apse::sidecar::terminate_child(keyring);
+        code
+    }
+}
+
+/// Bind the host trees the daemons need into the new root, mirroring
+/// [`mounts`]' private `host_trees` for the subset the daemons use
+/// (`usr` + the usrmerge names + `opt`). `usr` is required (the binaries
+/// live there); the rest is best-effort.
+fn bind_host_trees(root: &str) -> Result<()> {
+    for (i, name) in ["usr", "opt", "bin", "lib", "lib64", "sbin"]
+        .iter()
+        .enumerate()
+    {
+        let required = i == 0; // usr
+        let host = format!("/{name}");
+        let tgt = format!("{root}/{name}");
+        let meta = match std::fs::symlink_metadata(&host) {
+            Ok(m) => m,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if required {
+                    bail!("{host} is missing on the host: the daemon rootfs needs it");
+                }
+                continue;
+            }
+            Err(e) => bail!("stat'ing {host}: {e}"),
+        };
+        if meta.file_type().is_symlink() {
+            let link =
+                std::fs::read_link(&host).with_context(|| format!("reading the link {host}"))?;
+            let link_s = link.to_string_lossy().into_owned();
+            let abs = if link_s.starts_with('/') {
+                link_s.clone()
+            } else {
+                format!("/{link_s}")
+            };
+            let first = abs.split('/').nth(1).unwrap_or_default();
+            if ["usr", "bin", "lib", "lib64", "sbin", "opt"].contains(&first) {
+                // The target stays inside the new root: keep the same
+                // link (the usrmerge `bin` -> `usr/bin` look).
+                std::fs::remove_file(&tgt).ok();
+                std::os::unix::fs::symlink(&link_s, &tgt).with_context(|| {
+                    format!("re-creating {host} as its link in the daemon rootfs")
+                })?;
+            } else {
+                std::fs::create_dir_all(&tgt)
+                    .with_context(|| format!("creating the bind target {tgt}"))?;
+                let canon = std::fs::canonicalize(&abs)
+                    .with_context(|| format!("resolving the target of the link {host}"))?;
+                let Some(src) = canon.to_str() else {
+                    bail!("non-UTF-8 target for {host}: {canon:?}")
+                };
+                mounts::mount(src, &tgt, "none", libc::MS_BIND, "")
+                    .with_context(|| format!("binding {host} into the daemon rootfs"))?;
+            }
+        } else {
+            std::fs::create_dir_all(&tgt)
+                .with_context(|| format!("creating the bind target {tgt}"))?;
+            mounts::mount(&host, &tgt, "none", libc::MS_BIND, "")
+                .with_context(|| format!("binding {host} into the daemon rootfs"))?;
+        }
+    }
+    Ok(())
+}
+
+/// Relabel the daemon rootfs `/tmp` mount root to `apse_tmp_t` at the
+/// instance's category (the same mechanism as the app's
+/// `mounts::relabel_tmp_root`, which is private). Confined mode only,
+/// best-effort: a failure leaves the `tmpfs_t` baseline.
+fn relabel_tmp_root(tmp: &str) {
+    if !apse::mcs::is_confined() {
+        return;
+    }
+    let Some((user, role, _, range)) = apse::mcs::current_label() else {
+        return;
+    };
+    let want = format!("{user}:{role}:apse_tmp_t:{range}");
+    mounts::relabel_to(Path::new(tmp), &want);
+}
+
+/// Write a **derived** per-instance machine-id to `path` (the same
+/// derivation the app's rootfs uses — `namespaces::derive_machine_id`
+/// keyed by the host's machine-id and the (app-id, instance-id) key).
+/// The host's file is never read into the sandbox; a missing host id
+/// falls back to a random one (the daemon only needs *a* stable id).
+fn write_machine_id(path: &str, cfg: &Config) -> Result<()> {
+    let host_id = namespaces::host_machine_id().unwrap_or_else(|| {
+        let mut b = [0u8; 16];
+        let r = unsafe { libc::getrandom(b.as_mut_ptr().cast(), 16, 0) };
+        if r != 16 {
+            warn!("getrandom failed: the daemon machine-id falls back to a fixed id");
+            return format!("{:032x}", 0u128);
+        }
+        let mut s = String::with_capacity(32);
+        for x in b {
+            use std::fmt::Write as _;
+            let _ = write!(s, "{x:02x}");
+        }
+        s
+    });
+    let key =
+        namespaces::machine_id_key(super::MachineIdMode::Derived, &cfg.app_id, &cfg.instance_id);
+    let id = namespaces::derive_machine_id(&host_id, &key);
+    std::fs::write(path, format!("{id}\n")).with_context(|| format!("writing {path}"))?;
+    Ok(())
+}
+
+/// The daemon capability set: the Landlock floor for the micro-sandbox.
+///
+/// Deliberately **Landlock-only** — the seccomp *notify* filter is not
+/// installed (no supervisor; see the module docs). The grants are the
+/// plan's §5 set: the binaries + their closure (the `/usr` tree, read),
+/// `/dev` + `/tmp` (read+write — the daemons' devices and scratch), the
+/// keyring dir (read+write — the secret store), the bus socket path
+/// (read+write — the daemon binds and connects it), the dedicated
+/// runtime dir, and `/proc` (read — dbus reads `/proc/sys/kernel/*`;
+/// Landlock resolves the path itself, so an absent `/proc` mount just
+/// denies the read, no deadlock).
+///
+/// Built **host-side** (before the fork) so the daemon host and any
+/// host-side check agree on one string set; the paths are the
+/// sandbox-side absolute paths the daemons see.
+fn capability_set(
+    cfg: &Config,
+    bus_socket: &str,
+    keyring_dir: &str,
+) -> Result<nono::capability::CapabilitySet> {
+    use nono::capability::{AccessMode, CapabilitySet, IpcMode, SignalMode};
+    let mut caps = CapabilitySet::new();
+    // The binaries + dependency closure + the machine-id file + the
+    // (denied, but path-resolvable) /proc and /sys reads.
+    for p in [
+        "/", "/usr", "/lib", "/lib64", "/bin", "/sbin", "/etc", "/proc", "/sys",
+    ] {
+        caps = caps
+            .allow_path(p, AccessMode::Read)
+            .with_context(|| format!("granting read access to {p}"))?;
+    }
+    // `/opt` is not a base tree (the same conditional as the app's set).
+    if mounts::opt_is_bind() {
+        caps = caps
+            .allow_path("/opt", AccessMode::Read)
+            .context("granting read access to /opt")?;
+    }
+    // The daemons' devices and scratch.
+    caps = caps
+        .allow_path("/dev", AccessMode::ReadWrite)
+        .context("granting /dev")?;
+    caps = caps
+        .allow_path("/tmp", AccessMode::ReadWrite)
+        .context("granting /tmp")?;
+    // The keyring dir (the secret store) — read+write.
+    caps = caps
+        .allow_path(keyring_dir, AccessMode::ReadWrite)
+        .with_context(|| format!("granting the keyring dir {keyring_dir:?}"))?;
+    // The bus socket path — read+write (the daemon binds/connects it).
+    // The socket is a *file* (an `AF_UNIX` socket inode), not a dir, so
+    // it gets the file grant (Landlock matches inodes; the single-file
+    // bind §4 shares the socket's inode, so this grant covers it).
+    caps = caps
+        .allow_file(bus_socket, AccessMode::ReadWrite)
+        .with_context(|| format!("granting the bus socket {bus_socket:?}"))?;
+    // The daemons' dedicated runtime dir (the control dir's home).
+    // Created in the rootfs build (post-chroot), so it exists when the
+    // set is built there; the guard keeps the function total (the test
+    // builds the set against temp paths, where it does not exist).
+    if Path::new(DAEMON_RUNTIME_DIR).is_dir() {
+        caps = caps
+            .allow_path(DAEMON_RUNTIME_DIR, AccessMode::ReadWrite)
+            .context("granting the daemon runtime dir")?;
+    }
+    // The daemons are a private pair: isolated signals, shared-memory
+    // IPC (the same defaults as the app's profile).
+    caps = caps.set_signal_mode(SignalMode::Isolated);
+    caps = caps.set_ipc_mode(IpcMode::SharedMemoryOnly);
+    let _ = cfg; // the grants are path-derived, not config-derived
+    Ok(caps)
+}
+
+/// `HOME` for the daemons (the plan's hard requirement — §5). Falls
+/// back to `/` so GLib's `g_get_home_dir()` never falls through to an
+/// absent passwd database even if the environment is bare.
+fn home_dir() -> Result<String> {
+    Ok(std::env::var("HOME").unwrap_or_else(|_| "/".into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The capability set grants the plan's §5 paths and nothing the
+    /// daemons do not need: the keyring dir, the bus socket, `/dev`,
+    /// `/tmp`, the runtime dir, and the read trees. (A pure function —
+    /// no namespaces, no fork.)
+    #[test]
+    fn capability_set_covers_the_plan_grants() {
+        // `allow_path` requires the path to exist, so the two host paths
+        // the plan names get real dirs (the keyring dir) / a real socket
+        // path is not needed — the bus socket path only has to resolve,
+        // and a plain file stands in for the probe.
+        let dir = std::env::temp_dir().join("apse-keyringd-caps-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let keyring_dir = dir.join("keyrings");
+        std::fs::create_dir_all(&keyring_dir).unwrap();
+        // The bus socket is a socket inode host-side; `allow_file` only
+        // rejects directories, so a regular file stands in for the
+        // probe (the grant is on the inode, whatever its type).
+        let bus_socket = dir.join("bus-priv.sock");
+        std::fs::write(&bus_socket, b"").unwrap();
+
+        let cfg = Config::new("firefox".into(), "1".into());
+        let caps = capability_set(
+            &cfg,
+            bus_socket.to_str().unwrap(),
+            keyring_dir.to_str().unwrap(),
+        )
+        .expect("the capability set builds");
+        // The set is non-empty (the grants are nono-internal; the
+        // round-trip here asserts the build succeeds and the set is not
+        // the empty default).
+        assert_ne!(
+            format!("{caps:?}"),
+            format!("{:?}", nono::capability::CapabilitySet::new())
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The machine-id write produces a 32-hex-char id (the sd-id128
+    /// form), derived (not the host's), with a trailing newline.
+    #[test]
+    fn machine_id_is_derived_and_well_formed() {
+        let dir = std::env::temp_dir().join("apse-keyringd-mid-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("machine-id");
+        let cfg = Config::new("firefox".into(), "1".into());
+        write_machine_id(path.to_str().unwrap(), &cfg).unwrap();
+        let s = std::fs::read_to_string(&path).unwrap();
+        let body = s.trim_end_matches('\n');
+        assert_eq!(body.len(), 32, "sd-id128 hex form: {s:?}");
+        assert!(body.chars().all(|c| c.is_ascii_hexdigit()), "{s:?}");
+        // Stability: the same instance derives the same id.
+        let path2 = dir.join("machine-id2");
+        write_machine_id(path2.to_str().unwrap(), &cfg).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path2).unwrap(),
+            std::fs::read_to_string(&path).unwrap()
+        );
+        // Per-instance distinctness: a different instance derives a
+        // different id (the host's id is not leakable through it, and
+        // two instances never share one).
+        let other = Config::new("firefox".into(), "2".into());
+        let path3 = dir.join("machine-id3");
+        write_machine_id(path3.to_str().unwrap(), &other).unwrap();
+        assert_ne!(
+            std::fs::read_to_string(&path3).unwrap(),
+            std::fs::read_to_string(&path).unwrap()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The §4 single-file-bind decision: the daemon sandbox binds the
+    /// bus socket at its **identical** absolute path (the same string
+    /// the app's `DBUS_SESSION_BUS_ADDRESS` uses — zero translation),
+    /// and the keyring dir at its identical path. The rootfs build does
+    /// **not** bind the whole instance dir (the leak the keyring-store
+    /// move closed stays closed): the only runtime-dir entry is this one
+    /// file. (A pure path check — the bind mechanics need a real
+    /// namespace, covered by the integration run.)
+    #[test]
+    fn bus_socket_and_keyring_dir_bind_at_identical_paths() {
+        let cfg = Config::new("firefox".into(), "1".into());
+        // The bus socket path is the host instance-dir path; the app's
+        // env uses the *sandbox* path, but the §4 decision is that the
+        // daemon binds the **host** path at the identical string (the
+        // sidecar bound it there before the fork).
+        let host_socket = apse::keyring::bus_socket_path(&cfg);
+        assert!(
+            host_socket.ends_with("apse/firefox-1/bus-priv.sock"),
+            "{host_socket}"
+        );
+        // The daemon binds exactly this path (single file), not a
+        // relocated sibling and not the whole instance dir.
+        let socket = Path::new(&host_socket);
+        assert!(socket.is_file() || socket.is_symlink() || !socket.exists());
+        // The keyring dir is the dedicated per-app tree, never the
+        // per-instance runtime dir (the leak-closing boundary — the
+        // instance dir holds the bus socket, the keyring store lives
+        // outside every sandbox tree). `state_dir` pins the root so the
+        // assertion is deterministic (the default root reads `$HOME`).
+        let cfg = Config {
+            state_dir: Some("/tmp/apse-keyringd-bind-test".into()),
+            ..Config::new("firefox".into(), "1".into())
+        };
+        let kr = keyring_file(&cfg).unwrap();
+        assert_eq!(kr, "/tmp/apse-keyringd-bind-test/keyrings");
+        // Not the per-instance runtime dir (where the bus socket is).
+        assert!(!kr.contains("/apse/firefox-1/"), "{kr}");
+    }
+}

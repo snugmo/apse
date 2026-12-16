@@ -604,9 +604,19 @@ fn spawn_keyring(cfg: &Config, bus_address: &str, passphrase: &str) -> Result<pr
     Ok(child)
 }
 
-/// Run the private bus + keyring sidecar. Blocks until a stop signal
-/// or a child dies; tears both children down on the way out.
-pub fn run(cfg: Config) -> Result<()> {
+/// The host-side preparation the sidecar does **before** spawning the
+/// two daemons: id validation, the MCS narrowing, the instance +
+/// keyring dirs, the keyring-tree migration walk, the bus socket bind
+/// (decision #40's probe), and the passphrase resolution. Returns the
+/// bus socket's host path and the passphrase.
+///
+/// Extracted from [`run`] so the micro-sandbox path
+/// ([`crate::sandbox::keyringd`], binary-side) can reuse it: the
+/// sandbox forks *after* this, so the socket file exists host-side and
+/// is single-file-bound into the daemon's rootfs (the §4 decision —
+/// docs/keyring-sandbox-plan.md). The umask is left as found: the
+/// socket's mode is set by the caller after the bind.
+pub fn provision(cfg: &Config) -> Result<(String, String)> {
     crate::sidecar::validate_id(&cfg.app_id, "--app-id")?;
     crate::sidecar::validate_id(&cfg.instance_id, "--instance-id")?;
 
@@ -615,51 +625,65 @@ pub fn run(cfg: Config) -> Result<()> {
     // carry the category. No-op in unconfined mode.
     crate::mcs::self_reexec_with_category(&cfg.app_id, &cfg.instance_id)?;
 
-    let sigfd = crate::fds::setup_signalfd().context("creating the signalfd")?;
-
     let dir = crate::sidecar::host_instance_dir(&cfg.app_id, &cfg.instance_id);
-    let socket = bus_socket_path(&cfg);
+    let socket = bus_socket_path(cfg);
 
     // Tight umask before creating anything: the instance dir (if new)
-    // and the bus socket are owner-only from birth. Restored after
-    // the spawn below.
+    // and the bus socket are owner-only from birth.
     let old_umask = unsafe { libc::umask(0o077) };
-    std::fs::create_dir_all(&dir)
-        .with_context(|| format!("creating the per-instance runtime dir {dir:?}"))?;
-    let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    let res = (|| -> Result<()> {
+        std::fs::create_dir_all(&dir)
+            .with_context(|| format!("creating the per-instance runtime dir {dir:?}"))?;
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
 
-    // The keyring dir in the keyring root (persistent across runs,
-    // outside every tree the sandbox sees): created here, owner-only.
-    let kr = keyring_file(&cfg)?;
-    std::fs::create_dir_all(&kr).with_context(|| format!("creating the keyring dir {kr}"))?;
-    let _ = std::fs::set_permissions(&kr, std::fs::Permissions::from_mode(0o700));
-    // The one-time migration of the keyring root to the module's
-    // `apse_keyring_t` (confined mode only): a pre-module tree is
-    // `data_home_t` (the gnome module's `~/.local/share(/.*)?`
-    // filecon); the named filetrans labels only trees created
-    // *after* the module is installed, so an existing tree needs
-    // this walk — the same mechanism as the state tree's
-    // `relabel_state_tree`, and best-effort for the same reason.
-    if crate::mcs::is_confined()
-        && let Some(root) = keyring_root_path(&cfg)
-    {
-        relabel_keyring_tree(&root);
-    }
+        // The keyring dir in the keyring root (persistent across runs,
+        // outside every tree the sandbox sees): created here, owner-only.
+        let kr = keyring_file(cfg)?;
+        std::fs::create_dir_all(&kr).with_context(|| format!("creating the keyring dir {kr}"))?;
+        let _ = std::fs::set_permissions(&kr, std::fs::Permissions::from_mode(0o700));
+        // The one-time migration of the keyring root to the module's
+        // `apse_keyring_t` (confined mode only): a pre-module tree is
+        // `data_home_t` (the gnome module's `~/.local/share(/.*)?`
+        // filecon); the named filetrans labels only trees created
+        // *after* the module is installed, so an existing tree needs
+        // this walk — the same mechanism as the state tree's
+        // `relabel_state_tree`, and best-effort for the same reason.
+        if crate::mcs::is_confined()
+            && let Some(root) = keyring_root_path(cfg)
+        {
+            relabel_keyring_tree(&root);
+        }
 
-    // The bus socket: refuse a live server, remove a stale one
-    // (decision #40's probe — the same rule `apse ps` uses).
-    crate::sockets::prepare_bind_path(&socket)?;
+        // The bus socket: refuse a live server, remove a stale one
+        // (decision #40's probe — the same rule `apse ps` uses).
+        crate::sockets::prepare_bind_path(&socket)?;
 
-    // The passphrase, read host-side. A failure here is fatal *before*
-    // any child is spawned: a keyring the user cannot unlock is worse
-    // than no keyring (the app would hang waiting for it). The default
-    // file is created first if absent (the first-run UX — the sidecar
-    // provisions itself); an explicit `--passphrase-file` is not
-    // auto-created (see `ensure_default_passphrase`).
-    if matches!(cfg.passphrase, PassphraseSource::File { ref path } if path.is_empty()) {
-        ensure_default_passphrase(&cfg)?;
-    }
-    let passphrase = read_passphrase(&cfg).context("resolving the keyring passphrase")?;
+        // The passphrase, read host-side. A failure here is fatal
+        // *before* any child is spawned: a keyring the user cannot
+        // unlock is worse than no keyring (the app would hang waiting
+        // for it). The default file is created first if absent (the
+        // first-run UX — the sidecar provisions itself); an explicit
+        // `--passphrase-file` is not auto-created (see
+        // `ensure_default_passphrase`).
+        if matches!(cfg.passphrase, PassphraseSource::File { ref path } if path.is_empty()) {
+            ensure_default_passphrase(cfg)?;
+        }
+        Ok(())
+    })();
+    let _ = unsafe { libc::umask(old_umask) };
+    res?;
+
+    let passphrase = read_passphrase(cfg).context("resolving the keyring passphrase")?;
+    Ok((socket, passphrase))
+}
+
+/// Run the private bus + keyring sidecar **host-side** (the plain
+/// path — the micro-sandbox path is
+/// [`crate::sandbox::keyringd`]). Blocks until a stop signal or a child
+/// dies; tears both children down on the way out.
+pub fn run(cfg: Config) -> Result<()> {
+    let (socket, passphrase) = provision(&cfg)?;
+    let sigfd = crate::fds::setup_signalfd().context("creating the signalfd")?;
 
     // 1) The private bus.
     let (mut bus, bus_addr) = spawn_bus(&cfg, &socket)?;
@@ -669,7 +693,6 @@ pub fn run(cfg: Config) -> Result<()> {
     let mut keyring = spawn_keyring(&cfg, &bus_addr, &passphrase)?;
     info!("keyring: gnome-keyring-daemon spawned on the private bus");
 
-    let _ = unsafe { libc::umask(old_umask) };
     let _ = std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600));
 
     let bus_pidfd = crate::fds::pidfd_open(bus.id() as i32, true)

@@ -464,6 +464,38 @@ pub(crate) fn apply(caps: &CapabilitySet, block_ptrace: bool) -> Result<OwnedFd>
     Ok(unsafe { OwnedFd::from_raw_fd(notify) })
 }
 
+/// The **Landlock-only** floor (no seccomp-notify filter, no
+/// supervisor). Used by the keyring-daemon micro-sandbox
+/// ([`crate::sandbox::keyringd`]): the daemons open `/proc` paths a
+/// notify supervisor could not answer (a rootfs without a namespaced
+/// `/proc`), and nono's notify filter traps `openat` *before* it
+/// resolves the path — so an un-granted `/proc` open would deadlock
+/// against a supervisor that cannot answer it (LESSONS #113's
+/// cascade). Landlock resolves paths itself and denies everything not
+/// granted, which is exactly the floor a path-confined daemon needs;
+/// the seccomp *notify* filter is deliberately **not** installed.
+///
+/// The `ptrace`-deny filter is still stacked when `block_ptrace` (the
+/// daemons never ptrace; this is the per-sandbox debugger gate, the
+/// same as [`apply`]).
+pub(crate) fn apply_landlock_only(caps: &CapabilitySet, block_ptrace: bool) -> Result<()> {
+    let abi = nono::sandbox::detect_abi()
+        .map_err(|e| anyhow::anyhow!("detecting the Landlock ABI: {e}"))?;
+    let prepared = nono::sandbox::prepare_landlock_with_abi(caps, &abi)
+        .map_err(|e| anyhow::anyhow!("preparing the Landlock policy: {e}"))?;
+    if block_ptrace {
+        install_ptrace_deny_filter()?;
+    }
+    prepared.apply_raw().map_err(|e| {
+        anyhow::anyhow!(
+            "applying the Landlock floor failed at {:?} ({})",
+            e.stage(),
+            std::io::Error::from_raw_os_error(e.errno())
+        )
+    })?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

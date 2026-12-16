@@ -846,7 +846,23 @@ fn run_keyring(args: &KeyringArgs) -> Result<()> {
             path: String::new(),
         },
     };
-    apse::keyring::run(config)
+    // The micro-sandbox (docs/keyring-sandbox-plan.md): the host-side
+    // provisioning (ids, dirs, the bus socket bind, the passphrase) is
+    // shared with the plain sidecar; the two daemons then run inside a
+    // namespace + Landlock micro-sandbox instead of host-side. The
+    // socket path and the app's env are unchanged (§4: no relocation).
+    let (_socket, passphrase) = apse::keyring::provision(&config)?;
+    if config.print_address {
+        info!(
+            "keyring: profile [env] → DBUS_SESSION_BUS_ADDRESS={}",
+            apse::keyring::bus_address(&config)
+        );
+    }
+    let code = sandbox::keyringd::run(&config, &passphrase)?;
+    if code != 0 {
+        std::process::exit(code);
+    }
+    Ok(())
 }
 
 /// The Xwayland satellite: wrap `Xwayland` so the sandboxed app gets

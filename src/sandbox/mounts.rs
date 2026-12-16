@@ -193,7 +193,7 @@ fn relabel_state_tree(root: &Path) {
     }
 }
 
-fn relabel_to(p: &Path, want: &str) {
+pub(crate) fn relabel_to(p: &Path, want: &str) {
     use std::os::unix::ffi::OsStrExt;
     let cpath = match std::ffi::CString::new(p.as_os_str().as_bytes()) {
         Ok(c) => c,
@@ -311,7 +311,7 @@ fn cstr(s: &str) -> Vec<u8> {
     v
 }
 
-fn mount(src: &str, target: &str, fstype: &str, flags: u64, data: &str) -> Result<()> {
+pub(crate) fn mount(src: &str, target: &str, fstype: &str, flags: u64, data: &str) -> Result<()> {
     let (s, t, f, d) = (cstr(src), cstr(target), cstr(fstype), cstr(data));
     // SAFETY: all four are valid NUL-terminated C strings; the
     // pointers outlive the `mount(2)` call.
@@ -333,7 +333,7 @@ fn mount(src: &str, target: &str, fstype: &str, flags: u64, data: &str) -> Resul
     Ok(())
 }
 
-fn chroot(path: &str) -> Result<()> {
+pub(crate) fn chroot(path: &str) -> Result<()> {
     let p = cstr(path);
     // SAFETY: a valid NUL-terminated path.
     let rc = unsafe { libc::chroot(p.as_ptr().cast()) };

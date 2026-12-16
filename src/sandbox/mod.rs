@@ -12,6 +12,7 @@
 //! `PLAN.md`; keep this module doc a map, not a re-statement of
 //! them.
 
+pub(crate) mod keyringd;
 pub(crate) mod mounts;
 pub(crate) mod namespaces;
 pub(crate) mod policy;
