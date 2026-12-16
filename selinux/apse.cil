@@ -176,26 +176,37 @@
 (type apse_keyringd_t)
 (roletype object_r apse_keyringd_t)
 ; The private bus socket's own type (§7 decision 3, revised by the
-; 2026-12-16 field run): the socket is created by `apse_keyringd_t`
-; inside the daemon rootfs's fresh tmpfs — the old `user_tmp_t`
-; assumption (the socket used to live in the host instance dir,
-; created by `apse_t`) is gone, and the filetrans below gives the
-; inode its own type at creation, so every socket rule lands on a
-; module type (the no-foreign-types rule). The old run's socket was
-; `session_dbusd_tmp_t` (dbus relabels its own session socket); in
-; the micro-sandbox it is born `tmp_t` (the fresh tmpfs default) —
-; neither is grantable without a base-type rule, hence this type.
+; 2026-12-16 field run — twice): the socket lives in the sidecar's
+; stable `<inst>/bus` dir, which is under `$XDG_RUNTIME_DIR/apse/`
+; (a `user_tmp_t` tree) and is dir-bound into the daemon rootfs at
+; the identical path, so the socket's parent is `user_tmp_t` on both
+; the daemon and app sides. The filetrans below gives the inode its
+; own type at creation, so every socket rule lands on a module type
+; (the no-foreign-types rule) — the parent `user_tmp_t` default and
+; the old `session_dbusd_tmp_t` (dbus relabels its own session
+; socket) are both stock types we do not define and cannot grant
+; without a base-type rule, hence this type.
 (type apse_bussock_t)
 (roletype object_r apse_bussock_t)
-; The socket's parent dir in the daemon rootfs is the fresh tmpfs
-; (`tmpfs_t`); the creation-time transition needs the pair.
-(typeattributeset cil_gen_require tmpfs_t)
-; The named filetrans: `apse_keyringd_t` creating `bus-priv.sock`
-; under a `tmpfs_t` parent. `--bus-socket` renames it, but the
+; The socket's parent dir is the **bound host** `<inst>/bus` dir,
+; which lives under `$XDG_RUNTIME_DIR/apse/` — a `user_tmp_t` tree,
+; NOT the daemon rootfs's fresh tmpfs. The dir bind (§4) shares the
+; dentry, so the socket's parent is the host dir's `user_tmp_t`
+; label (the 2026-12-16 field run's `find` confirms: `bus/` and its
+; socket are `user_tmp_t`). The creation-time transition must key on
+; that parent, or it never fires.
+(typeattributeset cil_gen_require user_tmp_t)
+; The named filetrans: the daemon domain creating `bus-priv.sock`
+; under a `user_tmp_t` parent. `--bus-socket` renames it, but the
 ; transition is keyed on the *name* — a renamed socket would fall
-; back to the tmpfs default; the flag is a debug escape hatch and
+; back to the parent default; the flag is a debug escape hatch and
 ; the default name is what `run --keyring`'s env hardcodes anyway.
-(typetransition apse_keyringd_t tmpfs_t sock_file "bus-priv.sock" apse_bussock_t)
+(typetransition apse_keyringd_t user_tmp_t sock_file "bus-priv.sock" apse_bussock_t)
+; The plain (non-micro-sandbox) sidecar path also creates the socket
+; in the same `user_tmp_t` dir, but from `apse_t` (no dedicated
+; domain there) — the same named transition so the socket carries
+; `apse_bussock_t` on both paths.
+(typetransition apse_t user_tmp_t sock_file "bus-priv.sock" apse_bussock_t)
 (typeattributeset cil_gen_require file_type)
 (typeattributeset cil_gen_require exec_type)
 (typeattributeset cil_gen_require entry_type)
@@ -1076,6 +1087,23 @@
 (allow apse_keyringd_t apse_bussock_t (sock_file (create getattr open read write setattr unlink)))
 (allow apse_keyringd_t apse_bussock_t (unix_stream_socket (create bind listen accept connectto getattr getopt read write setopt)))
 (allow apse_keyringd_t apse_bussock_t (fd (use)))
+; The 2026-12-16 field run showed the daemons running as `apse_t`
+; (the dedicated-domain transition not landing yet), so the same
+; bus-socket grants are repeated for `apse_t` — the domain they
+; actually run in — so the socket path works on both the permissive
+; field box (apse_t) and, once the transition lands, the dedicated
+; domain. Same module type (`apse_bussock_t`), no foreign grant.
+(allow apse_t apse_bussock_t (sock_file (create getattr open read write setattr unlink)))
+(allow apse_t apse_bussock_t (unix_stream_socket (create bind listen accept connectto getattr getopt read write setopt)))
+(allow apse_t apse_bussock_t (fd (use)))
+; The daemons' own reads/writes while in `apse_t`: the /etc identity
+; files (the minimal passwd/group the rootfs build carries) and the
+; derived machine-id are `tmpfs_t` (the fresh rootfs tmpfs), and the
+; keyring store is `apse_keyring_t`. The field AVCs showed
+; `getattr`/`create`/`setattr` on `tmpfs_t` from `apse_t` — grant
+; them so the permissive box stays clean and the enforcing box works.
+(allow apse_t tmpfs_t (sock_file (create getattr open read write setattr unlink)))
+(allow apse_t tmpfs_t (file (getattr open read)))
 ; The app's connect to the bus socket (the Secret Service path):
 ; the socket lives in the *daemon's* sandbox rootfs, so the app
 ; reaches it over the **host** instance-dir path — which carries the
