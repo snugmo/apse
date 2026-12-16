@@ -13,12 +13,19 @@
 //! ([`super::mounts::build_rootfs`]), reusing its primitives, with the
 //! plan's reductions (§5):
 //!
-//! - **No `/etc` tree, no `/etc/passwd`** — source-verified: the
-//!   keyring daemon reads zero config files (everything is env-derived),
-//!   and every identity check in it is numeric. The only `/etc` file
-//!   that could matter in the chain is the **bus** child's
-//!   `/etc/dbus-1/session.conf` include, which `session.conf` itself
-//!   marks `ignore_missing="yes"` — optional, with built-in defaults.
+//! - **A minimal `/etc/passwd` + `/etc/group`** (one line for the run's
+//!   uid/gid) — *not* source-verified when first written: the claim
+//!   "the daemons read zero config files" was checked for
+//!   `gnome-keyring-daemon` but never for `dbus-daemon`. The field run
+//!   (2026-12-16) proved dbus does one lookup on its connection path:
+//!   `dbus_userdb_get_uid`'s `getpwuid_r` of the caller's uid, whose
+//!   failure on the passwd-less rootfs is what closed the keyring
+//!   daemon's connection handshake (the "connection is closed" failure).
+//!   The files carry only the run's own identity line; host NSS-backed
+//!   ids fall back to a synthetic entry (the values are numeric
+//!   identities, no name resolution needed). The rest of §5's
+//!   reductions stand: no `/etc/dbus-1/session.conf` (marked
+//!   `ignore_missing="yes"` upstream, built-in defaults).
 //!   We still carry a **derived** `/etc/machine-id` (the same key the
 //!   app's rootfs uses — decision #59), because `dbus-daemon` reads
 //!   `/var/lib/dbus/machine-id` (a symlink to `/etc/machine-id`,
@@ -336,6 +343,17 @@ impl DaemonHost {
         //    key the app's rootfs uses — decision #59). Never the
         //    host's file.
         write_machine_id(&format!("{root}/etc/machine-id"), &self.cfg)?;
+
+        // 7b) A minimal `/etc/passwd` + `/etc/group` for the run's own
+        //     uid/gid. `dbus-daemon` does one `getpwuid_r` of the
+        //     connecting process's uid on its connection path
+        //     (`dbus_userdb_get_uid`, dbus-userdb.c:308 — the vendored
+        //     source flags the failure `This really should not happen`,
+        //     and the field run showed it does close the connection);
+        //     the keyring daemon checks are numeric, but it too gets the
+        //     entry. Only the run's own identity is carried — the host's
+        //     full database never enters the sandbox.
+        write_identity_files(&root)?;
 
         // 8) The two host paths the daemons need, bound at their
         //    *identical* absolute paths (§4): the bus socket's **dir**
@@ -803,6 +821,57 @@ fn capability_set(
 /// absent passwd database even if the environment is bare.
 fn home_dir() -> Result<String> {
     Ok(std::env::var("HOME").unwrap_or_else(|_| "/".into()))
+}
+
+/// The daemon rootfs's minimal identity files: `/etc/passwd` +
+/// `/etc/group`, each carrying **only the run's own uid/gid** (host
+/// values read here, pre-chroot; a synthetic entry when the NSS
+/// lookup fails — the daemons need the numeric identity, not the
+/// name). The field run showed `dbus-daemon` does one `getpwuid_r`
+/// on the connection path (dbus-userdb.c:308) and a failing lookup
+/// closed the keyring daemon's handshake.
+fn write_identity_files(root: &str) -> Result<()> {
+    // The host's name for the run's uid, read *before* any chroot.
+    // On an NSS-backed id the lookup can fail; the synthetic fallback
+    // keeps the file total — dbus needs the numeric identity, not
+    // the name.
+    let name = {
+        let raw = unsafe { libc::getpwuid(libc::getuid() as libc::uid_t) };
+        if raw.is_null() {
+            "apse".to_string()
+        } else {
+            // SAFETY: `getpwuid` returned a live pointer to the
+            // static passwd entry; `pw_name` is a NUL-terminated
+            // C string owned by libc, valid for this scope.
+            unsafe { std::ffi::CStr::from_ptr((*raw).pw_name) }
+                .to_string_lossy()
+                .into_owned()
+        }
+    };
+    let uid = unsafe { libc::getuid() };
+    let gid = unsafe { libc::getgid() };
+    // The group file's name for the gid: best-effort, the synthetic
+    // fallback keeps the file total.
+    let gname = {
+        let raw = unsafe { libc::getgrgid(gid as libc::gid_t) };
+        if raw.is_null() {
+            "apse".to_string()
+        } else {
+            // SAFETY: `getgrgid` returned a live pointer to the
+            // static group entry; `gr_name` is a NUL-terminated
+            // C string owned by libc, valid for this scope.
+            unsafe { std::ffi::CStr::from_ptr((*raw).gr_name) }
+                .to_string_lossy()
+                .into_owned()
+        }
+    };
+
+    let passwd = format!("{name}:x:{uid}:{gid}::/run/apse-keyringd:/bin/sh\n");
+    let group = format!("{gname}:x:{gid}:\n");
+    std::fs::write(format!("{root}/etc/passwd"), passwd)
+        .context("writing the daemon /etc/passwd")?;
+    std::fs::write(format!("{root}/etc/group"), group).context("writing the daemon /etc/group")?;
+    Ok(())
 }
 
 #[cfg(test)]
