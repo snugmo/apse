@@ -265,7 +265,7 @@
 ; per-instance id is bound over the host's)
 (typeattributeset cil_gen_require net_conf_t)
 (typeattributeset cil_gen_require hostname_etc_t)
-(typeattributeset cil_gen_require machine_id_etc_t)
+(typeattributeset cil_gen_require machineid_t)
 (typeattributeset mcs_constrained_type (apse_t apse_app_t apse_shim_t apse_keyringd_t))
 ; `apse_exec_t` is a standard application executable: it carries the
 ; same attribute set the base policy gives `ssh_exec_t` /
@@ -480,7 +480,7 @@
 ; `apse_app_t tmpfs_t (dir search)` + `(lnk_file getattr read)`
 ; grants already in the app domain (the /dev/shm and /var/run
 ; mirrors use the same pair). The bind's target-side check is the
-; machine_id_etc_t getattr/mounton grant above.
+; machineid_t getattr/mounton grant above.
 (typetransition apse_t user_tmp_t file "machine-id" apse_etc_t)
 ; DNS: the materialized resolv.conf joins the same set — the host's
 ; effective /etc/resolv.conf copied host-side (a systemd-resolved
@@ -764,15 +764,14 @@
 ; gets EACCES, so the guard must see the file under both modes)
 (allow apse_t net_conf_t (file (getattr mounton)))
 (allow apse_t hostname_etc_t (file (getattr mounton)))
-; task 8.12: the machine-id bind target. The host's file carries a
-; dedicated `*etc_t` label on Fedora (the same family as
-; `hostname_etc_t`/`net_conf_t` — the build's target-exists check
-; stats it, so `getattr` + `mounton` are needed under both
-; confinement modes). The denial-driven loop names the exact type
-; on the enforcing box; `machine_id_etc_t` is Fedora's label for
-; /etc/machine-id (verify with `matchpathcon /etc/machine-id`
-; before installing on a new distro).
-(allow apse_t machine_id_etc_t (file (getattr mounton)))
+; task 8.12: the machine-id bind target. Fedora labels /etc/machine-id
+; `machineid_t` (confirmed with `matchpathcon /etc/machine-id` on the
+; enforcing box — it is NOT an `*etc_t`-family type like
+; `hostname_etc_t`/`net_conf_t`, so the first cut's `machine_id_etc_t`
+; guess did not resolve and `semodule -i` failed). The build's
+; target-exists check stats it, so `getattr` + `mounton` are needed
+; under both confinement modes.
+(allow apse_t machineid_t (file (getattr mounton)))
 (allow apse_t usr_t (dir (getattr open read search)))
 (allow apse_t bin_t (dir (getattr search)))
 ; `execute_no_trans`: the on-demand shim compile (decision #42) pins
