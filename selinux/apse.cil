@@ -106,6 +106,44 @@
 ; the next start.
 (type apse_xsocket_t)
 (roletype object_r apse_xsocket_t)
+; The per-app keyring store (task 6.6, the dedicated-type half of
+; the keyring sandbox): `$XDG_DATA_HOME/apse-keyring/<app-id>` —
+; the tree the `keyring` sidecar creates and the private
+; `gnome-keyring-daemon` writes its keyring file into. A dedicated
+; type so the "uses the keyring but cannot extract it" boundary is
+; MAC-enforced, not just DAC/bus-enforced: the tree is bound into no
+; sandbox and granted to no app type, so `apse_app_t` has *no* rule
+; against it (the app reaches the unlocked keyring only over the
+; private bus). Labeling is the `apse_state_t`/`apse_xsocket_t`
+; mechanics: the named filetrans below labels the `apse-keyring`
+; root at birth (creator `apse_t`, the sidecar), everything beneath
+; inherits it, and the sidecar's one-time relabel walk migrates a
+; pre-module (`data_home_t`-labelled) tree and self-heals stragglers.
+; Per-app, not per-instance — single-level `s0` like the state tree
+; (no MCS category: the tree is shared across the app's instances by
+; design, and the access wall is the missing `apse_app_t` rule, not
+; the level). The filecon at the bottom pins the *expected* label for
+; `matchpathcon`/`restorecon`.
+(type apse_keyring_t)
+(roletype object_r apse_keyring_t)
+; The sandbox's own `/tmp` (step 4d): a fresh per-instance tmpfs,
+; which on a plain `mount("tmpfs")` carries the unlabeled-mount
+; default `tmpfs_t` — the same generic label as every other tmpfs on
+; the box, so the app's TMPDIR workflow (Chromium's scoped dirs and
+; SingletonSocket, Firefox's `.parentlock`) hit the read-side-only
+; `tmpfs_t` grant set and were denied. A dedicated type so the full
+; lifecycle can be granted to the app on *our* type alone (the
+; "no allows to non-apse types" rule), leaving the host's `/tmp`,
+; `/dev/shm` and `/run` on `tmpfs_t` with their existing narrow
+; grants untouched. Labeling: the build relabels the `/tmp` mount
+; root to this type after the mount (the `apse_xsocket_t` relabel
+; mechanics); everything the app creates beneath inherits it (the
+; no-rule default is the parent's own type). Per-instance, so it
+; carries the instance's MCS category `cN` — each instance's `/tmp`
+; is isolated from every other instance's by the incomparability of
+; `cN`/`cM`, on top of the private mount.
+(type apse_tmp_t)
+(roletype object_r apse_tmp_t)
 (typeattributeset cil_gen_require file_type)
 (typeattributeset cil_gen_require exec_type)
 (typeattributeset cil_gen_require entry_type)
@@ -393,6 +431,14 @@
 ; against libsepol 3.11's CIL reader, which has no `filetrans`
 ; keyword); the four-field form is the process transition
 (typetransition apse_t gconf_home_t dir "apse" apse_state_t)
+; task 6.6: the per-app keyring store. The `keyring` sidecar
+; (confined, `apse_t`) creates `$XDG_DATA_HOME/apse-keyring` under
+; its `data_home_t` parent — the named filetrans makes the
+; `apse-keyring` root born `apse_keyring_t` and everything beneath
+; inherits it (the no-rule default). A pre-module tree keeps its
+; `data_home_t` label until the sidecar's one-time relabel walk
+; migrates it (the `relabel_state_tree` mechanism).
+(typetransition apse_t data_home_t dir "apse-keyring" apse_keyring_t)
 ; task 8.10: the per-instance /etc files. A generates
 ; `hosts`/`hostname` in the per-instance runtime dir (a
 ; `user_tmp_t` tree under $XDG_RUNTIME_DIR/apse) and step 6
@@ -826,6 +872,26 @@
 (allow apse_state_t fs_t (filesystem (associate)))
 (allow apse_state_t tmpfs_t (filesystem (associate)))
 (allow apse_state_t unlabeled_t (filesystem (associate)))
+; task 6.6: the per-app keyring store (`apse_keyring_t`). The
+; sidecar (`apse keyring`) creates the tree and the private
+; `gnome-keyring-daemon` writes the keyring file into it; the app
+; gets **no rule** against this type — that absence is the
+; "uses the keyring but cannot extract it" boundary, MAC-enforced.
+; Labeling: the named filetrans below (creator `apse_t`, the
+; sidecar) + the sidecar's one-time relabel walk migrating a
+; pre-module (`data_home_t`) tree. Single-level `s0` (per-app, not
+; per-instance).
+(allow apse_t apse_keyring_t (dir (create getattr open read search write add_name remove_name rmdir setattr relabelfrom relabelto)))
+(allow apse_t apse_keyring_t (file (create getattr open read write unlink setattr relabelfrom relabelto)))
+(allow apse_t apse_keyring_t (lnk_file (getattr read relabelfrom relabelto)))
+(allow apse_keyring_t fs_t (filesystem (associate)))
+(allow apse_keyring_t data_home_t (dir (relabelfrom)))
+(allow apse_keyring_t data_home_t (file (getattr relabelfrom)))
+; the user's own inspection (the same floor every apse object type
+; gets): the passphrase file is 0600 and the keyring file is
+; daemon-written, so the floor is stat/unlink only — no read.
+(allow unconfined_t apse_keyring_t (dir (getattr open read search)))
+(allow unconfined_t apse_keyring_t (file (getattr unlink)))
 ; the walk's `relabelfrom` on the old labels of the stragglers it
 ; relabels (a pre-module tree is `gconf_home_t`; a custom
 ; `XDG_STATE_HOME` parent carries the home-family label of the
@@ -1152,6 +1218,36 @@
 (allow apse_app_t tmp_t (file (append create getattr map open read write unlink)))
 (allow apse_app_t tmpfs_t (dir (add_name getattr open search read write)))
 (allow apse_app_t tmpfs_t (file (append create getattr map open read write unlink)))
+; the sandbox's own /tmp is `apse_tmp_t` (the build relabels the
+; fresh tmpfs's root to it): the app's full TMPDIR lifecycle on our
+; own type — the mirror of the `user_tmp_t` set above, plus the
+; perms a 1777 sticky dir's workflow needs that the instance dir
+; never demanded: `rmdir`/`rename` (Chromium's scoped dirs,
+; Firefox's update bundles), `lock` (the `.parentlock` flock),
+; `lnk_file` create/unlink (the `SingletonCookie`/`lock` symlinks)
+; and `sock_file` create/unlink (the `SingletonSocket`). The
+; per-instance `cN` level makes the whole set MCS-isolated.
+(allow apse_app_t apse_tmp_t (dir (create getattr open read search write add_name remove_name rmdir setattr lock ioctl watch)))
+(allow apse_app_t apse_tmp_t (file (append create getattr open read write unlink rename lock ioctl map link setattr)))
+(allow apse_app_t apse_tmp_t (lnk_file (create getattr open read write unlink rename lock ioctl)))
+(allow apse_app_t apse_tmp_t (sock_file (create getattr open read write unlink setattr lock ioctl)))
+(allow apse_app_t apse_tmp_t (fifo_file (create getattr open read write unlink setattr)))
+; the build's relabel of the /tmp mount root (the same
+; `relabelto`/`relabelfrom` + `associate` mechanics as
+; `apse_xsocket_t`): from the fresh tmpfs's `tmpfs_t` to
+; `apse_tmp_t` at the instance's category.
+(allow apse_t apse_tmp_t (dir (relabelto relabelfrom setattr)))
+(allow apse_t tmpfs_t (dir (relabelfrom)))
+(allow apse_t tmpfs_t (file (relabelfrom)))
+(allow apse_tmp_t tmpfs_t (filesystem (associate)))
+(allow apse_tmp_t unlabeled_t (filesystem (associate)))
+; the user's own inspection and cleanup (the same floor every
+; apse object type gets — `ls -lZ`, `rm -rf` of a leftover
+; instance dir).
+(allow unconfined_t apse_tmp_t (dir (getattr open read search rmdir)))
+(allow unconfined_t apse_tmp_t (file (getattr unlink)))
+(allow unconfined_t apse_tmp_t (lnk_file (getattr unlink)))
+(allow unconfined_t apse_tmp_t (sock_file (unlink)))
 (allow apse_app_t session_dbusd_tmp_t (sock_file (getattr open read write)))
 (allow apse_app_t unconfined_dbusd_t (unix_stream_socket (accept connectto getattr read write getopt setopt)))
 (allow unconfined_dbusd_t apse_app_t (unix_stream_socket (accept getattr read write)))
@@ -1734,3 +1830,14 @@
 ; the instance name is `[A-Za-z0-9._-]` (validated in the CLI)
 ; but `[^/]+` is the conservative spelling.
 (filecon "/run/user/%{USERID}/apse/[^/]+/x(/.*)?" any (system_u object_r apse_xsocket_t ((s0) (s0))))
+; task 6.6: the per-app keyring store (the static half, as with
+; the state tree — decision #46): without this entry the nearest
+; match for everything under `$HOME/.local/share/apse-keyring` is
+; the gnome module's `HOME_DIR/\.local/share(/.*)?` →
+; `data_home_t`, and a `restorecon -R` drags the tree (and the
+; keyring file) back off `apse_keyring_t`. The deeper path beats
+; the broader catch-all the same way the state-tree entry above
+; does. A *custom* `XDG_DATA_HOME` outside the default location is
+; out of reach of any filecon — what the sidecar's relabel walk
+; self-heals.
+(filecon "HOME_DIR/\.local/share/apse-keyring(/.*)?" any (system_u object_r apse_keyring_t ((s0) (s0))))

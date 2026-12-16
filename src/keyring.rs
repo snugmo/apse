@@ -51,6 +51,7 @@
 use std::io::{self, Write as _};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt as _;
+use std::path::Path;
 use std::process;
 
 use anyhow::{Context, Result, bail};
@@ -182,6 +183,116 @@ fn keyring_root(cfg: &Config) -> Result<String> {
 /// so this is exactly where the app's keyring file lands.
 pub fn keyring_file(cfg: &Config) -> Result<String> {
     Ok(format!("{}/keyrings", keyring_root(cfg)?))
+}
+
+/// The keyring root as a path, `None` when it cannot be resolved
+/// (the relabel walk's entry point — a failure here is not fatal,
+/// the walk is best-effort).
+fn keyring_root_path(cfg: &Config) -> Option<std::path::PathBuf> {
+    keyring_root(cfg).ok().map(std::path::PathBuf::from)
+}
+
+/// One-time migration of the keyring tree to the module's
+/// `apse_keyring_t` (task 6.6): a pre-module tree carries the
+/// `data_home_t` label the gnome module's `~/.local/share(/.*)?`
+/// filecon gives it; the named filetrans in `selinux/apse.cil`
+/// labels only trees the sidecar creates *after* the module is
+/// installed. Same mechanism and posture as the state tree's
+/// `relabel_state_tree` (`src/sandbox/mounts.rs`): confined mode
+/// only, best-effort — a failure is a warning, the tree keeps the
+/// label it has and the `data_home_t` baseline applies.
+fn relabel_keyring_tree(root: &Path) {
+    // The target context is the current user's (the sidecar may
+    // already sit at a per-instance `s0:cN` after the MCS
+    // narrowing) with the range forced to `s0`: target-low,
+    // dominated by every `s0:cN` — the tree is per-app and shared
+    // across the app's instances, so it stays reachable from all
+    // of them (the access wall is the module's *missing*
+    // `apse_app_t` rule, not the level).
+    let user = match std::fs::read_to_string("/proc/self/attr/current")
+        .ok()
+        .and_then(|l| l.split(':').next().map(str::to_string))
+    {
+        Some(u) => u,
+        None => return,
+    };
+    let want = format!("{user}:object_r:apse_keyring_t:s0");
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(p) = stack.pop() {
+        relabel_to(&p, &want);
+        let Ok(rd) = std::fs::read_dir(&p) else {
+            continue; // not a dir (or unreadable) — nothing below it
+        };
+        for e in rd.flatten() {
+            let Ok(m) = e.file_type() else {
+                continue;
+            };
+            if m.is_symlink() {
+                continue; // symlinks carry no label of their own
+            }
+            stack.push(e.path());
+        }
+    }
+}
+
+/// The setxattr relabel of one path (the `relabel_state_tree`
+/// mechanism, lifted verbatim: the pre-check read has no MAC check
+/// on this kernel, and the relabel path checks ownership,
+/// `relabelfrom`/`relabelto`, the class `validatetrans` and
+/// `associate` — the module's grants cover all of them).
+fn relabel_to(p: &Path, want: &str) {
+    use std::os::unix::ffi::OsStrExt as _;
+    let cpath = match std::ffi::CString::new(p.as_os_str().as_bytes()) {
+        Ok(c) => c,
+        Err(_) => return,
+    };
+    let mut buf = [0u8; 256];
+    // SAFETY: `cpath` is a valid, NUL-terminated CString; the
+    // name is a c-string literal; `buf` is valid for its length.
+    let n = unsafe {
+        libc::getxattr(
+            cpath.as_ptr(),
+            c"security.selinux".as_ptr(),
+            buf.as_mut_ptr().cast::<libc::c_void>(),
+            buf.len(),
+        )
+    };
+    if n < 0 {
+        let e = io::Error::last_os_error();
+        if e.kind() != io::ErrorKind::Unsupported {
+            eprintln!("apse: warning: getxattr on {} failed: {e}", p.display());
+        }
+        return; // no selinux xattr on this fs — nothing to relabel
+    }
+    if n > 0 {
+        let cur = String::from_utf8_lossy(&buf[..n as usize])
+            .trim_end_matches('\0')
+            .to_string();
+        if cur == want {
+            return;
+        }
+    }
+    // SAFETY: `cpath` is a valid, NUL-terminated CString (a raw
+    // Rust byte buffer is not one — LESSONS #43); the value
+    // pointer is valid for its exact byte length (the kernel
+    // NUL-terminates the stored value itself, kmemdup_nul).
+    let r = unsafe {
+        libc::setxattr(
+            cpath.as_ptr(),
+            c"security.selinux".as_ptr(),
+            want.as_bytes().as_ptr() as *const libc::c_void,
+            want.len(),
+            0,
+        )
+    };
+    if r != 0 {
+        let e = io::Error::last_os_error();
+        eprintln!(
+            "apse: warning: could not relabel {} to {}: {e}",
+            p.display(),
+            want
+        );
+    }
 }
 
 /// The passphrase file's default path (the keyring root).
@@ -520,6 +631,18 @@ pub fn run(cfg: Config) -> Result<()> {
     let kr = keyring_file(&cfg)?;
     std::fs::create_dir_all(&kr).with_context(|| format!("creating the keyring dir {kr}"))?;
     let _ = std::fs::set_permissions(&kr, std::fs::Permissions::from_mode(0o700));
+    // The one-time migration of the keyring root to the module's
+    // `apse_keyring_t` (confined mode only): a pre-module tree is
+    // `data_home_t` (the gnome module's `~/.local/share(/.*)?`
+    // filecon); the named filetrans labels only trees created
+    // *after* the module is installed, so an existing tree needs
+    // this walk — the same mechanism as the state tree's
+    // `relabel_state_tree`, and best-effort for the same reason.
+    if crate::mcs::is_confined()
+        && let Some(root) = keyring_root_path(&cfg)
+    {
+        relabel_keyring_tree(&root);
+    }
 
     // The bus socket: refuse a live server, remove a stale one
     // (decision #40's probe — the same rule `apse ps` uses).

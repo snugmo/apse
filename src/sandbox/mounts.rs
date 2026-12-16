@@ -1181,14 +1181,53 @@ fn rebuild_run(root: &str, scratch: &str, uid: u32, inst_name: &str) -> Result<(
 }
 
 fn rebuild_tmp(root: &str, prof: &crate::profile::Profile) -> Result<()> {
-    // 4d) /tmp: a fresh tmpfs sized by the profile.
+    // 4d) /tmp: a fresh tmpfs sized by the profile, then relabelled
+    // to the module's `apse_tmp_t` (confined mode only — the
+    // dedicated-type half of the /tmp fix): a plain tmpfs mount
+    // carries the unlabeled-mount default `tmpfs_t`, the same
+    // generic label as every other tmpfs on the box, so the app's
+    // TMPDIR workflow (Chromium's scoped dirs and SingletonSocket,
+    // Firefox's `.parentlock`) hit the read-side-only `tmpfs_t`
+    // grant set. The relabel gives the tree *our* label, so the
+    // module grants the app the full lifecycle on `apse_tmp_t`
+    // alone (no allows to base types) and the per-instance `cN`
+    // level isolates it from every other instance's `/tmp`.
+    // Everything the app creates beneath inherits the label (the
+    // no-rule default is the parent's own type). Best-effort: a
+    // failed relabel degrades to the `tmpfs_t` baseline (the app
+    // keeps whatever the `tmpfs_t` grants allow), never fails the
+    // run — the same posture as the state-tree relabel walk.
     let data = if prof.tmp_size_mib == 0 {
         "mode=1777".to_string()
     } else {
         format!("mode=1777,size={mib}M", mib = prof.tmp_size_mib)
     };
     mount("none", &format!("{root}/tmp"), "tmpfs", 0, &data)?;
+    relabel_tmp_root(&format!("{root}/tmp"));
     Ok(())
+}
+
+/// Relabel the sandbox `/tmp` mount root to `apse_tmp_t` at the
+/// instance's category (the `relabel_state_tree` mechanism,
+/// single-inode): the fresh tmpfs's root is born `tmpfs_t` (the
+/// unlabeled-mount default); everything the app creates beneath
+/// inherits the label from it. Confined mode only — a no-op
+/// otherwise. Best-effort: a failure is a warning, the tree keeps
+/// its `tmpfs_t` label and the `tmpfs_t` grants apply.
+fn relabel_tmp_root(tmp: &str) {
+    if !apse::mcs::is_confined() {
+        return;
+    }
+    // The current label's user/role with the type swapped and the
+    // range kept as-is: S sits at the instance's `s0:cN` after the
+    // MCS narrowing, so the root is born at `cN` (the filetrans
+    // machinery is unavailable here — the mount root is not a
+    // create under a labeled parent — so the relabel is explicit).
+    let Some((user, role, _, range)) = apse::mcs::current_label() else {
+        return;
+    };
+    let want = format!("{user}:{role}:apse_tmp_t:{range}");
+    relabel_to(Path::new(tmp), &want);
 }
 
 fn bind_home_xdg(root: &str, scratch: &str, home: &str) -> Result<()> {
