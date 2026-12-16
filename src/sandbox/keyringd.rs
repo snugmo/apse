@@ -611,6 +611,13 @@ impl DaemonHost {
         // read end and reads one line. `--nofork`: the child *is* the
         // daemon, the pipe stays open after the line.
         let (parent_rd, child_wr) = pipe().context("creating the bus address pipe")?;
+        // The child dups the pipe's write end onto fd 1 (dbus's
+        // `--print-address=1`). The parent must keep **both** ends
+        // alive across the fork: the write end because the child's
+        // dup2 source fd has to still exist when the child runs it
+        // (dropping it here closed the fd before the child dup'd it —
+        // the field run's EBADF), and the read end to read the address
+        // back. Both close when this scope ends (after the read).
         let mut env = BTreeMap::new();
         env.insert("HOME".to_string(), home_dir()?);
         env.insert(
@@ -627,10 +634,9 @@ impl DaemonHost {
             stderr_fd: Some(libc::STDERR_FILENO),
         })
         .with_context(|| format!("forking the private bus {}", argv[0]))?;
-        drop(parent_rd);
         let mut addr = String::new();
         use std::io::BufRead as _;
-        std::io::BufReader::new(&child_wr)
+        std::io::BufReader::new(&parent_rd)
             .read_line(&mut addr)
             .context("reading the private bus address")?;
         let addr = addr.trim().to_string();
