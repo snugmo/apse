@@ -63,13 +63,34 @@
 //! `FS_USERNS_MOUNT_RESTRICTED` check, which is what made the pre-fork
 //! mount EPERM). B then does the ipc/uts unshares, builds the rootfs
 //! (mounting its own procfs at `/proc` after the chroot — the
-//! rootless-container pattern), writes the exec context, applies the
-//! floor, and spawns the two daemons **as its own children**, then
-//! runs the same signalfd/poll teardown the host-side sidecar ran
-//! before. The app's env and the socket path are unchanged (§4: no
-//! relocation).
+//! rootless-container pattern), and supervises the two daemons.
+//!
+//! The daemons are **not** `Command::spawn`ed with a shared exec
+//! context (the old shape: B wrote `/proc/self/attr/exec` once and both
+//! children inherited the pending SID via their cred copies). They are
+//! forked by hand, and each child does **real code before its exec** —
+//! async-signal-safe work only, never in a `pre_exec`:
+//!
+//! 1. write **its own** `/proc/self/attr/exec` (`apse_busd_t` for the
+//!    bus, `apse_keyringd_t` for the keyring daemon) while `/proc` is
+//!    still writable (the floor is not applied yet);
+//! 2. apply **its own** Landlock floor (a per-daemon capability set);
+//! 3. reset the signal mask, hand the address pipe to the bus child
+//!    as fd 1, and `exec` the daemon.
+//!
+//! Each daemon therefore carries its *own* pending exec SID and its
+//! *own* floor — no shared pending SID, no ordering dependency between
+//! the two daemons, no un-floor'd window (the shape option (i) — the
+//! floor after both spawns — was rejected for exactly that gap). B
+//! (un-floor'd, PID 1, just the supervisor) opens pidfds on the
+//! forked pids and runs the signalfd/poll teardown it ran before; the
+//! process tree stays flat (B + the two daemon children). The app's
+//! env and the socket path are unchanged (§4: no relocation).
 
+use std::collections::BTreeMap;
+use std::ffi::{CString, OsString};
 use std::io::{self, Write as _};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
@@ -82,8 +103,9 @@ use nix::unistd::{ForkResult, fork};
 use rustix::event::{PollFd, PollFlags, poll};
 
 use super::{mounts, namespaces, policy, userns};
+use apse::fds;
 use apse::keyring::{
-    Config, BUS_CONF, bus_argv, bus_conf_text, keyring_argv, keyring_file, keyring_root,
+    BUS_CONF, Config, bus_argv, bus_conf_text, keyring_argv, keyring_file, keyring_root,
 };
 
 /// The daemons' dedicated in-sandbox runtime dir. `XDG_RUNTIME_DIR` is
@@ -304,59 +326,45 @@ impl DaemonHost {
         // The rootfs build + the swap (ends in chdir+chroot).
         self.build_rootfs()?;
 
-        // The capability set, built **post-chroot**: its grants include
-        // sandbox-only paths (`/run/apse-keyringd`) that only exist
-        // now, and the bus socket dir / keyring dir resolve to the
-        // bound inodes at their identical paths (§4). Landlock matches
-        // inodes, so the grant is keyed on what the daemons will open.
-        // (The bus socket dir grant is the `<inst>/bus` subtree — a dir
-        // grant, covering the socket dbus-daemon creates inside it; see
-        // `capability_set`.)
-        let caps = capability_set(
+        // The per-daemon capability sets, built **post-chroot**: the
+        // grants include sandbox-only paths (`/run/apse-keyringd`) that
+        // only exist now, and the socket dir / keyring dir resolve to
+        // the bound inodes at their identical paths (§4). Landlock
+        // matches inodes, so each set is keyed on what that daemon
+        // will open. Each daemon child applies **its own** set after
+        // the fork (see [`DaemonChild`]) — the shared-pending-exec-SID
+        // shape this replaced could not give the two daemons different
+        // domains, and a floor-after-both-spawns shape would leave an
+        // un-floor'd window.
+        let bus_caps =
+            bus_capability_set(&self.cfg, &apse::keyring::sandbox_bus_socket_dir(&self.cfg))
+                .context("building the bus daemon capability set")?;
+        let keyring_caps = keyring_capability_set(
             &self.cfg,
             &apse::keyring::sandbox_bus_socket_dir(&self.cfg),
             &self.keyring_dir,
         )
-        .context("building the keyring-daemon capability set")?;
+        .context("building the keyring daemon capability set")?;
 
-        // The exec context, written on **this** process *before* the
-        // Landlock floor (the app's B pattern, mod.rs:722): the forked
-        // daemon children inherit the pending `exec_sid` via their cred
-        // copy (LESSONS #42 — the child gets a *copy* at fork, and this
-        // process's cred keeps the pending SID), so each daemon's
-        // `execve` consumes it and transitions to `apse_keyringd_t`.
-        // Writing it in the children's `pre_exec` instead (the previous
-        // shape) could never work: the children are landlocked by then
-        // and `/proc` is Read-only in the floor, so the write was
-        // denied — and before the procfs mount it was ENOENT outright
-        // (the 2026-12-16 field run: `current_label()` returned `None`,
-        // `set_exec_context` returned `Ok` without writing, and the
-        // daemons kept `apse_t`). The write must happen while `/proc`
-        // is the host's (pre-chroot would be too late — the chroot is
-        // inside `build_rootfs`) and before the floor closes `/proc` to
-        // writes. `set_exec_context` reads the current label from
-        // `/proc/self/attr/current`, which the fresh procfs (step 3b)
-        // now provides post-chroot.
-        if let Err(e) = apse::mcs::set_exec_context("apse_keyringd_t") {
-            warn!("keyringd: the exec-context write failed ({e}); the daemons will keep apse_t");
-        }
-
-        // The Landlock floor — **Landlock-only**, no seccomp-notify
-        // filter, no supervisor (the module docs + LESSONS #113): the
-        // daemons open `/proc` paths a notify supervisor could not
-        // answer, and the notify filter traps `openat` before it
-        // resolves the path. Landlock resolves paths itself and denies
-        // everything not granted.
-        policy::apply_landlock_only(&caps, true)
-            .context("applying the keyring-daemon Landlock floor")?;
-
-        // The two daemons, as this process's children (we are PID 1 of
-        // the pidns now). The bus first (its address the keyring daemon
-        // needs), then the keyring daemon on it.
-        let (mut bus, bus_addr) = self.spawn_bus()?;
+        // The two daemons, each a **manual fork** whose child runs real
+        // code before its exec (the exec-context write + its own
+        // Landlock floor + the signal-mask reset + the exec) — see
+        // [`DaemonChild`] and the module docs. The bus first (its
+        // address the keyring daemon needs): the address pipe is the
+        // sync point — the parent reads the bus's `--print-address=1`
+        // line before the keyring fork (dbus-daemon writes it before
+        // serving, so the read returns early).
+        let (mut bus, bus_addr) = self.spawn_bus(&bus_caps)?;
         info!("keyringd: private bus up at {bus_addr}");
-        let mut keyring = self.spawn_keyring(&bus_addr, passphrase)?;
+        let (mut keyring, keyring_stdin) = self.spawn_keyring(&keyring_caps)?;
         info!("keyringd: gnome-keyring-daemon spawned on the private bus");
+        // The passphrase goes in on the pipe, then the write end is
+        // closed (EOF tells the daemon the channel is done).
+        if let Some(mut stdin) = keyring_stdin {
+            writeln!(stdin, "{passphrase}")
+                .context("writing the passphrase to the keyring daemon")?;
+            drop(stdin);
+        }
 
         let code = self.supervise(&mut bus, &mut keyring);
         // No scratch teardown here: B is chrooted by now, so the
@@ -575,9 +583,14 @@ impl DaemonHost {
         Ok(())
     }
 
-    /// Spawn the private bus (`dbus-daemon --session --nofork`, its
-    /// address read from the `--print-address=1` pipe).
-    fn spawn_bus(&self) -> Result<(process::Child, String)> {
+    /// Fork the private bus (`dbus-daemon --nofork` on the minimal
+    /// `--config-file` conf) via [`DaemonChild`]: the child writes its
+    /// own `/proc/self/attr/exec` (`apse_busd_t`), applies its own
+    /// Landlock floor, and execs. Returns `(handle, address)` — the
+    /// address is read from the `--print-address=1` pipe the parent
+    /// holds one end of (dbus-daemon writes the line before serving, so
+    /// the read returns without waiting for the daemon to exit).
+    fn spawn_bus(&self, caps: &nono::capability::CapabilitySet) -> Result<(DaemonChild, String)> {
         // The socket's path *inside the sandbox*: the daemon binds it
         // at the identical string the app's env uses (§4). `bus_socket`
         // is the host path (the sidecar's probe/cleanup target); the
@@ -593,51 +606,33 @@ impl DaemonHost {
         // service is activated (the 2026-12-16 field run's
         // `execute_no_trans` wave).
         let argv = bus_argv(&self.cfg, &socket);
-        let mut cmd = process::Command::new(&argv[0]);
-        cmd.args(&argv[1..])
-            .stdin(process::Stdio::null())
-            .stdout(process::Stdio::piped())
-            .stderr(process::Stdio::inherit())
-            // The daemons' env: HOME + the dedicated XDG_RUNTIME_DIR
-            // (the plan's hard requirements — §5). DBUS/paths are
-            // address-derived, not env-derived here.
-            .env("HOME", home_dir()?)
-            .env("XDG_RUNTIME_DIR", DAEMON_RUNTIME_DIR);
-        // SAFETY: pre_exec runs in the forked child before exec; the
-        // closure only calls sigprocmask (async-signal-safe). The
-        // signal mask is reset so a daemon orphaned with every signal
-        // blocked could still be killed. The exec context is NOT written
-        // here — the parent set the pending `exec_sid` before the floor
-        // and this child inherited it via its cred copy (LESSONS #42).
-        unsafe {
-            cmd.pre_exec(|| {
-                nix::sys::signal::sigprocmask(
-                    SigmaskHow::SIG_SETMASK,
-                    Some(&SigSet::empty()),
-                    None,
-                )
-                .map_err(io::Error::other)?;
-                // No exec-context write here: the parent wrote the
-                // pending `exec_sid` before the Landlock floor, and this
-                // child inherited it via its cred copy (LESSONS #42).
-                // Writing it here would be denied — `/proc` is Read-only
-                // in the floor — and was the original bug.
-                Ok(())
-            });
-        }
-        let mut child = cmd
-            .spawn()
-            .with_context(|| format!("spawning the private bus {}", argv[0]))?;
-        // `--print-address=1` writes one line then keeps the pipe open
-        // (`--nofork`: the child *is* the daemon) — read one line, not
-        // to EOF.
+        // The address pipe: the child dups the write end onto fd 1
+        // (dbus's `--print-address=1`) and execs; the parent holds the
+        // read end and reads one line. `--nofork`: the child *is* the
+        // daemon, the pipe stays open after the line.
+        let (parent_rd, child_wr) = pipe().context("creating the bus address pipe")?;
+        let mut env = BTreeMap::new();
+        env.insert("HOME".to_string(), home_dir()?);
+        env.insert(
+            "XDG_RUNTIME_DIR".to_string(),
+            DAEMON_RUNTIME_DIR.to_string(),
+        );
+        let child = DaemonChild::spawn(DaemonChildSpec {
+            argv: &argv,
+            env: &env,
+            exec_sid: "apse_busd_t",
+            caps,
+            stdin: None,
+            stdout_fd: Some(child_wr.as_raw_fd()),
+            stderr_fd: Some(libc::STDERR_FILENO),
+        })
+        .with_context(|| format!("forking the private bus {}", argv[0]))?;
+        drop(parent_rd);
         let mut addr = String::new();
-        if let Some(mut out) = child.stdout.take() {
-            use std::io::BufRead as _;
-            std::io::BufReader::new(&mut out)
-                .read_line(&mut addr)
-                .context("reading the private bus address")?;
-        }
+        use std::io::BufRead as _;
+        std::io::BufReader::new(&child_wr)
+            .read_line(&mut addr)
+            .context("reading the private bus address")?;
         let addr = addr.trim().to_string();
         if addr.is_empty() {
             bail!("the private bus printed no address");
@@ -645,50 +640,61 @@ impl DaemonHost {
         Ok((child, addr))
     }
 
-    /// Spawn the keyring daemon on the private bus, feeding it the
-    /// passphrase on stdin (the `pam_gnome_keyring` channel).
-    fn spawn_keyring(&self, bus_address: &str, passphrase: &str) -> Result<process::Child> {
+    /// Fork the keyring daemon (`gnome-keyring-daemon`) on the private
+    /// bus via [`DaemonChild`]: the child writes its own
+    /// `/proc/self/attr/exec` (`apse_keyringd_t`), applies its own
+    /// Landlock floor, and execs. Returns `(handle, passphrase pipe's
+    /// write end)` — the caller writes the passphrase, then drops the
+    /// end (EOF is the daemon's cue that the channel is done).
+    fn spawn_keyring(
+        &self,
+        caps: &nono::capability::CapabilitySet,
+    ) -> Result<(DaemonChild, Option<std::fs::File>)> {
         let argv = keyring_argv(&self.cfg);
-        let mut cmd = process::Command::new(&argv[0]);
-        cmd.args(&argv[1..])
-            .env("DBUS_SESSION_BUS_ADDRESS", bus_address)
-            .env("XDG_DATA_HOME", keyring_root(&self.cfg)?)
-            .env("HOME", home_dir()?)
-            .env("XDG_RUNTIME_DIR", DAEMON_RUNTIME_DIR)
-            .stdin(process::Stdio::piped())
-            .stdout(process::Stdio::inherit())
-            .stderr(process::Stdio::inherit());
-        // SAFETY: as in `spawn_bus` — the mask reset only; the exec
-        // context is inherited from the parent's cred (LESSONS #42).
-        unsafe {
-            cmd.pre_exec(|| {
-                nix::sys::signal::sigprocmask(
-                    SigmaskHow::SIG_SETMASK,
-                    Some(&SigSet::empty()),
-                    None,
-                )
-                .map_err(io::Error::other)?;
-                // No exec-context write here: the parent wrote the
-                // pending `exec_sid` before the Landlock floor, and this
-                // child inherited it via its cred copy (LESSONS #42).
-                Ok(())
-            });
-        }
-        let mut child = cmd
-            .spawn()
-            .with_context(|| format!("spawning the keyring daemon {}", argv[0]))?;
-        if let Some(mut stdin) = child.stdin.take() {
-            writeln!(stdin, "{passphrase}")
-                .context("writing the passphrase to the keyring daemon")?;
-        }
-        Ok(child)
+        let (parent_stdin, child_stdin_wr) = pipe().context("creating the keyring stdin pipe")?;
+        drop(parent_stdin);
+        // The parent keeps a duplicate of the write end to feed the
+        // passphrase through; the child's own end is dup2'd onto fd 0.
+        let parent_wr = child_stdin_wr
+            .try_clone()
+            .context("cloning the keyring stdin pipe")?;
+        let mut env = BTreeMap::new();
+        env.insert(
+            "DBUS_SESSION_BUS_ADDRESS".to_string(),
+            apse::keyring::bus_address(&self.cfg),
+        );
+        env.insert(
+            "XDG_DATA_HOME".to_string(),
+            keyring_root(&self.cfg).context("resolving the keyring root")?,
+        );
+        env.insert("HOME".to_string(), home_dir()?);
+        env.insert(
+            "XDG_RUNTIME_DIR".to_string(),
+            DAEMON_RUNTIME_DIR.to_string(),
+        );
+        let child = DaemonChild::spawn(DaemonChildSpec {
+            argv: &argv,
+            env: &env,
+            exec_sid: "apse_keyringd_t",
+            caps,
+            stdin: Some(child_stdin_wr),
+            stdout_fd: Some(libc::STDERR_FILENO),
+            stderr_fd: Some(libc::STDERR_FILENO),
+        })
+        .with_context(|| format!("forking the keyring daemon {}", argv[0]))?;
+        Ok((child, Some(parent_wr)))
     }
 
     /// The teardown loop: poll the signalfd + the two pidfds; a stop
     /// signal or a dead child tears both down (the same shape the
     /// host-side sidecar ran — `apse::keyring::run`'s loop). Returns
     /// the exit code.
-    fn supervise(&self, bus: &mut process::Child, keyring: &mut process::Child) -> i32 {
+    ///
+    /// The children are **raw forks**, not `process::Child`s, so the
+    /// pidfd fires on exit and the reap is a `waitpid` here (the
+    /// `process::Child` shape's own `wait()` would not work — the
+    /// handles were never constructed from a `Command::spawn`).
+    fn supervise(&self, bus: &mut DaemonChild, keyring: &mut DaemonChild) -> i32 {
         let sigfd = match apse::fds::setup_signalfd() {
             Ok(fd) => fd,
             Err(e) => {
@@ -698,14 +704,14 @@ impl DaemonHost {
                 return self.wait_without_signals(bus, keyring);
             }
         };
-        let bus_pidfd = match apse::fds::pidfd_open(bus.id() as i32, true) {
+        let bus_pidfd = match apse::fds::pidfd_open(bus.pid().as_raw(), true) {
             Ok(fd) => fd,
             Err(e) => {
                 warn!("keyringd: pidfd for the bus unavailable ({e})");
                 return self.wait_without_signals(bus, keyring);
             }
         };
-        let kr_pidfd = match apse::fds::pidfd_open(keyring.id() as i32, true) {
+        let kr_pidfd = match apse::fds::pidfd_open(keyring.pid().as_raw(), true) {
             Ok(fd) => fd,
             Err(e) => {
                 warn!("keyringd: pidfd for the keyring unavailable ({e})");
@@ -748,39 +754,243 @@ impl DaemonHost {
                 };
                 if action == "stop" {
                     info!("keyringd: stop signal; tearing down the bus and keyring");
-                    apse::sidecar::terminate_child(keyring);
-                    apse::sidecar::terminate_child(bus);
+                    terminate_pid(keyring.pid());
+                    terminate_pid(bus.pid());
                     return 0;
                 }
             }
             if polls[1].revents().intersects(PollFlags::IN) {
-                let code = bus.wait().map(|s| s.code().unwrap_or(0)).unwrap_or(0);
+                let code = reap(keyring);
                 warn!("keyringd: the private bus exited ({code}); tearing down");
-                apse::sidecar::terminate_child(keyring);
+                terminate_pid(keyring.pid());
                 let _ = std::fs::remove_file(&self.bus_socket);
                 return code;
             }
             if polls[2].revents().intersects(PollFlags::IN) {
-                let code = keyring.wait().map(|s| s.code().unwrap_or(0)).unwrap_or(0);
+                let code = reap(bus);
                 warn!("keyringd: the keyring daemon exited ({code}); tearing down");
-                apse::sidecar::terminate_child(bus);
+                terminate_pid(bus.pid());
                 let _ = std::fs::remove_file(&self.bus_socket);
                 return code;
             }
         }
         // Fell out of the loop: tear both down.
-        apse::sidecar::terminate_child(keyring);
-        apse::sidecar::terminate_child(bus);
+        terminate_pid(keyring.pid());
+        terminate_pid(bus.pid());
         0
     }
 
     /// The fallback when the signalfd/pidfds are unavailable: wait on
     /// the bus (the keyring's death is then caught by the bus's own
     /// exit, or by the sidecar's TERM).
-    fn wait_without_signals(&self, bus: &mut process::Child, keyring: &mut process::Child) -> i32 {
-        let code = bus.wait().map(|s| s.code().unwrap_or(0)).unwrap_or(0);
-        apse::sidecar::terminate_child(keyring);
+    fn wait_without_signals(&self, bus: &mut DaemonChild, keyring: &mut DaemonChild) -> i32 {
+        let code = reap(bus);
+        terminate_pid(keyring.pid());
         code
+    }
+}
+
+/// A daemon child: a **raw `fork`** whose child runs real code before
+/// its exec — the per-daemon exec-context write, its own Landlock
+/// floor, the signal-mask reset, and the exec — instead of a
+/// `Command::spawn` with a shared pending exec SID. The child is PID 1's
+/// (B's) child; B holds the pid and supervises it (pidfd + `waitpid`).
+///
+/// The child's pre-exec work is **not** a `pre_exec` closure: it is
+/// regular code in the forked child (real functions — the exec-context
+/// write reads `/proc/self/attr/current`, the floor build is a full
+/// `nono` call chain — none of it async-signal-safe). The only
+/// async-signal-unsafe thing the child does is `std::process::Command`'s
+/// own exec path, and that runs *after* the floor (the floor only
+/// gates file access and signals; execve needs neither).
+struct DaemonChild {
+    pid: nix::unistd::Pid,
+}
+
+/// What a [`DaemonChild`] fork hands the child before its exec.
+struct DaemonChildSpec<'a> {
+    /// The program + args to exec (`Command::new(argv[0]).args(argv[1..])`).
+    argv: &'a [String],
+    /// The env the daemon runs with (replaces the inherited env).
+    env: &'a BTreeMap<String, String>,
+    /// The `exec_sid` the child writes to `/proc/self/attr/exec`
+    /// (`apse_busd_t` / `apse_keyringd_t`).
+    exec_sid: &'a str,
+    /// The child's **own** Landlock capability set.
+    caps: &'a nono::capability::CapabilitySet,
+    /// The write end of the child's stdin pipe, if any (CLOEXEC — the
+    /// child must `dup2` it onto fd 0 itself).
+    stdin: Option<std::fs::File>,
+    /// The fd the child dups onto stdout, if any (the bus address
+    /// pipe's write end).
+    stdout_fd: Option<i32>,
+    /// The fd the child dups onto stderr.
+    stderr_fd: Option<i32>,
+}
+
+/// The exec-context write + floor application + signal-mask reset the
+/// forked child runs **before** its exec. Each step reports failure via
+/// the returned message (the caller exits 126 with it on its stderr);
+/// the child never returns on success.
+fn daemon_child_pre_exec(spec: &DaemonChildSpec<'_>) -> Result<(), String> {
+    // 1) The exec context: this child's own pending SID, written while
+    //    `/proc` is still writable (B never floors itself — it stays
+    //    the supervisor). The same EINVAL trap as everywhere else: the
+    //    target type needs the `unconfined_r` roletype (LESSONS #119).
+    apse::mcs::set_exec_context(spec.exec_sid)
+        .map_err(|e| format!("the exec-context write to {} failed: {e:#}", spec.exec_sid))?;
+
+    // 2) The child's own Landlock floor — Landlock-only, no
+    //    seccomp-notify filter (the module docs + LESSONS #113).
+    policy::apply_landlock_only(spec.caps, true)
+        .map_err(|e| format!("the Landlock floor failed: {e:#}"))?;
+
+    // 3) The signal mask reset, so a daemon orphaned with every signal
+    //    blocked could still be killed.
+    nix::sys::signal::sigprocmask(SigmaskHow::SIG_SETMASK, Some(&SigSet::empty()), None)
+        .map_err(|e| format!("the signal-mask reset failed: {e}"))?;
+    Ok(())
+}
+
+impl DaemonChild {
+    /// Fork the daemon child: the child runs the exec-context write +
+    /// its own Landlock floor + the mask reset (the pre-exec work),
+    /// dups the requested stdio fds, and execs `spec.argv`. The parent
+    /// gets the pid and supervises via pidfd + `waitpid`. A child-side
+    /// failure exits 126 (the convention every other fork branch in
+    /// this file uses) *after* reporting on its stderr; the parent
+    /// still gets the pid — the pidfd fires when the child exits and
+    /// the teardown loop reaps it.
+    fn spawn(spec: DaemonChildSpec<'_>) -> Result<Self> {
+        // SAFETY: fork(2) from the single-threaded B; the child branch
+        // below never returns (it exits or execs).
+        let pid = match unsafe { fork() }.context("forking the daemon child")? {
+            ForkResult::Child => {
+                // The child: pre-exec work, stdio dup2, exec. The
+                // pre-exec work is real code (it reads `/proc`, builds
+                // the floor) — never a `pre_exec` closure.
+                if let Err(msg) = daemon_child_pre_exec(&spec) {
+                    eprintln!("apse: keyring-daemon child: {msg}");
+                    std::process::exit(126);
+                }
+                // SAFETY: the dup2 targets are this child's own fds
+                // 0/1/2 (the stdio contract); the sources are the
+                // parent's pipe ends, copied into the child's fd table
+                // by the fork. Each dup2's return is checked — a failed
+                // dup2 would leave the daemon talking to the wrong fd.
+                unsafe {
+                    let stdin_src = match &spec.stdin {
+                        Some(f) => f.as_raw_fd(),
+                        None => {
+                            // No stdin: /dev/null, so a stray read never
+                            // blocks on the supervisor's pipe.
+                            let fd = libc::open(
+                                CString::new("/dev/null").unwrap().as_ptr(),
+                                libc::O_RDONLY,
+                                0,
+                            );
+                            if fd < 0 {
+                                eprintln!("apse: keyring-daemon child: opening /dev/null failed");
+                                std::process::exit(126);
+                            }
+                            fd
+                        }
+                    };
+                    if libc::dup2(stdin_src, libc::STDIN_FILENO) < 0 {
+                        eprintln!("apse: keyring-daemon child: dup2 stdin failed");
+                        std::process::exit(126);
+                    }
+                    // The stdio dups, one `let-else`-free chain: each
+                    // source fd is the parent's pipe end (valid in the
+                    // child's fd table — the fork copied it); a failed
+                    // dup2 would leave the daemon talking to the wrong
+                    // fd, so it exits 126.
+                    match spec.stdout_fd {
+                        Some(fd) if libc::dup2(fd, libc::STDOUT_FILENO) < 0 => {
+                            eprintln!("apse: keyring-daemon child: dup2 stdout failed");
+                            std::process::exit(126);
+                        }
+                        _ => {}
+                    }
+                    match spec.stderr_fd {
+                        Some(fd) if libc::dup2(fd, libc::STDERR_FILENO) < 0 => {
+                            eprintln!("apse: keyring-daemon child: dup2 stderr failed");
+                            std::process::exit(126);
+                        }
+                        _ => {}
+                    }
+                }
+                // The exec: `Command::exec()` (the `exec_app` pattern,
+                // mod.rs:1553). On success it never returns; the
+                // returned error means the exec itself failed — exit 126.
+                let mut cmd = process::Command::new(&spec.argv[0]);
+                cmd.args(&spec.argv[1..]).env_clear().envs(
+                    spec.env
+                        .iter()
+                        .map(|(k, v)| (OsString::from(k), OsString::from(v))),
+                );
+                let e = cmd.exec();
+                eprintln!(
+                    "apse: keyring-daemon child: exec of {} failed: {e}",
+                    spec.argv[0]
+                );
+                std::process::exit(126);
+            }
+            ForkResult::Parent { child } => child,
+        };
+        Ok(Self { pid })
+    }
+
+    /// The child's pid (the supervise loop's handle).
+    fn pid(&self) -> nix::unistd::Pid {
+        self.pid
+    }
+}
+
+/// A pipe `(read, write)` — both ends CLOEXEC (the child dups the
+/// needed end onto its stdio fd itself; a leftover CLOEXEC end dies at
+/// the exec, and every end B still holds is closed when B exits).
+fn pipe() -> Result<(std::fs::File, std::fs::File)> {
+    let (rd, wr) = fds::create_pipe().context("creating the pipe")?;
+    // `File: From<OwnedFd>` moves the fd across exactly once (the
+    // `OwnedFd` is consumed, the `File` closes it on drop).
+    Ok((std::fs::File::from(rd), std::fs::File::from(wr)))
+}
+
+/// TERM → 2 s → KILL on a raw pid, then reap it (the
+/// `sidecar::terminate_child` shape for the pid-based children).
+fn terminate_pid(pid: nix::unistd::Pid) {
+    use nix::sys::signal::Signal;
+    // SAFETY: a valid pid B owns; kill(2) of our own child.
+    let _ = unsafe { libc::kill(pid.as_raw(), Signal::SIGTERM as libc::c_int) };
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    // SAFETY: as above.
+    let _ = unsafe { libc::kill(pid.as_raw(), Signal::SIGKILL as libc::c_int) };
+    reap_by_pid(pid);
+}
+
+/// Reap a child by pid (blocking `waitpid`), returning its exit code.
+fn reap(child: &mut DaemonChild) -> i32 {
+    let code = reap_by_pid(child.pid());
+    // Mark the handle reaped so a second call does not double-wait.
+    child.pid = nix::unistd::Pid::from_raw(-1);
+    code
+}
+
+/// The blocking `waitpid` behind [`reap`]/[`terminate_pid`].
+fn reap_by_pid(pid: nix::unistd::Pid) -> i32 {
+    use nix::sys::wait::{WaitStatus, waitpid};
+    match waitpid(Some(pid), None) {
+        Ok(WaitStatus::Exited(_, code)) => code,
+        Ok(WaitStatus::Signaled(_, sig, _)) => 128 + sig as i32,
+        Ok(other) => {
+            warn!("keyringd: unexpected wait status for {pid:?}: {other:?}");
+            0
+        }
+        Err(e) => {
+            warn!("keyringd: waitpid for {pid:?} failed: {e}");
+            0
+        }
     }
 }
 
@@ -894,30 +1104,19 @@ fn write_machine_id(path: &str, cfg: &Config) -> Result<()> {
     Ok(())
 }
 
-/// The daemon capability set: the Landlock floor for the micro-sandbox.
+/// The shared grant base both daemon floors carry: the binaries +
+/// their closure (the `/usr` tree, read), the `/etc` conf + machine-id,
+/// the (path-resolvable) `/proc` + `/sys` reads — dbus reads
+/// `/proc/sys/kernel/*`; Landlock resolves the path itself, so an
+/// absent `/proc` mount just denies the read, no deadlock — and the
+/// dedicated runtime dir (the control dir's home; created in the
+/// rootfs build, post-chroot, so the guard keeps the function total).
 ///
 /// Deliberately **Landlock-only** — the seccomp *notify* filter is not
-/// installed (no supervisor; see the module docs). The grants are the
-/// plan's §5 set: the binaries + their closure (the `/usr` tree, read),
-/// `/dev` + `/tmp` (read+write — the daemons' devices and scratch), the
-/// keyring dir (read+write — the secret store), the bus socket path
-/// (read+write — the daemon binds and connects it), the dedicated
-/// runtime dir, and `/proc` (read — dbus reads `/proc/sys/kernel/*`;
-/// Landlock resolves the path itself, so an absent `/proc` mount just
-/// denies the read, no deadlock).
-///
-/// Built **host-side** (before the fork) so the daemon host and any
-/// host-side check agree on one string set; the paths are the
-/// sandbox-side absolute paths the daemons see.
-fn capability_set(
-    cfg: &Config,
-    socket_dir: &str,
-    keyring_dir: &str,
-) -> Result<nono::capability::CapabilitySet> {
+/// installed (no supervisor; see the module docs + LESSONS #113).
+fn base_caps(_cfg: &Config) -> Result<nono::capability::CapabilitySet> {
     use nono::capability::{AccessMode, CapabilitySet, IpcMode, SignalMode};
     let mut caps = CapabilitySet::new();
-    // The binaries + dependency closure + the machine-id file + the
-    // (denied, but path-resolvable) /proc and /sys reads.
     for p in [
         "/", "/usr", "/lib", "/lib64", "/bin", "/sbin", "/etc", "/proc", "/sys",
     ] {
@@ -938,24 +1137,6 @@ fn capability_set(
     caps = caps
         .allow_path("/tmp", AccessMode::ReadWrite)
         .context("granting /tmp")?;
-    // The keyring dir (the secret store) — read+write.
-    caps = caps
-        .allow_path(keyring_dir, AccessMode::ReadWrite)
-        .with_context(|| format!("granting the keyring dir {keyring_dir:?}"))?;
-    // The socket's **directory** — read+write (dbus-daemon binds the
-    // socket there; clients connect through it). The grant is a *dir*
-    // grant, not `allow_file(socket)`: the socket does not exist when
-    // the set is built (dbus-daemon creates it — unlink+rebind,
-    // replacing any inode), and Landlock's `allow_file` would fail on
-    // the absent file. The dir bind §4 puts at the identical path
-    // makes this the dir the daemons' socket paths resolve through.
-    caps = caps
-        .allow_path(socket_dir, AccessMode::ReadWrite)
-        .with_context(|| format!("granting the socket dir {socket_dir:?}"))?;
-    // The daemons' dedicated runtime dir (the control dir's home).
-    // Created in the rootfs build (post-chroot), so it exists when the
-    // set is built there; the guard keeps the function total (the test
-    // builds the set against temp paths, where it does not exist).
     if Path::new(DAEMON_RUNTIME_DIR).is_dir() {
         caps = caps
             .allow_path(DAEMON_RUNTIME_DIR, AccessMode::ReadWrite)
@@ -965,7 +1146,48 @@ fn capability_set(
     // IPC (the same defaults as the app's profile).
     caps = caps.set_signal_mode(SignalMode::Isolated);
     caps = caps.set_ipc_mode(IpcMode::SharedMemoryOnly);
-    let _ = cfg; // the grants are path-derived, not config-derived
+    Ok(caps)
+}
+
+/// The **bus** daemon's floor (`dbus-daemon`): the base grants + the
+/// socket dir read+write (it binds the socket there) + `/proc` read.
+/// No keyring-dir grant — the bus never touches the secret store.
+fn bus_capability_set(cfg: &Config, socket_dir: &str) -> Result<nono::capability::CapabilitySet> {
+    use nono::capability::AccessMode;
+    let mut caps = base_caps(cfg)?;
+    // The socket's **directory** — read+write (dbus-daemon binds the
+    // socket there). The grant is a *dir* grant, not
+    // `allow_file(socket)`: the socket does not exist when the set is
+    // built (dbus-daemon creates it — unlink+rebind, replacing any
+    // inode), and Landlock's `allow_file` would fail on the absent
+    // file. The dir bind §4 puts at the identical path makes this the
+    // dir the daemon's socket path resolves through.
+    caps = caps
+        .allow_path(socket_dir, AccessMode::ReadWrite)
+        .with_context(|| format!("granting the socket dir {socket_dir:?}"))?;
+    Ok(caps)
+}
+
+/// The **keyring** daemon's floor (`gnome-keyring-daemon`): the base
+/// grants + the socket dir (connect-only reads/writes through the dir)
+/// + the keyring dir read+write (the secret store).
+fn keyring_capability_set(
+    cfg: &Config,
+    socket_dir: &str,
+    keyring_dir: &str,
+) -> Result<nono::capability::CapabilitySet> {
+    use nono::capability::AccessMode;
+    let mut caps = base_caps(cfg)?;
+    // The socket dir — read+write (the daemon connects to the bus
+    // socket through it; the connect is a unix-socket op Landlock does
+    // not gate by path, but the dir walk does).
+    caps = caps
+        .allow_path(socket_dir, AccessMode::ReadWrite)
+        .with_context(|| format!("granting the socket dir {socket_dir:?}"))?;
+    // The keyring dir (the secret store) — read+write.
+    caps = caps
+        .allow_path(keyring_dir, AccessMode::ReadWrite)
+        .with_context(|| format!("granting the keyring dir {keyring_dir:?}"))?;
     Ok(caps)
 }
 
@@ -1050,19 +1272,20 @@ mod tests {
         std::fs::create_dir_all(&keyring_dir).unwrap();
 
         let cfg = Config::new("firefox".into(), "1".into());
-        let caps = capability_set(
+        let bus = bus_capability_set(&cfg, socket_dir.to_str().unwrap())
+            .expect("the bus capability set builds");
+        let keyring = keyring_capability_set(
             &cfg,
             socket_dir.to_str().unwrap(),
             keyring_dir.to_str().unwrap(),
         )
-        .expect("the capability set builds");
-        // The set is non-empty (the grants are nono-internal; the
+        .expect("the keyring capability set builds");
+        // Both sets are non-empty (the grants are nono-internal; the
         // round-trip here asserts the build succeeds and the set is not
         // the empty default).
-        assert_ne!(
-            format!("{caps:?}"),
-            format!("{:?}", nono::capability::CapabilitySet::new())
-        );
+        let empty = format!("{:?}", nono::capability::CapabilitySet::new());
+        assert_ne!(format!("{bus:?}"), empty);
+        assert_ne!(format!("{keyring:?}"), empty);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

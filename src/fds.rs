@@ -100,6 +100,27 @@ pub fn create_socketpair() -> io::Result<(OwnedFd, OwnedFd)> {
     Ok((a, b))
 }
 
+/// A `pipe(2)` `(read, write)` pair, both ends `O_CLOEXEC` (the same
+/// shape as [`create_socketpair`]: the caller dups the end it needs
+/// onto a fixed fd in a forked child and the leftover CLOEXEC end dies
+/// at the exec). Used by the keyring-daemon micro-sandbox's manual
+/// daemon forks (the bus address pipe, the keyring stdin pipe).
+pub fn create_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
+    let mut fds = [0i32; 2];
+    // SAFETY: `fds` is a valid 2-slot out array for pipe2(2); on
+    // success it writes both fds, which we take ownership of.
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+        return Err(io::Error::other(format!(
+            "pipe2: {}",
+            io::Error::last_os_error()
+        )));
+    }
+    // SAFETY: pipe2(2) returned two valid fds we now own.
+    let read = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+    let write = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+    Ok((read, write))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
