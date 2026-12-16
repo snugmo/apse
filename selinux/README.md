@@ -175,6 +175,60 @@ table alone (the filetrans is invisible to them); without one, a
   type; the pre-change rules hit `user_tmp_t`; the socket file keeps the
   dir's label on kernel 7.3, decision #48 — the 7.2.15 graft era is
   LESSONS #86). Precautionary — the Phase 7.3 e2e logged no denials.
+- `apse_keyring_t` — the per-app keyring store
+  (`$XDG_DATA_HOME/apse-keyring/<app-id>/`, task 6.6): the home of the
+  app's keyring *file* (`keyrings/`) and the default passphrase file.
+  A dedicated type instead of the `data_home_t` the gnome module's
+  filecon (`HOME_DIR/\.local/share(/.*)?`) incidentally gives to *all*
+  of `~/.local/share`. It is **per-app, single-level `s0`** (not
+  per-instance `cN` — the store is shared across the app's instances,
+  and a single-level `s0` object is reachable by a `cN` subject via the
+  target-low rule, which is what lets the daemon write it). Labeling:
+  the named filetrans `(typetransition apse_t data_home_t dir
+  "apse-keyring" apse_keyring_t)` labels the root at birth, and
+  everything beneath inherits the label (the no-rule default is the
+  parent's type). Access: `apse_t` (the sidecar's creation, the 0700
+  chmod, the one-time migration relabel walk from a pre-module
+  `data_home_t` tree, teardown), `apse_keyringd_t` (the daemon's
+  create/read/write of the keyring file), `unconfined_t` (the user's own
+  inspection). **`apse_app_t` gets no rule** — the boundary: the app
+  *uses* the unlocked keyring over the private bus but cannot reach the
+  store's files (the "use but cannot extract" boundary, `29aecca`).
+- `apse_tmp_t` — the sandbox's own `/tmp` (decision #60's sibling,
+  `b17c991`): a fresh tmpfs the rootfs build mounts and relabels to this
+  type at the instance's category (`cN`), so the app's TMPDIR workflow
+  (Chromium's scoped dirs, Firefox's `.parentlock`) lands on *our* label
+  with the full lifecycle grants, instead of the read-side-only
+  `tmpfs_t` baseline every other tmpfs on the box carries. A fresh tmpfs
+  mount is born `tmpfs_t` (the unlabeled-mount default), so the build
+  relabels the mount root explicitly (`mounts::rebuild_tmp` →
+  `relabel_tmp_root`; confined mode only, best-effort). Access:
+  `apse_app_t` (the full dir/file/lnk/sock/fifo lifecycle, incl.
+  `lock`/`watch`), `apse_keyringd_t` (the daemons' own temp files),
+  `apse_t` (the relabel), `unconfined_t` (inspection/cleanup).
+- `apse_keyringd_t` — the keyring-daemon domain (docs/keyring-sandbox-
+  plan.md §3, `8b34bbf`): **one** domain for both the private
+  `dbus-daemon` and the `gnome-keyring-daemon` (a single trust unit —
+  the keyring daemon is reachable only via the private bus, and the bus
+  exists only to serve it). It **replaces** the former
+  `unconfined_dbusd_t` carry-over (the project rule: no allow rules to
+  types we do not define — the four `unconfined_dbusd_t` rule pairs and
+  their `cil_gen_require` were removed). An MCS member (per-instance
+  `cN`, the same hash as the app). Reached by the sidecar's exec:
+  `apse_t → apse_keyringd_t (process (transition noatsecure rlimitinh
+  siginh))` + the `getattr/signal/sigkill/signull` the teardown needs,
+  and `apse_keyringd_t → apse_t (fd (use))` for the handed-over fds.
+  The daemons' own grants: the keyring store (`apse_keyring_t`
+  lifecycle), `/tmp` (`apse_tmp_t`), `/dev/null`+`/dev/urandom`
+  (chr_file), the self process set (mirror of `apse_app_t`'s, minus the
+  app-specific classes). **No `apse_app_t → apse_keyringd_t` process
+  rule** — the app must never signal/ptrace the daemon (MCS `cN` already
+  bounds it, but the module rule stays absent by design). The
+  `dbus`/`unix_stream_socket` rules the plan's §6 draft proposed between
+  the daemon and the app were found **unnecessary** at implementation:
+  the daemons *own* the bus socket file and the app connects to it via
+  the existing socket rules — there is no daemon↔app dbus socket class
+  to grant.
 
 **Roles:** both `apse_t` and `apse_app_t` are associated with
 `unconfined_r` (the spawner's role, as container-selinux does with

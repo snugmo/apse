@@ -1,6 +1,9 @@
-# Keyring sandboxing — plan (draft, 2026-12-16)
+# Keyring sandboxing — plan (implemented, 2026-12-16)
 
-Status: **draft for review** — not started. Decision recorded 2026-12-16:
+Status: **implemented** (`src/sandbox/keyringd.rs`, commit `46fe03f`;
+the SELinux closure `apse_keyringd_t` in `8b34bbf`). Pending: the
+enforcing-box field verification (`semodule -i` + the zero-AVC run —
+see §8's confined-mode line). Decision recorded 2026-12-16:
 the bus socket **stays in the instance dir** and reaches the daemon's
 sandbox as a **single-file bind** (§4); gnome-keyring-daemon has no fd
 passing for the bus (it connects by path from `DBUS_SESSION_BUS_ADDRESS`,
@@ -234,10 +237,15 @@ rules are **replaced**, not added to:
 - `apse_keyringd_t → apse_keyring_t (dir/file lifecycle)` — the
   keyring store (create/read/write the keyring file, the passphrase
   file's dir).
-- `apse_keyringd_t ↔ apse_t (unix_stream_socket, dbus)` — the bus
-  socket and the sidecar's fd handoff (the `dbus-proxy` pattern,
-  decision #36's fd contract: `fd:use` + the socket's own
-  read/write, both checked against the *creator's* type).
+- `apse_keyringd_t → apse_t (fd (use))` — the sidecar's fds handed to
+  the daemon (the `dbus-proxy` pattern's `fd:use` half). **The
+  `unix_stream_socket`/`dbus` rules the draft proposed here were found
+  unnecessary at implementation** (`8b34bbf`): the daemons *own* the
+  bus socket file (they bind it), and the app connects to that file via
+  the existing socket rules — there is no daemon↔app dbus socket class
+  to grant, and the project rule is "no allow rules to types we do not
+  define" (a `dbus` class would reach base-policy types). Only the
+  `apse_t`-side transition trio + `fd:use` were added.
 - `apse_keyringd_t → apse_tmp_t` — the daemon's own `/tmp` (the
   `b17c991` type; the daemons stage temp files there).
 - `apse_keyringd_t → self` — the standard self-grant mirror (the
@@ -258,26 +266,67 @@ proc pid dirs, *if* the bus daemon genuinely needs them (verify on
 the dev VM — dbus-daemon's `--session` conf may not need it at all;
 the denials may have been the *desktop's* bus daemon, not ours).
 
-## 7. Open decisions (for review)
+## 7. Decisions (settled at implementation, 2026-12-16)
 
 1. ~~**Socket location**~~ — **decided 2026-12-16: single-file bind in
    the instance dir** (§4). gnome-keyring-daemon has no bus fd
    passing (`gkd-main.c`: path-only connection via
    `DBUS_SESSION_BUS_ADDRESS`), so a path bind is the minimal
    mechanism; the sibling-path alternative is rejected.
-2. **One domain vs. two** (§3) — proposed: one.
-3. **The bus socket's file label** — keep `user_tmp_t` (the connect
-   lands on existing rules) vs. a dedicated `apse_bussock_t` (§6).
-   Leaning keep `user_tmp_t` — fewer moving parts, and the socket is
-   created by `apse_t` in the instance dir, which is already
-   `user_tmp_t`-labeled; a dedicated type would need a filetrans on a
-   *filename* the user can rename via `--bus-socket`.
-4. **Does the daemon's sandbox need `/etc` at all** (§5) — verify on
-   the dev VM; proposed: no, bind specific files if a denial says so.
-5. **The `--bus-socket` custom-name flag** — keep working through the
-   new path scheme (the basename is the file name), or deprecate in
-   favour of the default (the `run --keyring` env hardcodes the
-   default name today — PLAN.md 6.6's known limitation).
+2. ~~**One domain vs. two**~~ — **decided: one** (`apse_keyringd_t`
+   for both children, §3; committed `8b34bbf`). The two daemons are a
+   single trust unit: the keyring daemon is reachable only via the
+   private bus, and the bus exists only to serve it.
+3. **The bus socket's file label** — **keep `user_tmp_t`** (no
+   dedicated `apse_bussock_t`). The socket is created by `apse_t` in
+   the instance dir (already `user_tmp_t`-labeled); the app's connect
+   lands on existing rules. A dedicated type would need a filetrans on
+   a *filename* the user can rename via `--bus-socket`, for no gain.
+   (The implementation binds the socket *file* single — the label
+   follows the file, whatever it is.)
+4. ~~**Does the daemon's sandbox need `/etc`**~~ — **decided: no `/etc`
+   tree.** Source-verified (§5): the keyring daemon reads zero config;
+   `dbus-daemon`'s `session.conf` include is `ignore_missing="yes"`
+   (optional). The implementation carries only a **derived
+   `/etc/machine-id`** (the `dbus-daemon` machine-id check; the same
+   per-instance derivation as the app's, decision #59). If a denial
+   ever names `/etc/dbus-1/session.conf`, bind that one file then.
+5. **The `--bus-socket` custom-name flag** — **keep working unchanged.**
+   The single-file bind binds `bus_socket_path(cfg)` (which honours the
+   custom name), so the flag works through the new path with no change;
+   the `run --keyring` env still hardcodes the default name (PLAN.md
+   6.6's known limitation, out of scope here).
+
+## 7a. Implementation notes (deviations from the draft)
+
+Three points where the implementation diverged from the draft above,
+each for a reason the draft could not have known:
+
+- **Landlock-only, no seccomp-notify supervisor** (§5's "Landlock/
+  seccomp" line). The draft assumed nono's full `apply` (notify filter
+  + supervisor). The daemons open `/proc` paths (`/proc/sys/kernel/*`,
+  `/proc/machine-id`, …) that a rootfs without a namespaced `/proc`
+  cannot resolve — and nono's notify filter traps `openat` *before* it
+  resolves the path, so an un-granted `/proc` open would deadlock
+  against a supervisor that cannot answer it (LESSONS #113's cascade).
+  The floor is therefore `policy::apply_landlock_only` (the
+  `prepare_landlock` half + the ptrace-deny filter): Landlock resolves
+  paths itself and denies everything not granted, which is exactly the
+  path-confined floor the daemons need. No supervisor thread, no fd
+  handoff.
+- **No `/proc` in the daemon rootfs** (§5's rootfs list). The draft's
+  rootfs carried `/dev/null`+`/dev/urandom` and the trees; it did not
+  mention `/proc`. With Landlock-only, `/proc` is *granted read* but
+  not mounted — the daemons' `/proc` reads are denied by Landlock (they
+  fall back: dbus skips the machine-id probe, glibc falls back to the
+  affinity mask). Mounting a namespaced `/proc` would reintroduce the
+  notify-filter deadlock surface, so it is deliberately absent.
+- **cgroup ns degrades gracefully** (§5's ns list). The run pipeline
+  hard-exits 126 on an `enter_cgroupns` failure (the dev box's
+  read-only `/sys/fs/cgroup`); the daemon sandbox logs a warning and
+  continues without it — the cgroup ns is hygiene, not isolation (the
+  plan's ns set minus net), and a hard failure would break the dev box
+  and CI for no security gain.
 
 ## 8. Test plan
 

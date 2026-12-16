@@ -1544,3 +1544,36 @@ write-up.
     the set fail on any host without the dir — which is *every*
     stock host, since nothing standard creates it.
     — *the VM test run, 2026-12-15.*
+
+114. **The keyring-daemon micro-sandbox cannot use the run
+    pipeline's seccomp-notify supervisor — it must be Landlock-only.**
+    `nono`'s `apply` installs a seccomp-notify filter that traps
+    `openat` *before* the path is resolved, and expects a supervisor to
+    answer each trapped call against the capability set. The keyring
+    daemons (`dbus-daemon`, `gnome-keyring-daemon`) open `/proc` paths
+    (`/proc/sys/kernel/*`, `/proc/machine-id`, …) that a minimal daemon
+    rootfs — which deliberately carries no `/proc` — cannot resolve. A
+    trapped `/proc` open the supervisor cannot answer deadlocks the
+    daemon (LESSONS #113's `ENOSYS` cascade, one floor up). The fix is
+    to skip the notify filter entirely and apply **only** the Landlock
+    half (`policy::apply_landlock_only`): Landlock resolves paths itself
+    and denies everything not granted, which is exactly the path-confined
+    floor a daemon needs, with no syscall mediation and no supervisor
+    thread. **The general rule:** a sandbox whose workload opens paths
+    its rootfs does not carry cannot run a path-mediating notify
+    supervisor — use Landlock-only, or carry the paths.
+    — *the keyring-sandbox implementation, 2026-12-16.*
+
+115. **A forked sandbox host that spawns the workload must own *and reap*
+    it — child handles cannot cross the fork.** The first cut of the
+    keyring daemon host tried to spawn `dbus-daemon`/`gnome-keyring-daemon`
+    and hand the `Child` handles back to the sidecar's poll loop. That is
+    impossible: the host enters a **pid namespace**, so its children live
+    in a different pid space, and a `Child` (a pid + a wait slot) is only
+    meaningful in the process that spawned it. The host must spawn the
+    daemons *itself* and run the signalfd/poll teardown loop itself (the
+    host is the daemons' parent and reaper inside the pidns); the sidecar
+    just `waitpid`s the host and forwards its exit code. The same shape
+    as the run pipeline's S-branch (which reaps A, which carries B) — one
+    fork layer per namespace boundary.
+    — *the keyring-sandbox implementation, 2026-12-16.*
