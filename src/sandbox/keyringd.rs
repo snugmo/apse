@@ -29,9 +29,12 @@
 //!   database, `XDG_RUNTIME_DIR` at a dedicated in-sandbox runtime dir
 //!   so the daemon's control directory is never the desktop's
 //!   `$XDG_RUNTIME_DIR/keyring` (the latent collision §5 names).
-//! - **The bus socket is a single-file bind** at its *identical*
-//!   absolute path (the §4 decision): `DBUS_SESSION_BUS_ADDRESS`
+//! - **The bus socket's *directory*** (`<inst>/bus`, the sidecar's
+//!   stable dir) is bound at its *identical* absolute path (the §4
+//!   decision, revised 2026-12-16): `DBUS_SESSION_BUS_ADDRESS`
 //!   resolves with zero translation — the same string the app uses.
+//!   A dir bind (not a single-file one) so dbus-daemon's
+//!   unlink+rebind socket churn survives a daemon restart.
 //! - **No supervisor, Landlock-only.** The app's pipeline runs a
 //!   seccomp-notify supervisor because its `openat`s must be mediated by
 //!   path. The daemons, by contrast, open `/proc` paths (dbus reads
@@ -120,6 +123,13 @@ pub(crate) fn run(cfg: &Config, passphrase: &str) -> Result<i32> {
 struct DaemonHost {
     cfg: Config,
     bus_socket: String,
+    /// The bus socket's **host directory** (`<instance dir>/bus`,
+    /// created by the sidecar's `provision`): the bind source, and the
+    /// path the socket is removed from on teardown. A *directory* bind,
+    /// not a single-file one — dbus-daemon unlinks + rebinds the socket,
+    /// so a file-bound inode would die on a daemon restart (§4, revised
+    /// 2026-12-16).
+    bus_socket_dir: String,
     keyring_dir: String,
     scratch: PathBuf,
     hostname: String,
@@ -136,6 +146,10 @@ impl DaemonHost {
     /// for the same reason).
     fn new(cfg: &Config) -> Result<Self> {
         let bus_socket = apse::keyring::bus_socket_path(cfg);
+        // The bus socket's host dir: `<instance dir>/bus`, created
+        // owner-only by the sidecar's `provision` — a stable dir that
+        // outlives daemon restarts (the bind source; §4, revised).
+        let bus_socket_dir = apse::keyring::bus_socket_dir(cfg);
         let keyring_dir = keyring_file(cfg)?;
         let scratch = PathBuf::from(format!(
             "/var/tmp/.apse/keyringd-{}-{}",
@@ -146,6 +160,7 @@ impl DaemonHost {
         Ok(Self {
             cfg: cfg.clone(),
             bus_socket,
+            bus_socket_dir,
             keyring_dir,
             scratch,
             hostname,
@@ -165,6 +180,11 @@ impl DaemonHost {
             .with_context(|| format!("creating the daemon scratch {}", self.scratch.display()))?;
         std::fs::set_permissions(&self.scratch, std::fs::Permissions::from_mode(0o700))
             .with_context(|| format!("setting the mode of {}", self.scratch.display()))?;
+
+        // (No per-run socket dir to create: the bind source is the
+        // sidecar's stable `<instance dir>/bus`, created in `provision`
+        // and surviving daemon restarts — the previous per-run scratch
+        // dir died with the scratch and pinned one inode.)
 
         // The namespaces, in the run pipeline's order: user first (the
         // maps grant the capability the rest needs), then mount, pid,
@@ -197,11 +217,18 @@ impl DaemonHost {
 
         // The capability set, built **post-chroot**: its grants include
         // sandbox-only paths (`/run/apse-keyringd`) that only exist
-        // now, and the bus socket / keyring dir resolve to the bound
-        // inodes at their identical paths (§4). Landlock matches
+        // now, and the bus socket dir / keyring dir resolve to the
+        // bound inodes at their identical paths (§4). Landlock matches
         // inodes, so the grant is keyed on what the daemons will open.
-        let caps = capability_set(&self.cfg, &self.bus_socket, &self.keyring_dir)
-            .context("building the keyring-daemon capability set")?;
+        // (The bus socket dir grant is the `<inst>/bus` subtree — a dir
+        // grant, covering the socket dbus-daemon creates inside it; see
+        // `capability_set`.)
+        let caps = capability_set(
+            &self.cfg,
+            &apse::keyring::sandbox_bus_socket_dir(&self.cfg),
+            &self.keyring_dir,
+        )
+        .context("building the keyring-daemon capability set")?;
 
         // The Landlock floor — **Landlock-only**, no seccomp-notify
         // filter, no supervisor (the module docs + LESSONS #113): the
@@ -293,11 +320,16 @@ impl DaemonHost {
         relabel_tmp_root(&format!("{root}/tmp"));
 
         // 6) `/run`: a fresh tmpfs holding the daemons' dedicated
-        //    runtime dir (0700). `XDG_RUNTIME_DIR` points here.
+        //    runtime dir (0700). `XDG_RUNTIME_DIR` points here (the
+        //    absolute `/run/apse-keyringd` the daemons see — but the
+        //    build runs **before** the chroot, so the dir is created
+        //    at its pre-chroot path: the absolute one would resolve
+        //    against the *host's* `/run` and fail EACCES).
         mounts::mount("none", &format!("{root}/run"), "tmpfs", 0, "mode=755")
             .context("mounting the daemon /run tmpfs")?;
-        std::fs::create_dir(DAEMON_RUNTIME_DIR).context("creating the daemon runtime dir")?;
-        std::fs::set_permissions(DAEMON_RUNTIME_DIR, std::fs::Permissions::from_mode(0o700))
+        let runtime_dir = format!("{root}{DAEMON_RUNTIME_DIR}");
+        std::fs::create_dir(&runtime_dir).context("creating the daemon runtime dir")?;
+        std::fs::set_permissions(&runtime_dir, std::fs::Permissions::from_mode(0o700))
             .context("setting the mode of the daemon runtime dir")?;
 
         // 7) `/etc/machine-id`: a **derived** per-instance id (the same
@@ -305,51 +337,73 @@ impl DaemonHost {
         //    host's file.
         write_machine_id(&format!("{root}/etc/machine-id"), &self.cfg)?;
 
-        // 8) The two host paths the daemons need, both single-file /
-        //    directory binds at their *identical* absolute paths (§4):
-        //    the bus socket file and the keyring dir. The socket file
-        //    already exists (the sidecar bound it before the fork); a
-        //    single-file bind shares the socket's dentry.
-        if let Some(parent) = Path::new(&self.bus_socket).parent() {
-            std::fs::create_dir_all(parent).with_context(|| {
+        // 8) The two host paths the daemons need, bound at their
+        //    *identical* absolute paths (§4): the bus socket's **dir**
+        //    and the keyring dir.
+        //
+        //    The bus socket is **not** single-file bound: dbus-daemon
+        //    creates the socket itself at its `--address` path (it
+        //    unlinks + rebinds, replacing the inode), so a file bound
+        //    pre-fork would never be seen by it — and the socket does
+        //    not exist at build time anyway (the sidecar only probes
+        //    for a stale one). The first cut of this step tried
+        //    exactly that and failed ENOENT on the enforcing box.
+        //
+        //    So the socket's **directory** is bound — the sidecar's
+        //    stable `<instance dir>/bus` (created by `provision`, 0700,
+        //    outside every tree the build replaces) at the identical
+        //    sandbox-side `<inst>/bus` path the app's env resolves
+        //    through (decision #28 — the same string `bus_address()`
+        //    carries in `DBUS_SESSION_BUS_ADDRESS`; zero translation).
+        //    A *directory* bind shares the dentry, so the socket's
+        //    unlink+rebind churn (a crash, a restart, dbus's stale-socket
+        //    cleanup) is invisible to both the daemon and the app's bind
+        //    — the restart-independence requirement (§4, revised
+        //    2026-12-16). The source is the socket's dir alone, **not**
+        //    the whole host instance dir: that would leak `wayland-1`,
+        //    `dconf/`, `etc/`, the pdeathsig source into the daemon's
+        //    reach (the leak §4's decision existed to avoid).
+        //
+        //    The keyring dir is bound at its identical host path (a
+        //    plain dir bind — the dir exists before the fork).
+        // The build runs **before** the chroot, so every *target* here
+        // is the pre-chroot path `{root}<sandbox path>` — the absolute
+        // sandbox paths only resolve after step 9's swap (the same
+        // bug class as the daemon runtime dir, step 6). The *sources*
+        // are host-side and need no prefix.
+        let bus_target = format!("{root}{}", apse::keyring::sandbox_bus_socket_dir(&self.cfg));
+        // Create the whole chain in one shot: `create_dir_all` walks
+        // every intermediate segment and creates the final one. (The
+        // previous loop broke one segment *before* the target, so the
+        // final dir was never created and the mount hit ENOENT — one
+        // call is the whole fix.)
+        std::fs::create_dir_all(&bus_target).with_context(|| {
+            format!("creating the bus socket dir {bus_target} in the daemon rootfs")
+        })?;
+        mounts::mount(&self.bus_socket_dir, &bus_target, "none", libc::MS_BIND, "").with_context(
+            || {
                 format!(
-                    "creating the bus socket's parent {} in the daemon rootfs",
-                    parent.display()
+                    "binding the bus socket dir {} into the daemon rootfs",
+                    self.bus_socket_dir
                 )
-            })?;
-        }
-        mounts::mount(
-            &self.bus_socket,
-            &self.bus_socket,
-            "none",
-            libc::MS_BIND,
-            "",
-        )
-        .with_context(|| {
-            format!(
-                "binding the bus socket {} into the daemon rootfs",
-                self.bus_socket
-            )
+            },
+        )?;
+        // The keyring dir: the host source is an absolute host path
+        // (already correct pre-chroot); the target is the same string
+        // prefixed with the root (it becomes the identical absolute
+        // path after the chroot).
+        let kr_target = format!("{root}{}", self.keyring_dir);
+        std::fs::create_dir_all(&kr_target).with_context(|| {
+            format!("creating the keyring dir {kr_target} in the daemon rootfs",)
         })?;
-        std::fs::create_dir_all(&self.keyring_dir).with_context(|| {
-            format!(
-                "creating the keyring dir {} in the daemon rootfs",
-                self.keyring_dir
-            )
-        })?;
-        mounts::mount(
-            &self.keyring_dir,
-            &self.keyring_dir,
-            "none",
-            libc::MS_BIND,
-            "",
-        )
-        .with_context(|| {
-            format!(
-                "binding the keyring dir {} into the daemon rootfs",
-                self.keyring_dir
-            )
-        })?;
+        mounts::mount(&self.keyring_dir, &kr_target, "none", libc::MS_BIND, "").with_context(
+            || {
+                format!(
+                    "binding the keyring dir {} into the daemon rootfs",
+                    self.keyring_dir
+                )
+            },
+        )?;
 
         // 9) The swap: the assembled root becomes the process root.
         //    Every bind source above was resolved against the host root
@@ -362,7 +416,14 @@ impl DaemonHost {
     /// Spawn the private bus (`dbus-daemon --session --nofork`, its
     /// address read from the `--print-address=1` pipe).
     fn spawn_bus(&self) -> Result<(process::Child, String)> {
-        let argv = bus_argv(&self.cfg, &self.bus_socket);
+        // The socket's path *inside the sandbox*: the daemon binds it
+        // at the identical string the app's env uses (§4). `bus_socket`
+        // is the host path (the sidecar's probe/cleanup target); the
+        // dbus child must bind the sandbox-side one — the field run's
+        // "connection is closed" was the daemon binding the host path,
+        // which does not resolve inside the rootfs.
+        let socket = apse::keyring::sandbox_bus_socket_path(&self.cfg);
+        let argv = bus_argv(&self.cfg, &socket);
         let mut cmd = process::Command::new(&argv[0]);
         cmd.args(&argv[1..])
             .stdin(process::Stdio::null())
@@ -586,8 +647,16 @@ fn bind_host_trees(root: &str) -> Result<()> {
             let first = abs.split('/').nth(1).unwrap_or_default();
             if ["usr", "bin", "lib", "lib64", "sbin", "opt"].contains(&first) {
                 // The target stays inside the new root: keep the same
-                // link (the usrmerge `bin` -> `usr/bin` look).
-                std::fs::remove_file(&tgt).ok();
+                // link (the usrmerge `bin` -> `usr/bin` look). The
+                // skeleton created these names as plain dirs, so the
+                // placeholder must be removed first (the same
+                // `clear_placeholder` step `mounts::host_trees` does
+                // for the app's rootfs).
+                match std::fs::remove_dir(&tgt) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => bail!("removing the {tgt} placeholder: {e}"),
+                }
                 std::os::unix::fs::symlink(&link_s, &tgt).with_context(|| {
                     format!("re-creating {host} as its link in the daemon rootfs")
                 })?;
@@ -671,7 +740,7 @@ fn write_machine_id(path: &str, cfg: &Config) -> Result<()> {
 /// sandbox-side absolute paths the daemons see.
 fn capability_set(
     cfg: &Config,
-    bus_socket: &str,
+    socket_dir: &str,
     keyring_dir: &str,
 ) -> Result<nono::capability::CapabilitySet> {
     use nono::capability::{AccessMode, CapabilitySet, IpcMode, SignalMode};
@@ -702,13 +771,16 @@ fn capability_set(
     caps = caps
         .allow_path(keyring_dir, AccessMode::ReadWrite)
         .with_context(|| format!("granting the keyring dir {keyring_dir:?}"))?;
-    // The bus socket path — read+write (the daemon binds/connects it).
-    // The socket is a *file* (an `AF_UNIX` socket inode), not a dir, so
-    // it gets the file grant (Landlock matches inodes; the single-file
-    // bind §4 shares the socket's inode, so this grant covers it).
+    // The socket's **directory** — read+write (dbus-daemon binds the
+    // socket there; clients connect through it). The grant is a *dir*
+    // grant, not `allow_file(socket)`: the socket does not exist when
+    // the set is built (dbus-daemon creates it — unlink+rebind,
+    // replacing any inode), and Landlock's `allow_file` would fail on
+    // the absent file. The dir bind §4 puts at the identical path
+    // makes this the dir the daemons' socket paths resolve through.
     caps = caps
-        .allow_file(bus_socket, AccessMode::ReadWrite)
-        .with_context(|| format!("granting the bus socket {bus_socket:?}"))?;
+        .allow_path(socket_dir, AccessMode::ReadWrite)
+        .with_context(|| format!("granting the socket dir {socket_dir:?}"))?;
     // The daemons' dedicated runtime dir (the control dir's home).
     // Created in the rootfs build (post-chroot), so it exists when the
     // set is built there; the guard keeps the function total (the test
@@ -738,30 +810,27 @@ mod tests {
     use super::*;
 
     /// The capability set grants the plan's §5 paths and nothing the
-    /// daemons do not need: the keyring dir, the bus socket, `/dev`,
+    /// daemons do not need: the keyring dir, the socket dir, `/dev`,
     /// `/tmp`, the runtime dir, and the read trees. (A pure function —
     /// no namespaces, no fork.)
     #[test]
     fn capability_set_covers_the_plan_grants() {
-        // `allow_path` requires the path to exist, so the two host paths
-        // the plan names get real dirs (the keyring dir) / a real socket
-        // path is not needed — the bus socket path only has to resolve,
-        // and a plain file stands in for the probe.
+        // `allow_path` requires the path to exist, so both host paths
+        // the plan names get real dirs (the socket dir and the keyring
+        // dir) — the socket itself is a *file* created by dbus-daemon
+        // after the build, so the grant is on its directory (§4).
         let dir = std::env::temp_dir().join("apse-keyringd-caps-test");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
+        let socket_dir = dir.join("sockdir");
+        std::fs::create_dir_all(&socket_dir).unwrap();
         let keyring_dir = dir.join("keyrings");
         std::fs::create_dir_all(&keyring_dir).unwrap();
-        // The bus socket is a socket inode host-side; `allow_file` only
-        // rejects directories, so a regular file stands in for the
-        // probe (the grant is on the inode, whatever its type).
-        let bus_socket = dir.join("bus-priv.sock");
-        std::fs::write(&bus_socket, b"").unwrap();
 
         let cfg = Config::new("firefox".into(), "1".into());
         let caps = capability_set(
             &cfg,
-            bus_socket.to_str().unwrap(),
+            socket_dir.to_str().unwrap(),
             keyring_dir.to_str().unwrap(),
         )
         .expect("the capability set builds");
@@ -809,30 +878,37 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The §4 single-file-bind decision: the daemon sandbox binds the
-    /// bus socket at its **identical** absolute path (the same string
-    /// the app's `DBUS_SESSION_BUS_ADDRESS` uses — zero translation),
-    /// and the keyring dir at its identical path. The rootfs build does
-    /// **not** bind the whole instance dir (the leak the keyring-store
-    /// move closed stays closed): the only runtime-dir entry is this one
-    /// file. (A pure path check — the bind mechanics need a real
-    /// namespace, covered by the integration run.)
+    /// The §4 decision (revised 2026-12-16): the daemon sandbox binds
+    /// the bus socket's **directory** (`<inst>/bus`) at its **identical**
+    /// absolute path (the same string the app's
+    /// `DBUS_SESSION_BUS_ADDRESS` resolves through — zero translation),
+    /// and the keyring dir at its identical path. The host source is the
+    /// sidecar's stable `<inst>/bus` dir — NOT the whole host instance
+    /// dir (the leak the single-file decision existed to avoid stays
+    /// closed), and NOT the per-run scratch (the dir survives daemon
+    /// restarts — the restart-independence requirement). (A pure path
+    /// check — the bind mechanics need a real namespace, covered by the
+    /// integration run.)
     #[test]
     fn bus_socket_and_keyring_dir_bind_at_identical_paths() {
         let cfg = Config::new("firefox".into(), "1".into());
-        // The bus socket path is the host instance-dir path; the app's
-        // env uses the *sandbox* path, but the §4 decision is that the
-        // daemon binds the **host** path at the identical string (the
-        // sidecar bound it there before the fork).
-        let host_socket = apse::keyring::bus_socket_path(&cfg);
+        // The app's env resolves through the sandbox `<inst>/bus` dir;
+        // that is the string the daemon binds the socket dir at
+        // (dbus-daemon creates the socket inside it — the single-file
+        // bind is gone).
+        let sandbox_dir = apse::keyring::sandbox_bus_socket_dir(&cfg);
         assert!(
-            host_socket.ends_with("apse/firefox-1/bus-priv.sock"),
-            "{host_socket}"
+            sandbox_dir.ends_with("/apse/firefox-1/bus"),
+            "{sandbox_dir}"
         );
-        // The daemon binds exactly this path (single file), not a
-        // relocated sibling and not the whole instance dir.
-        let socket = Path::new(&host_socket);
-        assert!(socket.is_file() || socket.is_symlink() || !socket.exists());
+        // The host source: the sidecar's stable dir under the host
+        // instance dir — the same `bus/` suffix, never the scratch.
+        let host_dir = apse::keyring::bus_socket_dir(&cfg);
+        assert!(host_dir.ends_with("/apse/firefox-1/bus"), "{host_dir}");
+        assert!(!host_dir.contains("/var/tmp/.apse"), "{host_dir}");
+        // The socket's file name is carried by the config (`--bus-socket`
+        // overrides it); the default is the module constant.
+        assert_eq!(cfg.bus_socket_name, apse::keyring::DEFAULT_BUS_SOCKET);
         // The keyring dir is the dedicated per-app tree, never the
         // per-instance runtime dir (the leak-closing boundary — the
         // instance dir holds the bus socket, the keyring store lives
