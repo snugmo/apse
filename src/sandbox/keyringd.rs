@@ -657,13 +657,15 @@ impl DaemonHost {
         caps: &nono::capability::CapabilitySet,
     ) -> Result<(DaemonChild, Option<std::fs::File>)> {
         let argv = keyring_argv(&self.cfg);
-        let (parent_stdin, child_stdin_wr) = pipe().context("creating the keyring stdin pipe")?;
-        drop(parent_stdin);
-        // The parent keeps a duplicate of the write end to feed the
-        // passphrase through; the child's own end is dup2'd onto fd 0.
-        let parent_wr = child_stdin_wr
-            .try_clone()
-            .context("cloning the keyring stdin pipe")?;
+        // The passphrase pipe, ends the right way round: the child gets
+        // the **read** end (dup2'd onto fd 0 — the daemon reads the
+        // passphrase from stdin), the parent keeps the **write** end
+        // (writes the passphrase, then drops it for the EOF). The first
+        // cut had these swapped — it handed the child the write end and
+        // dropped the read end, so the pipe had no reader at all and
+        // the passphrase write died with EPIPE before the daemon even
+        // read (the field run's "Broken pipe").
+        let (child_stdin, parent_wr) = pipe().context("creating the keyring stdin pipe")?;
         let mut env = BTreeMap::new();
         env.insert(
             "DBUS_SESSION_BUS_ADDRESS".to_string(),
@@ -683,7 +685,7 @@ impl DaemonHost {
             env: &env,
             exec_sid: "apse_keyringd_t",
             caps,
-            stdin: Some(child_stdin_wr),
+            stdin: Some(child_stdin),
             stdout_fd: Some(libc::STDERR_FILENO),
             stderr_fd: Some(libc::STDERR_FILENO),
         })
