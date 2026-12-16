@@ -245,7 +245,15 @@ it before non-trivial changes (the full write-ups live in
   tree the sandbox binds). signalfd + pidfd poll loop; `pre_exec`
   resets the signal mask and arms `PR_SET_PDEATHSIG` (LESSONS #109).
   `run --keyring` points the app's `DBUS_SESSION_BUS_ADDRESS` at the
-  instance-dir socket
+  instance-dir socket. The micro-sandbox half (`src/sandbox/keyringd.rs`,
+  docs/keyring-sandbox-plan.md): the two daemons run in a forked
+  A/B-split micro-sandbox (namespace set + whitelist rootfs +
+  Landlock-only floor); each daemon is a **manual fork whose child
+  writes its own `/proc/self/attr/exec` and applies its own floor
+  before exec** — `apse_busd_t` for `dbus-daemon`, `apse_keyringd_t`
+  for `gnome-keyring-daemon` (a socket object carries its creator's
+  label, so the app's connect is checked against the bus domain —
+  LESSONS #120); B stays un-floor'd PID 1, just the supervisor
 - `src/testutil.rs` — shared `#[cfg(test)]` helpers (env locking,
   TmpDir, the LISTEN-FD / sandbox locks)
 - `tests/proxy_integration.rs` — three-party integration tests (fake

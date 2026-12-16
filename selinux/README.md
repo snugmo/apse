@@ -206,11 +206,27 @@ table alone (the filetrans is invisible to them); without one, a
   `apse_app_t` (the full dir/file/lnk/sock/fifo lifecycle, incl.
   `lock`/`watch`), `apse_keyringd_t` (the daemons' own temp files),
   `apse_t` (the relabel), `unconfined_t` (inspection/cleanup).
+- `apse_busd_t` — the private bus daemon's domain (`dbus-daemon`,
+  docs/keyring-sandbox-plan.md §7 decision 6, 2026-12-16): **split
+  from `apse_keyringd_t`** — a socket object carries its *creator's*
+  label (not the filetrans label), so the app's `connectto` to
+  `bus-priv.sock` is checked against this domain; the bus will grow
+  portals/services, so it must not carry a `keyringd` label. An MCS
+  member (per-instance `cN`). Reached by the micro-sandbox's manual
+  fork + exec-context write: `apse_t → apse_busd_t (process
+  (transition dyntransition noatsecure rlimitinh siginh))` + the
+  `nnp_transition`/`getattr/signal/sigkill/signull` the teardown
+  needs, and `apse_busd_t → apse_t (fd (use))`. Owns the socket's bind
+  side (`apse_bussock_t` sock_file create/unlink/setattr +
+  unix_stream_socket bind/listen/accept); the **app's connect**
+  (`apse_app_t → apse_busd_t` sock_file + unix_stream_socket
+  `connectto`) is the rule that makes enforcing work. Same
+  `unconfined_r` roletype as every other apse domain (LESSONS #119's
+  trap).
 - `apse_keyringd_t` — the keyring-daemon domain (docs/keyring-sandbox-
-  plan.md §3, `8b34bbf`): **one** domain for both the private
-  `dbus-daemon` and the `gnome-keyring-daemon` (a single trust unit —
-  the keyring daemon is reachable only via the private bus, and the bus
-  exists only to serve it). It **replaces** the former
+  plan.md §3, `8b34bbf`; **split** 2026-12-16 — the bus half moved to
+  `apse_busd_t`, above): the `gnome-keyring-daemon`'s domain. It
+  **replaces** the former
   `unconfined_dbusd_t` carry-over (the project rule: no allow rules to
   types we do not define — the four `unconfined_dbusd_t` rule pairs and
   their `cil_gen_require` were removed). An MCS member (per-instance
@@ -228,7 +244,9 @@ table alone (the filetrans is invisible to them); without one, a
   the daemon and the app were found **unnecessary** at implementation:
   the daemons *own* the bus socket file and the app connects to it via
   the existing socket rules — there is no daemon↔app dbus socket class
-  to grant.
+  to grant. The keyring daemon keeps only the socket's **connect** side
+  (`apse_bussock_t` sock_file open + unix_stream_socket `connectto`);
+  the bind trio moved to `apse_busd_t` with the split.
 
 **Roles:** both `apse_t` and `apse_app_t` are associated with
 `unconfined_r` (the spawner's role, as container-selinux does with

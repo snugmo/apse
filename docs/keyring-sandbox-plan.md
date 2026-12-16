@@ -92,6 +92,16 @@ Changes:
 
 ## 3. One domain or two?
 
+> **Superseded 2026-12-16 (the `apse_busd_t` split):** the answer
+> became **two** — `apse_busd_t` for `dbus-daemon`, `apse_keyringd_t`
+> for `gnome-keyring-daemon`. The driver is the socket-object context:
+> SELinux labels a socket object with its **creator's** label (not the
+> filetrans label), so the app's `connectto` is checked against
+> `apse_keyringd_t` — and the quick fix (`allow apse_app_t
+> apse_keyringd_t connectto`) was rejected: the bus will grow
+> portals/services, so it must not carry a `keyringd` label. See §7
+> decision 6. The original argument below is kept for the record.
+
 **One (`apse_keyringd_t`)**, for both children. Reasons:
 
 - The bus daemon and the keyring daemon are a single trust unit: the
@@ -391,7 +401,42 @@ the denials may have been the *desktop's* bus daemon, not ours).
    `/etc/machine-id`** (the `dbus-daemon` machine-id check; the same
    per-instance derivation as the app's, decision #59). If a denial
    ever names `/etc/dbus-1/session.conf`, bind that one file then.
-5. **The `--bus-socket` custom-name flag** — **keep working unchanged.**
+6. ~~**One domain for both daemons**~~ — **decided 2026-12-16: split**
+   — `apse_busd_t` for `dbus-daemon`, `apse_keyringd_t` for
+   `gnome-keyring-daemon` (the §3 question, re-asked by field evidence).
+   The driver: SELinux labels a socket object with its **creator's**
+   label, not the filetrans label, so the app's `connectto` to
+   `bus-priv.sock` is checked against the creator — `apse_keyringd_t`
+   under the one-domain shape. Under enforcing the Secret Service
+   connect would be denied, and the quick fix (`allow apse_app_t
+   apse_keyringd_t connectto`) was rejected: the bus will grow
+   portals/services, so it must not carry a `keyringd` label. The
+   split shape (user-confirmed, "Option 3"): each daemon is spawned by
+   a **manual `fork()` whose child runs real code before exec** — *not*
+   a `pre_exec` closure (async-signal-safe, raw syscalls only): the
+   child writes **its own** `/proc/self/attr/exec` (`apse_busd_t` /
+   `apse_keyringd_t`) while `/proc` is still writable (the floor is
+   not applied yet), applies **its own** Landlock floor (the
+   capability set is split into bus/keyring variants), resets the
+   signal mask, dups the pipe ends onto stdio, and execs. B (pidns
+   PID 1) stays un-floor'd — just the supervisor (pidfds + `waitpid`);
+   the process tree stays flat. The option-(i) shape (floor after
+   both spawns) was rejected for the un-floor'd window; the
+   shared-pending-exec-SID shape (B writes the context once, children
+   inherit it via their cred copies) cannot give the two daemons
+   different domains. The bus is **no-activation by default** — that
+   is a conf-level choice (the minimal `BUS_CONF`, commit `fd29838`),
+   not architectural; reversible by adding `<servicedir>` back.
+   CIL: `(type apse_busd_t)` + the **mandatory** `(roletype
+   unconfined_r apse_busd_t)` (the EINVAL trap, LESSONS #119),
+   `mcs_constrained_type` member, the `apse_t → apse_busd_t`
+   transition trio + `fd:use` mirror, the filetrans re-keyed to
+   `apse_busd_t` (the creator), the bind trio moved to `apse_busd_t`
+   (the keyring daemon keeps only the connect side), and the app's
+   connect rules landing on `apse_busd_t` (sock_file +
+   unix_stream_socket `connectto`) — the rule that makes enforcing
+   work. All grants on module types (the no-foreign-types rule).
+7. **The `--bus-socket` custom-name flag** — **keep working unchanged.**
    The socket is created inside the bound dir under the name the config
    carries (which honours the custom name), so the flag works through
    the new path with no change; the `run --keyring` env now goes through
@@ -416,13 +461,16 @@ each for a reason the draft could not have known:
   paths itself and denies everything not granted, which is exactly the
   path-confined floor the daemons need. No supervisor thread, no fd
   handoff.
-- **No `/proc` in the daemon rootfs** (§5's rootfs list). The draft's
-  rootfs carried `/dev/null`+`/dev/urandom` and the trees; it did not
-  mention `/proc`. With Landlock-only, `/proc` is *granted read* but
-  not mounted — the daemons' `/proc` reads are denied by Landlock (they
-  fall back: dbus skips the machine-id probe, glibc falls back to the
-  affinity mask). Mounting a namespaced `/proc` would reintroduce the
-  notify-filter deadlock surface, so it is deliberately absent.
+- ~~**No `/proc` in the daemon rootfs**~~ — **superseded 2026-12-16**
+  (commit `065a712`): the daemon rootfs **does** carry a namespaced
+  `/proc`, mounted by B after the chroot at the absolute `/proc` (the
+  rootless-container pattern — the member of the new pid ns mounts its
+  own view; the pre-chroot subdir mount EPERM'd). Two drivers: the
+  exec-context write needs `/proc/self/attr/*` to exist (the silent
+  no-op that left the daemons `apse_t`), and dbus reads
+  `/proc/sys/kernel/*`. The Landlock-only floor stays — the deadlock
+  argument was about the *notify* filter, which is still not installed;
+  a plain procfs mount adds no notify surface.
 - **cgroup ns degrades gracefully** (§5's ns list). The run pipeline
   hard-exits 126 on an `enter_cgroupns` failure (the dev box's
   read-only `/sys/fs/cgroup`); the daemon sandbox logs a warning and

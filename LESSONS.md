@@ -1647,3 +1647,26 @@ write-up.
     the string may carry — the check is in `policydb_context_isvalid`,
     upstream of any policy decision, so permissive never sees it.
     — *the keyring-sandbox field runs, 2026-12-16.*
+
+120. **A socket object carries its creator's label, not the
+    filetrans label — so the app's `connectto` is checked against the
+    *creator domain*.** The keyring sandbox's one-domain shape
+    (`apse_keyringd_t` for both children) meant the app's connect to
+    `bus-priv.sock` was checked against `apse_keyringd_t`; under
+    enforcing it would be denied, and the tempting quick fix
+    (`allow apse_app_t apse_keyringd_t connectto`) hands the *app* a
+    rule against the sensitive daemon — and the bus will grow
+    portals/services, so the socket must not carry a `keyringd` label
+    at all. Fix: a separate `apse_busd_t` domain for `dbus-daemon`
+    (the creator), the app's connect rules landing on it, and each
+    daemon forked by hand with **its own** `/proc/self/attr/exec` write
+    + **its own** Landlock floor in the forked child (real code before
+    the exec — *not* a `pre_exec` closure, which is async-signal-safe
+    only) — a shared pending exec SID cannot give two children
+    different domains. The `unconfined_r` roletype is mandatory on the
+    new type (LESSONS #119's trap again). **The general rule:** when a
+    socket's *consumer* needs an allow, ask whose label the socket
+    object carries — the creator's — and make the creator's domain the
+    right one for the consumer, instead of granting the consumer
+    against whatever domain happens to create it.
+    — *the keyring-sandbox field runs, 2026-12-16.*
