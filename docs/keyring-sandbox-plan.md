@@ -1,9 +1,11 @@
 # Keyring sandboxing — plan (implemented, 2026-12-16)
 
 Status: **implemented** (`src/sandbox/keyringd.rs`, commit `46fe03f`;
-the SELinux closure `apse_keyringd_t` in `8b34bbf`). Pending: the
-enforcing-box field verification (`semodule -i` + the zero-AVC run —
-see §8's confined-mode line). Decision recorded 2026-12-16:
+the SELinux closure `apse_keyringd_t` in `8b34bbf`). The module
+**installs on the enforcing box** (`semodule -i` succeeded 2026-12-16,
+after the `machine_id_etc_t` → `machineid_t` repoint `dab72d2`).
+Pending: the zero-AVC *run* (a live `apse run --keyring` under
+enforcing — see §8's confined-mode line). Decision recorded 2026-12-16:
 the bus socket **stays in the instance dir** and reaches the daemon's
 sandbox as a **single-file bind** (§4); gnome-keyring-daemon has no fd
 passing for the bus (it connects by path from `DBUS_SESSION_BUS_ADDRESS`,
