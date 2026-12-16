@@ -5,10 +5,22 @@ the SELinux closure `apse_keyringd_t` in `8b34bbf`). The module
 **installs on the enforcing box** (`semodule -i` succeeded 2026-12-16,
 after the `machine_id_etc_t` → `machineid_t` repoint `dab72d2`).
 Pending: the zero-AVC *run* (a live `apse run --keyring` under
-enforcing — see §8's confined-mode line). Decision recorded 2026-12-16:
-the bus socket **stays in the instance dir** and reaches the daemon's
-sandbox as a **single-file bind** (§4); gnome-keyring-daemon has no fd
-passing for the bus (it connects by path from `DBUS_SESSION_BUS_ADDRESS`,
+enforcing — see §8's confined-mode line). Decision recorded 2026-12-16
+(revised twice the same day): the bus socket **stays in the instance
+dir**, under a stable `<inst>/bus` subdir, and reaches both sandboxes
+as a **directory bind** of that dir (§4). The first cut's *single-file*
+bind was killed by field evidence (`dbus-daemon` **creates** the socket
+at its `--address` path — unlink + rebind, replacing the inode — so a
+file bound pre-fork is never seen by it and cannot be bound at all;
+ENOENT on the enforcing box); the second cut's per-run scratch dir as
+the bind source was killed by the restart-independence requirement (the
+daemon and the app restart independently; a source that dies with the
+daemon pins one inode — LESSONS #118). The stable shape: the sidecar's
+`provision()` creates `<inst>/bus` (0700, run-surviving); the daemon
+sandbox and the app's sandbox each bind it at the identical in-sandbox
+path; `dbus-daemon` creates the socket inside it, and the churn is
+invisible to both binds. gnome-keyring-daemon has no fd passing for
+the bus (it connects by path from `DBUS_SESSION_BUS_ADDRESS`,
 confirmed in `gkd-main.c` — no listen-fd, no socket activation; stdin
 carries only the passphrase), so a path bind is the minimal mechanism.
 Supersedes the "follow-up idea" note under PLAN.md 6.6 (the micro-sandbox
@@ -48,7 +60,8 @@ Stays (all field-verified on the dev VM, 2026-12-14):
   backstop.
 - The per-instance private bus socket in the instance runtime dir
   (`bus-priv.sock`, 0600), the app's `DBUS_SESSION_BUS_ADDRESS`
-  redirect, the `run --keyring` env wiring.
+  redirect, the `run --keyring` env wiring — all now under the
+  instance dir's stable `bus/` subdir (§4, revised 2026-12-16).
 - The keyring store at `$XDG_DATA_HOME/apse-keyring/<app>/` and its
   new `apse_keyring_t` label (committed `b17c991`): filetrans +
   sidecar relabel walk + filecon. **No `apse_app_t` rule** — that
@@ -75,7 +88,7 @@ Changes:
   and their libs, `/dev/null`, `/dev/urandom`, a fresh `/tmp`), a
   fresh pid ns, and — the crux — **no network ns of their own is
   needed** (they talk to the app over the bus socket, which is bound
-  into the rootfs as a single file — §4's decision).
+  into the rootfs as its directory's bind — §4's decision).
 
 ## 3. One domain or two?
 
@@ -108,20 +121,57 @@ reachable — and the instance dir is the app's in-sandbox
 the bus socket there and then sandboxing the daemon re-opens the leak
 the keyring-store move (`29aecca`) closed.
 
-**Decision (2026-12-16): single-file bind — the bus socket stays in
-the instance dir** at `$XDG_RUNTIME_DIR/apse/<app>-<inst>/bus-priv.sock`
-and reaches the daemon's sandbox as a bind of **just the socket file**,
-not the directory.
+**Decision (2026-12-16, revised twice same day after field evidence
+and the restart-independence requirement): directory bind — the bus
+socket stays in the instance dir** at
+`$XDG_RUNTIME_DIR/apse/<app>-<inst>/bus/bus-priv.sock` and reaches
+both sandboxes as a bind of the socket's **stable directory** —
+`<instance dir>/bus`, created owner-only by the sidecar's
+`provision()` and surviving every run — *not* the host instance dir
+(see the leak note below), *not* a per-run scratch dir (see the
+restart note below). The daemon sandbox and the app's sandbox each
+bind it at the identical in-sandbox path `<inst>/bus` the app's env
+resolves through.
 
-Why this, and why it is safe:
+The first cut of this decision was a **single-file bind** of the socket
+itself; the second was a **per-run scratch dir** as the bind source.
+Field evidence killed both (enforcing box, 2026-12-16):
+
+1. *Single-file:* `dbus-daemon` **creates** the socket at its
+   `--address` path — it unlinks and rebinds, replacing the inode. The
+   socket file does not exist when the rootfs build runs (the sidecar's
+   `prepare_bind_path` only probes for a *stale* socket, it never
+   binds), so the build failed ENOENT; and even a pre-bound file would
+   point at a dead dentry the moment the daemon replaced it.
+2. *Per-run scratch dir:* the bind source died with the daemon's
+   scratch (wiped on exit), and — the requirement that forced this
+   revision — **the keyring daemon and the app restart independently**:
+   a daemon crash/restart must NOT require an app restart. A bind
+   source that does not outlive every restart pins one inode and
+   invalidates the other side's view. LESSONS #118.
+
+Why the directory bind, and why it is safe:
 
 - **The daemon connects by path, full stop.** `gnome-keyring-daemon`
   resolves its bus from `DBUS_SESSION_BUS_ADDRESS` via GLib
   `g_bus_get_sync` (`gkd-main.c`); there is no fd-passing/listen-fd
   option, so "give the sandbox the socket" can only ever mean "make
-  the path resolve inside the sandbox". A single-file bind of the
-  socket at the same path is therefore the *minimal* mechanism — no
-  path relocation, no env divergence.
+  the path resolve inside the sandbox". Binding the socket's
+  *directory* at the same path is therefore the *minimal* mechanism
+  that actually works — no path relocation, no env divergence.
+- **The instance dir itself is NOT the bind source.** Binding the host
+  instance dir wholesale would leak `wayland-1`, `dconf/`, `etc/` and
+  the pdeathsig source into the daemon's reach — exactly the leak the
+  single-file decision existed to avoid. Instead the bind source is
+  the socket's own subdir `<instance dir>/bus` — a stable dir the
+  sidecar's `provision()` creates owner-only (0700) and never removes,
+  carrying nothing but the socket's namespace. A *directory* bind
+  shares the dentry, so dbus-daemon's unlink+rebind churn (crash →
+  restart → stale-socket cleanup) is invisible to both sides: that is
+  what makes the daemon restartable without an app restart. The
+  stale-socket liveness probe (`prepare_bind_path`, decision #40)
+  still runs on the socket path host-side first, so a live socket is
+  refused before the fork.
 - **The app never gets this reach for free.** The app's sandbox binds
   the instance dir *from the host side of the rootfs build*, and the
   app's nono/landlock grants cover the instance dir — but the daemon's
@@ -138,16 +188,29 @@ Why this, and why it is safe:
 
 Mechanics:
 
-- The daemon's rootfs build binds `bus-priv.sock` (single file) at
-  the identical absolute path it carries host-side, so the
-  `DBUS_SESSION_BUS_ADDRESS` the daemon is given resolves with **zero
-  translation** — same string the app uses.
-- The socket file's label is whatever the instance dir's filecon
-  already gives it (the §7 decision-3 question — `user_tmp_t` vs a
-  dedicated `apse_bussock_t` — is unaffected by this choice).
-- `run --keyring`'s env wiring and `keyring.rs`'s `bus_socket_path`
-  **do not change** (the whole point: no relocation).
-- The `--bus-socket` custom-name flag keeps working unchanged.
+- The daemon's rootfs build binds `<instance dir>/bus` (the sidecar's
+  stable dir) over the identical sandbox-side path
+  `<inst>/bus` — decision #28's standard string; the daemon's
+  `DBUS_SESSION_BUS_ADDRESS` points at
+  `<inst>/bus/bus-priv.sock` inside it, zero translation.
+  `dbus-daemon` creates the socket inside the bound dir; the unlink +
+  rebind replaces nothing pre-bound (there is nothing to replace).
+- The app's side mirrors it: `rebuild_run` binds the **same host
+  `<inst>/bus` dir** (through the step-1 carry — the host path would
+  resolve to the fresh `/run` tmpfs's empty stand-in after the tmpfs
+  mount) over the sandbox's `<inst>/bus`, and
+  `DBUS_SESSION_BUS_ADDRESS` goes through `apse::keyring::bus_address`
+  (the `bus/` subdir, no longer the instance-dir root + hardcoded
+  default name). Landlock: the instance-dir subtree grant in
+  `policy.rs` already covers the nested `bus/` — Landlock matches the
+  inode chain of the resolved path, no new grant.
+- The socket file's label is whatever the bind dir's label gives it
+  when dbus-daemon creates it (the §7 decision-3 question — the field
+  answer is pending the confined run).
+- The `--bus-socket` custom-name flag keeps working unchanged (the
+  socket is created *inside* the bound dir under whatever name the
+  config carries; the env wiring honours it too — the previous
+  hardcoded-default-name limitation is gone).
 
 Alternative considered and rejected: the **sibling path**
 (`$XDG_RUNTIME_DIR/apse/bus-<app>-<inst>.sock`, the 6.5.9 arm-socket
@@ -174,7 +237,7 @@ Reuse the existing sandbox machinery rather than a new one:
   the same `host_trees` machinery), `/dev/null` + `/dev/urandom`
   (the `DEV_NODES` subset), a fresh `/tmp` (`apse_tmp_t` — already
   labeled, `b17c991`), and the two host paths the daemons need: the
-  bus socket **file** (single-file bind, §4) and the keyring dir.
+  bus socket's **directory** (dir bind, §4) and the keyring dir.
 - **No `/etc` tree bind** — source-verified 2026-12-16: the
   keyring daemon reads **zero configuration files** (no `/etc`, no
   gsettings/dconf, no p11-kit module configs — it has its own
@@ -270,22 +333,37 @@ the denials may have been the *desktop's* bus daemon, not ours).
 
 ## 7. Decisions (settled at implementation, 2026-12-16)
 
-1. ~~**Socket location**~~ — **decided 2026-12-16: single-file bind in
-   the instance dir** (§4). gnome-keyring-daemon has no bus fd
-   passing (`gkd-main.c`: path-only connection via
-   `DBUS_SESSION_BUS_ADDRESS`), so a path bind is the minimal
-   mechanism; the sibling-path alternative is rejected.
+1. ~~**Socket location**~~ — **decided 2026-12-16: directory bind in
+   the instance dir** (§4, revised twice same day — the single-file
+   bind was killed by field evidence: dbus-daemon creates the socket,
+   so a file cannot be pre-bound; the per-run scratch dir as the bind
+   source was killed by the restart-independence requirement: the
+   daemon and the app restart independently, and a source that dies
+   with the daemon pins one inode — LESSONS #118. The stable shape:
+   the sidecar's `<inst>/bus` dir, bound by both sides at the identical
+   path). gnome-keyring-daemon has no bus fd passing (`gkd-main.c`:
+   path-only connection via `DBUS_SESSION_BUS_ADDRESS`), so a path
+   bind is the minimal mechanism; the sibling-path alternative is
+   rejected.
 2. ~~**One domain vs. two**~~ — **decided: one** (`apse_keyringd_t`
    for both children, §3; committed `8b34bbf`). The two daemons are a
    single trust unit: the keyring daemon is reachable only via the
    private bus, and the bus exists only to serve it.
-3. **The bus socket's file label** — **keep `user_tmp_t`** (no
-   dedicated `apse_bussock_t`). The socket is created by `apse_t` in
-   the instance dir (already `user_tmp_t`-labeled); the app's connect
-   lands on existing rules. A dedicated type would need a filetrans on
-   a *filename* the user can rename via `--bus-socket`, for no gain.
-   (The implementation binds the socket *file* single — the label
-   follows the file, whatever it is.)
+3. ~~**The bus socket's file label**~~ — **decided 2026-12-16: a
+   dedicated `apse_bussock_t`** (revised from the draft's "keep
+   `user_tmp_t`"). Field evidence: the socket is created by
+   `apse_keyringd_t` *inside* the daemon rootfs, not by `apse_t` in
+   the instance dir — the old `user_tmp_t` assumption was gone, and
+   the no-foreign-types rule forbids granting `tmp_t`/`tmpfs_t`
+   socket rules without a base-type allow. The module now carries
+   `(type apse_bussock_t)` + a named filetrans
+   (`apse_keyringd_t` creating `bus-priv.sock` under the tmpfs
+   parent) + the daemon-side client rules and the app-side connect
+   rules, all on module types. The filetrans is keyed on the *name* —
+   a `--bus-socket`-renamed socket falls back to the tmpfs default
+   (debug escape hatch; the default name is what the env carries).
+   The field answer (the socket's actual label under enforcing) is
+   pending the confined run — expect `apse_bussock_t:s0:cN`.
 4. ~~**Does the daemon's sandbox need `/etc`**~~ — **decided: no `/etc`
    tree.** Source-verified (§5): the keyring daemon reads zero config;
    `dbus-daemon`'s `session.conf` include is `ignore_missing="yes"`
@@ -294,10 +372,12 @@ the denials may have been the *desktop's* bus daemon, not ours).
    per-instance derivation as the app's, decision #59). If a denial
    ever names `/etc/dbus-1/session.conf`, bind that one file then.
 5. **The `--bus-socket` custom-name flag** — **keep working unchanged.**
-   The single-file bind binds `bus_socket_path(cfg)` (which honours the
-   custom name), so the flag works through the new path with no change;
-   the `run --keyring` env still hardcodes the default name (PLAN.md
-   6.6's known limitation, out of scope here).
+   The socket is created inside the bound dir under the name the config
+   carries (which honours the custom name), so the flag works through
+   the new path with no change; the `run --keyring` env now goes through
+   `apse::keyring::bus_address` (the `bus/` subdir, the config's name)
+   instead of hardcoding the default at the instance-dir root — the
+   PLAN.md 6.6 limitation is resolved by the §4 revision.
 
 ## 7a. Implementation notes (deviations from the draft)
 
@@ -332,10 +412,12 @@ each for a reason the draft could not have known:
 
 ## 8. Test plan
 
-- **Unit:** the single-file bind (the socket file resolves inside the
-  daemon's rootfs at the identical path, the rootfs build does *not*
-  bind the whole instance dir, a stale socket at the path is not
-  probed); the `apse_keyringd_t` exec-context carry-over
+- **Unit:** the directory bind (the socket's stable `<inst>/bus` dir
+  resolves inside the daemon's rootfs at the identical path, the
+  rootfs build does *not* bind the whole instance dir — the source is
+  the sidecar's stable dir, never the scratch; a stale socket at the
+  host path is not probed); the
+  `apse_keyringd_t` exec-context carry-over
   (the `set_exec_context` target changes); the migration walk's
   no-op when already labeled.
 - **Integration (the existing `keyring` tests + new):** the sidecar
@@ -351,8 +433,8 @@ each for a reason the draft could not have known:
   keyring tree, the daemons' `/proc/<pid>/attr/current`.
 - **Regression:** the two-sibling-instance case (instance A's daemon
   cannot reach instance B's bus socket or keyring dir — the MCS `cN`
-  + the per-instance single-file binds; each daemon's rootfs carries
-  only its own socket).
+  + the per-instance directory binds; each daemon's rootfs carries
+  only its own socket's dir).
 
 ## 9. Out of scope (unchanged)
 

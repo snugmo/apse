@@ -1577,3 +1577,56 @@ write-up.
     as the run pipeline's S-branch (which reaps A, which carries B) — one
     fork layer per namespace boundary.
     — *the keyring-sandbox implementation, 2026-12-16.*
+
+116. **A Unix socket a daemon *creates* cannot be single-file bound
+    before it exists — bind its directory instead.** The keyring
+    sandbox's first rootfs build tried to bind the private bus socket
+    as a single file (the §4 decision as first written). Field run on
+    the enforcing box: ENOENT — `dbus-daemon` **creates** the socket at
+    its `--address` path (unlink + rebind, replacing the inode), and
+    the sidecar only probes for a *stale* socket, never binds one. Two
+    failure modes in one: (1) the file does not exist at build time, so
+    `mount` has nothing to bind; (2) even a pre-bound file would be
+    dead — the daemon's unlink+rebind replaces the bound dentry's
+    inode. The fix: bind the socket's **directory** at the identical
+    sandbox-side path (a dedicated per-run dir — *not* the host
+    instance dir, whose `wayland-1`/`dconf/`/`etc/` would leak into the
+    daemon's reach), and move the Landlock grant from `allow_file` on
+    the (absent) socket to `allow_path` on the dir. **The general
+    rule:** you can only bind what exists; a bind of a path a process
+    creates later must bind an ancestor that exists.
+    — *the keyring-sandbox field runs, 2026-12-16.*
+
+117. **A `setxattr security.selinux` context string must carry a valid
+    (user, role, type) triple — a missing `roletype` is EINVAL, not an
+    AVC.** The keyring daemon's `/tmp` relabel wrote
+    `unconfined_u:unconfined_r:apse_tmp_t:s0:cN` and the kernel
+    rejected it outright: `SELINUX_ERR op=setxattr invalid_context` +
+    `EINVAL` — and **permissive does not absorb it** (it is a context
+    validation, not a policy decision). Cause: `apse_tmp_t` had only
+    `(roletype object_r apse_tmp_t)`; the relabel builds its string
+    from the *current* label's user/role (post-MCS-narrowing that is
+    `unconfined_r`), and the triple `unconfined_u:unconfined_r:apse_tmp_t`
+    had no roletype mapping. `apse_t`/`apse_app_t` already carried
+    `(roletype unconfined_r …)` for exactly this reason — the same fix
+    shape as the earlier `unconfined_u:unconfined_r:apse_t` failure.
+    Fix: `(roletype unconfined_r apse_tmp_t)`. **The general rule:**
+    when relabelling by explicit context string, the type must have a
+    roletype for every role the string may carry — check both roles,
+    not just `object_r`.
+    — *the keyring-sandbox field runs, 2026-12-16.*
+
+118. **A bind of a file a daemon *recreates* must bind the directory —
+    an inode-pinned bind dies on restart.** The keyring sandbox's dir
+    bind (LESSONS #116's fix) first used a per-run scratch dir as the
+    source: it worked for one run, but the daemon and the app restart
+    *independently*, and every restart of `dbus-daemon` unlinks +
+    rebinds the socket — a file-bound inode would go stale the moment
+    the daemon crashed. The stable shape: the socket lives in a
+    sidecar-created, run-surviving `<inst>/bus` dir; the daemon and the
+    app each bind **that dir** at the identical in-sandbox path, and a
+    dir bind shares the dentry, so the socket's churn is invisible to
+    both sides. **The general rule:** before binding a file, ask who
+    creates it and whether it can be replaced in place — if yes, bind
+    the nearest ancestor dir that outlives every replacement.
+    — *the keyring-sandbox field runs, 2026-12-16.*
