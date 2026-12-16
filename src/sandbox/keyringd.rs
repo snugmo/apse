@@ -466,32 +466,8 @@ impl DaemonHost {
                     None,
                 )
                 .map_err(io::Error::other)?;
-                // Diagnostic (field 2026-12-16: the daemons came up as
-                // `apse_t`, not `apse_keyringd_t`, with no denial
-                // logged — the exec-context transition not landing):
-                // log the label before the write and the write's
-                // result, so the next run says whether the context was
-                // even attempted. `pre_exec` runs in the forked child;
-                // a `writeln!` to the inherited stderr is safe here.
-                if let Some((u, r, t, rng)) = apse::mcs::current_label() {
-                    let _ = writeln!(
-                        io::stderr(),
-                        "apse: keyringd bus pre-exec label {u}:{r}:{t}:{rng}"
-                    );
-                }
-                match apse::mcs::set_exec_context("apse_keyringd_t") {
-                    Ok(()) => {
-                        let _ = writeln!(
-                            io::stderr(),
-                            "apse: keyringd bus exec-ctx written apse_keyringd_t"
-                        );
-                    }
-                    Err(e) => {
-                        let _ = writeln!(
-                            io::stderr(),
-                            "apse: keyringd bus exec-ctx write failed: {e}"
-                        );
-                    }
+                if let Err(e) = apse::mcs::set_exec_context("apse_keyringd_t") {
+                    let _ = writeln!(io::stderr(), "apse: {e}");
                 }
                 Ok(())
             });
@@ -539,28 +515,8 @@ impl DaemonHost {
                     None,
                 )
                 .map_err(io::Error::other)?;
-                // The same diagnostic as `spawn_bus` (field 2026-12-16:
-                // the daemons came up as `apse_t`, not
-                // `apse_keyringd_t`, with no denial logged).
-                if let Some((u, r, t, rng)) = apse::mcs::current_label() {
-                    let _ = writeln!(
-                        io::stderr(),
-                        "apse: keyringd keyring pre-exec label {u}:{r}:{t}:{rng}"
-                    );
-                }
-                match apse::mcs::set_exec_context("apse_keyringd_t") {
-                    Ok(()) => {
-                        let _ = writeln!(
-                            io::stderr(),
-                            "apse: keyringd keyring exec-ctx written apse_keyringd_t"
-                        );
-                    }
-                    Err(e) => {
-                        let _ = writeln!(
-                            io::stderr(),
-                            "apse: keyringd keyring exec-ctx write failed: {e}"
-                        );
-                    }
+                if let Err(e) = apse::mcs::set_exec_context("apse_keyringd_t") {
+                    let _ = writeln!(io::stderr(), "apse: {e}");
                 }
                 Ok(())
             });
