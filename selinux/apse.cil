@@ -144,6 +144,24 @@
 ; `cN`/`cM`, on top of the private mount.
 (type apse_tmp_t)
 (roletype object_r apse_tmp_t)
+; The keyring sidecar's two daemons (the private `dbus-daemon` and
+; the `gnome-keyring-daemon`), both run inside the sidecar's
+; micro-sandbox (docs/keyring-sandbox-plan.md). One domain for both
+; children (§3 of the plan): they are a single trust unit — the
+; keyring daemon is reachable only via the private bus, and the bus
+; exists only to serve it — so splitting them buys nothing. A
+; dedicated type replaces the `unconfined_dbusd_t` exec-context
+; carry-over: the project rule is "no allow rules to types we do not
+; define", and `unconfined_dbusd_t` is a stock base-policy type, so
+; every rule the daemons needed was an allow to a non-apse type.
+; `mcs_constrained_type` member (below): the daemons run at the
+; instance's `cN`, so a compromised daemon is MCS-isolated from every
+; other instance's processes and from its own app's files. The app
+; gets **no** process rule against this type (the app must never
+; signal/ptrace the daemons) — MCS `cN` bounds it, but the module
+; rule stays absent by design.
+(type apse_keyringd_t)
+(roletype object_r apse_keyringd_t)
 (typeattributeset cil_gen_require file_type)
 (typeattributeset cil_gen_require exec_type)
 (typeattributeset cil_gen_require entry_type)
@@ -191,7 +209,6 @@
 (typeattributeset cil_gen_require dri_device_t)
 (typeattributeset cil_gen_require cgroup_t)
 (typeattributeset cil_gen_require user_tmp_t)
-(typeattributeset cil_gen_require unconfined_dbusd_t)
 (typeattributeset cil_gen_require session_dbusd_tmp_t)
 (typeattributeset cil_gen_require xserver_t)
 (typeattributeset cil_gen_require passwd_file_t)
@@ -249,7 +266,7 @@
 (typeattributeset cil_gen_require net_conf_t)
 (typeattributeset cil_gen_require hostname_etc_t)
 (typeattributeset cil_gen_require machine_id_etc_t)
-(typeattributeset mcs_constrained_type (apse_t apse_app_t apse_shim_t))
+(typeattributeset mcs_constrained_type (apse_t apse_app_t apse_shim_t apse_keyringd_t))
 ; `apse_exec_t` is a standard application executable: it carries the
 ; same attribute set the base policy gives `ssh_exec_t` /
 ; `useradd_exec_t` / `sudo_exec_t` (`seinfo -t <type> -x`). That set
@@ -979,10 +996,36 @@
 (allow apse_xsocket_t unlabeled_t (filesystem (associate)))
 (allow apse_t user_tmp_t (unix_stream_socket (accept bind connectto create getattr read write getopt setopt)))
 (allow apse_t session_dbusd_tmp_t (sock_file (getattr open read write)))
-(allow apse_t unconfined_dbusd_t (unix_stream_socket (accept connectto getattr read write getopt setopt)))
-(allow unconfined_dbusd_t apse_t (unix_stream_socket (accept getattr read write)))
-(allow apse_t unconfined_dbusd_t (dbus (send_msg acquire_svc)))
-(allow unconfined_dbusd_t apse_t (dbus (send_msg)))
+; The keyring sidecar's micro-sandbox (docs/keyring-sandbox-plan.md):
+; the sidecar (apse_t) execs the two daemons into apse_keyringd_t.
+; The dbus class rules are gone with the type — the daemons talk to
+; the app over the *private bus socket* (a file the app connects to),
+; never over a `dbus` socket class with the app's domain, so no
+; `dbus`/`unix_stream_socket` rule between apse_keyringd_t and
+; apse_t/apse_app_t is needed. The app reaches the Secret Service by
+; connecting to the bus socket (the existing apse_t/apse_app_t socket
+; rules); the daemons own that socket.
+(allow apse_t apse_keyringd_t (process (transition noatsecure rlimitinh siginh)))
+(allow apse_t apse_keyringd_t (process (getattr signal sigkill signull)))
+(allow apse_keyringd_t apse_t (fd (use)))
+; The keyring daemons' object grants (docs/keyring-sandbox-plan.md
+; §6). The keyring store (`apse_keyring_t`, per-app, single-level
+; `s0`): the daemon writes the keyring file, the sidecar created the
+; tree. The app gets **no** rule against `apse_keyring_t` — the
+; "use but cannot extract" boundary stays MAC-enforced. The daemons'
+; own `/tmp` (`apse_tmp_t`, per-instance `cN`) and the device nodes
+; they need. The self-grant mirrors `apse_app_t`'s, minus the
+; app-specific classes.
+(allow apse_keyringd_t apse_keyring_t (dir (create getattr open read search write add_name remove_name)))
+(allow apse_keyringd_t apse_keyring_t (file (create getattr open read write unlink)))
+(allow apse_keyringd_t apse_keyring_t (lnk_file (getattr read)))
+(allow apse_keyringd_t apse_tmp_t (dir (create getattr open read search write add_name remove_name)))
+(allow apse_keyringd_t apse_tmp_t (file (create getattr open read write unlink)))
+(allow apse_keyringd_t null_device_t (chr_file (open read write getattr ioctl)))
+(allow apse_keyringd_t urandom_device_t (chr_file (open read write getattr)))
+(allow apse_keyringd_t random_device_t (chr_file (getattr)))
+(allow apse_keyringd_t apse_keyringd_t (process (fork getattr signal sigkill signull sigstop getsched setsched getrlimit setpgid setexec setfscreate setkeycreate setsockcreate noatsecure rlimitinh siginh sigchld)))
+(allow apse_keyringd_t null_device_t (fifo_file (open read write getattr)))
 (allow apse_t null_device_t (chr_file (open read write getattr ioctl)))
 (allow apse_t urandom_device_t (chr_file (open read write getattr)))
 (allow apse_t random_device_t (chr_file (getattr)))
@@ -1249,10 +1292,12 @@
 (allow unconfined_t apse_tmp_t (lnk_file (getattr unlink)))
 (allow unconfined_t apse_tmp_t (sock_file (unlink)))
 (allow apse_app_t session_dbusd_tmp_t (sock_file (getattr open read write)))
-(allow apse_app_t unconfined_dbusd_t (unix_stream_socket (accept connectto getattr read write getopt setopt)))
-(allow unconfined_dbusd_t apse_app_t (unix_stream_socket (accept getattr read write)))
-(allow apse_app_t unconfined_dbusd_t (dbus (send_msg)))
-(allow unconfined_dbusd_t apse_app_t (dbus (send_msg)))
+; (The former `apse_app_t ↔ unconfined_dbusd_t` dbus/socket pairs are
+; gone with the type. The app never gets a process rule against
+; `apse_keyringd_t` — MCS `cN` bounds the daemons, but the module rule
+; stays absent by design; the app reaches the Secret Service by
+; connecting to the private bus socket, not by talking to the daemons'
+; domain.)
 (allow apse_app_t unconfined_t (dbus (send_msg)))
 (allow apse_app_t node_t (node (recvfrom sendto tcp_recv tcp_send udp_recv udp_send)))
 ; the implicit local-addr bind during connect(2) triggers a

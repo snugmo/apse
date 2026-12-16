@@ -164,7 +164,7 @@ pub fn bus_address(cfg: &Config) -> String {
 /// would defeat the "uses the keyring but cannot extract it"
 /// boundary. This tree is bound and granted nowhere; per-app, not
 /// per-instance.
-fn keyring_root(cfg: &Config) -> Result<String> {
+pub fn keyring_root(cfg: &Config) -> Result<String> {
     match &cfg.state_dir {
         Some(d) => Ok(d.clone()),
         None => {
@@ -364,7 +364,7 @@ pub fn ensure_default_passphrase(cfg: &Config) -> Result<()> {
 /// Resolve the passphrase source to the actual bytes. The passphrase
 /// is read **here, host-side** — it is written to the keyring
 /// daemon's stdin and never enters the sandbox.
-fn read_passphrase(cfg: &Config) -> Result<String> {
+pub fn read_passphrase(cfg: &Config) -> Result<String> {
     match &cfg.passphrase {
         PassphraseSource::DesktopKeyring {
             service,
@@ -421,7 +421,7 @@ fn read_passphrase(cfg: &Config) -> Result<String> {
 /// (fd 1) so the sidecar can read it; `--nofork` keeps it as our child
 /// (the sidecar tracks it by pidfd — a daemonising `--fork` would exit
 /// 0 instantly and fire the pidfd before the loop can supervise it).
-fn bus_argv(cfg: &Config, socket: &str) -> Vec<String> {
+pub fn bus_argv(cfg: &Config, socket: &str) -> Vec<String> {
     vec![
         cfg.bus_bin.clone(),
         "--session".into(),
@@ -463,7 +463,7 @@ fn bus_argv(cfg: &Config, socket: &str) -> Vec<String> {
 /// there is none — and pointing that variable at the desktop's would
 /// make the daemon *adopt the desktop's session*, the one thing this
 /// sidecar must never do.
-fn keyring_argv(cfg: &Config) -> Vec<String> {
+pub fn keyring_argv(cfg: &Config) -> Vec<String> {
     vec![
         cfg.keyring_bin.clone(),
         "--components=secrets".into(),
@@ -515,10 +515,12 @@ fn spawn_bus(cfg: &Config, socket: &str) -> Result<(process::Child, String)> {
             // child's exec, so the bus socket the daemon creates in
             // the instance dir carries it. A write failure just drops
             // the range (noted on stderr; the child's stderr is
-            // inherited); the exec goes on. NOTE: the module's label
-            // for the bus daemon is still the denial-driven loop's
-            // business (PLAN.md 6.6 item 5) — no dedicated type yet.
-            if let Err(e) = crate::mcs::set_exec_context("unconfined_dbusd_t") {
+            // inherited); the exec goes on. The dedicated type
+            // (`apse_keyringd_t`, docs/keyring-sandbox-plan.md §3)
+            // replaces the former `unconfined_dbusd_t` carry-over —
+            // the project rule is "no allow rules to types we do not
+            // define".
+            if let Err(e) = crate::mcs::set_exec_context("apse_keyringd_t") {
                 let _ = writeln!(io::stderr(), "apse: {e}");
             }
             Ok(())
@@ -581,9 +583,9 @@ fn spawn_keyring(cfg: &Config, bus_address: &str, passphrase: &str) -> Result<pr
             }
             // Phase 8.2 (MCS): carry the instance's category into the
             // child's exec; a failure just drops the range (noted on
-            // stderr). The daemon's label is the denial-driven loop's
-            // business (PLAN.md 6.6 item 5).
-            if let Err(e) = crate::mcs::set_exec_context("unconfined_dbusd_t") {
+            // stderr). The dedicated type (`apse_keyringd_t`,
+            // docs/keyring-sandbox-plan.md §3).
+            if let Err(e) = crate::mcs::set_exec_context("apse_keyringd_t") {
                 let _ = writeln!(io::stderr(), "apse: {e}");
             }
             Ok(())
