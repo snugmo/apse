@@ -900,11 +900,6 @@ impl DaemonChild {
                         eprintln!("apse: keyring-daemon child: dup2 stdin failed");
                         std::process::exit(126);
                     }
-                    // The stdio dups, one `let-else`-free chain: each
-                    // source fd is the parent's pipe end (valid in the
-                    // child's fd table — the fork copied it); a failed
-                    // dup2 would leave the daemon talking to the wrong
-                    // fd, so it exits 126.
                     match spec.stdout_fd {
                         Some(fd) if libc::dup2(fd, libc::STDOUT_FILENO) < 0 => {
                             eprintln!("apse: keyring-daemon child: dup2 stdout failed");
