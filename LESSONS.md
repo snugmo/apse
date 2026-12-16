@@ -1630,3 +1630,20 @@ write-up.
     creates it and whether it can be replaced in place — if yes, bind
     the nearest ancestor dir that outlives every replacement.
     — *the keyring-sandbox field runs, 2026-12-16.*
+
+119. **The same roletype trap as #117, on the exec-context path:**
+    `/proc/self/attr/exec` builds its context string from the current
+    label's user/role (`unconfined_u:unconfined_r:apse_keyringd_t:s0:cN`),
+    and the kernel validates the `(user, role, type)` triple in
+    `security_context_to_sid` — a missing `roletype unconfined_r
+    apse_keyringd_t` is EINVAL at the write, **not an AVC**, so
+    permissive does not absorb it and the daemons stay `apse_t` with
+    no denial logged. Diagnosis marker: the s0-range retry (commit
+    `0e424c0`) also EINVAL'd, proving the failure was the triple, not
+    the category. Fix: the roletype (`43df2bb`); both daemons then
+    ran `apse_keyringd_t:s0:cN` on the next field run. **The general
+    rule:** any code path that *writes a context string* (exec,
+    create, relabel) needs the type to carry a roletype for every role
+    the string may carry — the check is in `policydb_context_isvalid`,
+    upstream of any policy decision, so permissive never sees it.
+    — *the keyring-sandbox field runs, 2026-12-16.*

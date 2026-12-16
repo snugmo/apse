@@ -367,13 +367,23 @@ the denials may have been the *desktop's* bus daemon, not ours).
    the *name* — a `--bus-socket`-renamed socket falls back to the
    parent default (debug escape hatch; the default name is what the
    env carries).
-   **Open (the domain, not the socket):** the two daemons still run
-   as `apse_t:s0:cN`, not `apse_keyringd_t`, despite the exec-context
-   write succeeding — the field run's `getcap`-on-process AVC and the
-   comparison with the app's `apse_app_t` transition (which uses the
-   identical `mcs::set_exec_context` mechanism) is the open question;
-   see the "domain transition" note below. The *socket* label is
-   settled; the *daemon domain* is not.
+   **Domain (field-verified 2026-12-16):** both daemons run as
+   `unconfined_u:unconfined_r:apse_keyringd_t:s0:cN` — the dedicated
+   domain, at the instance's MCS category. The path that got there:
+   the exec-context write (`/proc/self/attr/exec`) died with `EINVAL`
+   — *not* an AVC, so permissive did not absorb it — because the
+   context string `unconfined_u:unconfined_r:apse_keyringd_t:s0:cN`
+   has no `(user, role, type)` roletype mapping; the kernel validates
+   the triple in `security_context_to_sid` (`string_to_context_struct`
+   → `policydb_context_isvalid`) and rejects it outright. The fix was
+   the missing `(roletype unconfined_r apse_keyringd_t)` in
+   `selinux/apse.cil` — the same trap already documented for
+   `apse_tmp_t`; `apse_t`/`apse_app_t` carry the roletype too, which
+   is why their transitions always landed (commit `43df2bb`, LESSONS
+   #119). With the roletype in place the write succeeds on the first
+   try and the exec-context path pins the type + range directly (no
+   typetransition lookup). The *socket* label and the *daemon domain*
+   are both settled.
 4. ~~**Does the daemon's sandbox need `/etc`**~~ — **decided: no `/etc`
    tree.** Source-verified (§5): the keyring daemon reads zero config;
    `dbus-daemon`'s `session.conf` include is `ignore_missing="yes"`

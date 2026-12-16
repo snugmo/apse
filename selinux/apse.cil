@@ -212,11 +212,7 @@
 ; back to the parent default; the flag is a debug escape hatch and
 ; the default name is what `run --keyring`'s env hardcodes anyway.
 (typetransition apse_keyringd_t user_tmp_t sock_file "bus-priv.sock" apse_bussock_t)
-; The plain (non-micro-sandbox) sidecar path also creates the socket
-; in the same `user_tmp_t` dir, but from `apse_t` (no dedicated
-; domain there) — the same named transition so the socket carries
-; `apse_bussock_t` on both paths.
-(typetransition apse_t user_tmp_t sock_file "bus-priv.sock" apse_bussock_t)
+
 (typeattributeset cil_gen_require file_type)
 (typeattributeset cil_gen_require exec_type)
 (typeattributeset cil_gen_require entry_type)
@@ -1107,23 +1103,7 @@
 (allow apse_keyringd_t apse_bussock_t (sock_file (create getattr open read write setattr unlink)))
 (allow apse_keyringd_t apse_bussock_t (unix_stream_socket (create bind listen accept connectto getattr getopt read write setopt)))
 (allow apse_keyringd_t apse_bussock_t (fd (use)))
-; The 2026-12-16 field run showed the daemons running as `apse_t`
-; (the dedicated-domain transition not landing yet), so the same
-; bus-socket grants are repeated for `apse_t` — the domain they
-; actually run in — so the socket path works on both the permissive
-; field box (apse_t) and, once the transition lands, the dedicated
-; domain. Same module type (`apse_bussock_t`), no foreign grant.
-(allow apse_t apse_bussock_t (sock_file (create getattr open read write setattr unlink)))
-(allow apse_t apse_bussock_t (unix_stream_socket (create bind listen accept connectto getattr getopt read write setopt)))
-(allow apse_t apse_bussock_t (fd (use)))
-; The daemons' own reads/writes while in `apse_t`: the /etc identity
-; files (the minimal passwd/group the rootfs build carries) and the
-; derived machine-id are `tmpfs_t` (the fresh rootfs tmpfs), and the
-; keyring store is `apse_keyring_t`. The field AVCs showed
-; `getattr`/`create`/`setattr` on `tmpfs_t` from `apse_t` — grant
-; them so the permissive box stays clean and the enforcing box works.
-(allow apse_t tmpfs_t (sock_file (create getattr open read write setattr unlink)))
-(allow apse_t tmpfs_t (file (getattr open read)))
+
 ; The app's connect to the bus socket (the Secret Service path):
 ; the socket lives in the *daemon's* sandbox rootfs, so the app
 ; reaches it over the **host** instance-dir path — which carries the
