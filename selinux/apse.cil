@@ -185,6 +185,20 @@
 ; with EINVAL and the daemons keep `apse_t`. Same fix as the
 ; `apse_tmp_t` relabel above.
 (roletype unconfined_r apse_keyringd_t)
+; The bus daemon's own domain (`dbus-daemon` in the micro-sandbox):
+; the bus will grow portals/services, so it must NOT carry the
+; `keyringd` label — the socket object's creator context (SELinux
+; labels socket objects with the creator, not the filetrans label) is
+; what the app's `connectto` is checked against, and a `keyringd`
+; label there would force an app→keyringd connect grant the rest of
+; the policy deliberately withholds. The same `unconfined_r` roletype
+; as `apse_keyringd_t` — the mandatory EINVAL trap (LESSONS #119):
+; the child's exec-context write builds `<user>:<role>:apse_busd_t:<range>`
+; and an unmapped (user, role, type) triple is rejected with EINVAL,
+; not an AVC.
+(type apse_busd_t)
+(roletype object_r apse_busd_t)
+(roletype unconfined_r apse_busd_t)
 ; The private bus socket's own type (§7 decision 3, revised by the
 ; 2026-12-16 field run — twice): the socket lives in the sidecar's
 ; stable `<inst>/bus` dir, which is under `$XDG_RUNTIME_DIR/apse/`
@@ -206,12 +220,14 @@
 ; socket are `user_tmp_t`). The creation-time transition must key on
 ; that parent, or it never fires.
 (typeattributeset cil_gen_require user_tmp_t)
-; The named filetrans: the daemon domain creating `bus-priv.sock`
-; under a `user_tmp_t` parent. `--bus-socket` renames it, but the
-; transition is keyed on the *name* — a renamed socket would fall
-; back to the parent default; the flag is a debug escape hatch and
-; the default name is what `run --keyring`'s env hardcodes anyway.
-(typetransition apse_keyringd_t user_tmp_t sock_file "bus-priv.sock" apse_bussock_t)
+; The named filetrans: the **bus daemon** domain (`apse_busd_t` —
+; the creator of the socket, hence the context the app's connect is
+; checked against) creating `bus-priv.sock` under a `user_tmp_t`
+; parent. `--bus-socket` renames it, but the transition is keyed on
+; the *name* — a renamed socket would fall back to the parent
+; default; the flag is a debug escape hatch and the default name is
+; what `run --keyring`'s env hardcodes anyway.
+(typetransition apse_busd_t user_tmp_t sock_file "bus-priv.sock" apse_bussock_t)
 
 (typeattributeset cil_gen_require file_type)
 (typeattributeset cil_gen_require exec_type)
@@ -317,7 +333,7 @@
 (typeattributeset cil_gen_require net_conf_t)
 (typeattributeset cil_gen_require hostname_etc_t)
 (typeattributeset cil_gen_require machineid_t)
-(typeattributeset mcs_constrained_type (apse_t apse_app_t apse_shim_t apse_keyringd_t))
+(typeattributeset mcs_constrained_type (apse_t apse_app_t apse_shim_t apse_keyringd_t apse_busd_t))
 ; `apse_exec_t` is a standard application executable: it carries the
 ; same attribute set the base policy gives `ssh_exec_t` /
 ; `useradd_exec_t` / `sudo_exec_t` (`seinfo -t <type> -x`). That set
@@ -1074,6 +1090,18 @@
 (allow apse_t apse_keyringd_t (process2 (nnp_transition)))
 (allow apse_t apse_keyringd_t (process (getattr signal sigkill signull)))
 (allow apse_keyringd_t apse_t (fd (use)))
+; The bus daemon's exec + supervision, mirroring the keyring daemon's
+; trio: the micro-sandbox's B forks each daemon by hand and writes the
+; child's `/proc/self/attr/exec` (`apse_busd_t` / `apse_keyringd_t`) —
+; the `dyntransition` + `nnp_transition` pair the two transitions that
+; do land carry. The child's own exec-context write is checked against
+; `dyntransition` (the same rule the keyring daemon's comment above
+; names). B also signals the children (TERM/KILL teardown) and holds
+; an fd of each.
+(allow apse_t apse_busd_t (process (transition dyntransition noatsecure rlimitinh siginh)))
+(allow apse_t apse_busd_t (process2 (nnp_transition)))
+(allow apse_t apse_busd_t (process (getattr signal sigkill signull)))
+(allow apse_busd_t apse_t (fd (use)))
 ; The keyring daemons' object grants (docs/keyring-sandbox-plan.md
 ; §6). The keyring store (`apse_keyring_t`, per-app, single-level
 ; `s0`): the daemon writes the keyring file, the sidecar created the
@@ -1092,30 +1120,50 @@
 (allow apse_keyringd_t random_device_t (chr_file (getattr)))
 (allow apse_keyringd_t apse_keyringd_t (process (fork getattr signal sigkill signull sigstop getsched setsched getrlimit setpgid setexec setfscreate setkeycreate setsockcreate noatsecure rlimitinh siginh sigchld)))
 (allow apse_keyringd_t null_device_t (fifo_file (open read write getattr)))
-; The private bus socket (§7 decision 3, field-verified 2026-12-16):
-; the socket is born `apse_bussock_t` (the filetrans above); both
-; daemons need the full client side of it — the bus *binds* it
-; (dbus-daemon: create/unlink/setattr on the sock_file, bind on the
-; unix_stream_socket) and the keyring daemon *connects* to it
-; (connectto + the sock_file open). All rules land on module types
-; (the no-foreign-types rule); the socket's own type is the daemon
-; domain's creation, so the self-grant covers the creator side.
-(allow apse_keyringd_t apse_bussock_t (sock_file (create getattr open read write setattr unlink)))
-(allow apse_keyringd_t apse_bussock_t (unix_stream_socket (create bind listen accept connectto getattr getopt read write setopt)))
+; The private bus socket (§7 decision 3, field-verified 2026-12-16;
+; split by domain 2026-12-16 — the `apse_busd_t` landing): the socket
+; is born `apse_bussock_t` (the filetrans above, keyed on the bus
+; daemon's creation). The **bus** (`apse_busd_t`) owns the bind side —
+; create/unlink/setattr on the sock_file, bind/listen/accept on the
+; unix_stream_socket — and the **keyring** daemon (`apse_keyringd_t`)
+; only the connect side (connectto + the sock_file open). All rules
+; land on module types (the no-foreign-types rule); the socket's own
+; type is the bus daemon's creation, so the bus's self-grant covers
+; the creator side.
+(allow apse_busd_t apse_bussock_t (sock_file (create getattr open read write setattr unlink)))
+(allow apse_busd_t apse_bussock_t (unix_stream_socket (create bind listen accept getattr getopt read write setopt)))
+(allow apse_busd_t apse_bussock_t (fd (use)))
+(allow apse_keyringd_t apse_bussock_t (sock_file (getattr open read write)))
+(allow apse_keyringd_t apse_bussock_t (unix_stream_socket (connectto getattr read write getopt setopt)))
 (allow apse_keyringd_t apse_bussock_t (fd (use)))
+; The bus daemon's process self-grant (the fork/exec/signal hygiene
+; its own lifecycle needs), mirroring `apse_keyringd_t`'s.
+(allow apse_busd_t apse_busd_t (process (fork getattr signal sigkill signull sigstop getsched setsched getrlimit setpgid setexec setfscreate setkeycreate setsockcreate noatsecure rlimitinh siginh sigchld)))
+; The bus daemon's device grants (the same trio `apse_keyringd_t`
+; carries — /dev/null, /dev/urandom).
+(allow apse_busd_t null_device_t (chr_file (open read write getattr ioctl)))
+(allow apse_busd_t urandom_device_t (chr_file (open read write getattr)))
+(allow apse_busd_t random_device_t (chr_file (getattr)))
 
-; The app's connect to the bus socket (the Secret Service path):
-; the socket lives in the *daemon's* sandbox rootfs, so the app
-; reaches it over the **host** instance-dir path — which carries the
-; *host-side* socket only in the plain (non-micro-sandbox) sidecar
-; mode. In micro-sandbox mode the app's connect target is the host
-; instance dir's `bus-priv.sock`, created by the sidecar's
-; `provision` … which does NOT bind it (dbus creates it, inside the
-; daemon's rootfs). The app's path therefore resolves to nothing in
-; micro-sandbox mode — the Secret Service reach comes from the
-; daemon side; the app-side rule below covers the plain mode's
-; socket (created by `apse_t` in the instance dir, `user_tmp_t` —
-; already granted) and is a no-op for the micro-sandbox path.
+; The app's connect to the bus (the Secret Service path) — the rule
+; that makes enforcing work: the app's `connectto` to the bus socket
+; is checked against the socket **object's** context = the creator's
+; label = `apse_busd_t` (SELinux labels socket objects with the
+; creator, not the filetrans label). The connect traverses the socket
+; *file* (`/run/user/<uid>/apse/<app>-<inst>/bus/bus-priv.sock`, the
+; host instance-dir path the app's `DBUS_SESSION_BUS_ADDRESS`
+; resolves through — the dir is bound into the daemon rootfs at the
+; identical string), so both the sock_file rules and the
+; unix_stream_socket `connectto` land on `apse_busd_t` — the
+; bus daemon's domain, **not** `apse_keyringd_t` (the bus will grow
+; portals/services; it must not carry the keyringd label, and the
+; app must never gain a process rule against either daemon domain).
+(allow apse_app_t apse_busd_t (sock_file (getattr open read write)))
+(allow apse_app_t apse_busd_t (unix_stream_socket (connectto getattr read write getopt setopt)))
+; The socket file's own type rules stay for the plain (non-micro-
+; sandbox) sidecar mode, where `apse_t` creates the socket in the
+; instance dir (the `user_tmp_t` parent default — already granted) —
+; a no-op for the micro-sandbox path.
 (allow apse_app_t apse_bussock_t (sock_file (getattr open read write)))
 (allow apse_app_t apse_bussock_t (unix_stream_socket (connectto getattr read write getopt setopt)))
 (allow apse_t null_device_t (chr_file (open read write getattr ioctl)))
