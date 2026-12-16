@@ -54,12 +54,20 @@
 //!   granted, and needs no syscall mediation. The seccomp *notify*
 //!   filter is deliberately **not** installed (see [`capability_set`]).
 //!
-//! The sidecar ([`apse::keyring`]) forks a [`DaemonHost`]; the host
-//! enters the namespaces, builds the rootfs, applies the floor, and
-//! spawns the two daemons **as its own children** (it is PID 1 of the
-//! pidns), then runs the same signalfd/poll teardown the host-side
-//! sidecar ran before. The app's env and the socket path are unchanged
-//! (§4: no relocation).
+//! The sidecar ([`apse::keyring`]) forks a [`DaemonHost`] — the "A"
+//! of the app's A/B split; A enters the user/mount/pid(/cgroup)
+//! namespaces and forks the "B", which is **PID 1 of the new pidns**
+//! (the fork must come *after* the `CLONE_NEWPID` unshare: the caller
+//! stays in the old pidns, and the procfs mount's user_ns is taken from
+//! the *mounter's* active pidns — `fs/proc/root.c`'s
+//! `FS_USERNS_MOUNT_RESTRICTED` check, which is what made the pre-fork
+//! mount EPERM). B then does the ipc/uts unshares, builds the rootfs
+//! (mounting its own procfs at `/proc` after the chroot — the
+//! rootless-container pattern), writes the exec context, applies the
+//! floor, and spawns the two daemons **as its own children**, then
+//! runs the same signalfd/poll teardown the host-side sidecar ran
+//! before. The app's env and the socket path are unchanged (§4: no
+//! relocation).
 
 use std::io::{self, Write as _};
 use std::os::unix::fs::PermissionsExt as _;
@@ -83,19 +91,35 @@ use apse::keyring::{Config, bus_argv, keyring_argv, keyring_file, keyring_root};
 /// `/run` tmpfs, so it is ephemeral and instance-scoped.
 const DAEMON_RUNTIME_DIR: &str = "/run/apse-keyringd";
 
-/// Run the keyring sidecar's two daemons inside a micro-sandbox. Forks
-/// a [`DaemonHost`] (the namespaces + rootfs + floor + the two daemons
-/// all live in it) and blocks until it exits, returning its exit code.
+/// Run the keyring sidecar's two daemons inside a micro-sandbox. The
+/// app's A/B split, one fork at a time:
+///
+/// 1. the sidecar forks **A** (the [`DaemonHost`]), which enters the
+///    user/mount/pid(/cgroup) namespaces and forks **B**;
+/// 2. **B** is PID 1 of the new pidns — the fork *must* come after
+///    the `CLONE_NEWPID` unshare, because `unshare(CLONE_NEWPID)`
+///    does not move the caller: B's (and only B's) active pidns is the
+///    new one, and that is what `proc_init_fs_context` keys the mount's
+///    `user_ns` on (`fs/proc/root.c`, `FS_USERNS_MOUNT_RESTRICTED`).
+///    This is exactly why the earlier shape — the unsharing process
+///    mounting procfs itself — died with EPERM: its active pidns was
+///    still the host's, so the restricted mount demanded
+///    `CAP_SYS_ADMIN` in `init_user_ns`;
+/// 3. **B** does the ipc/uts unshares, builds the rootfs (mounting its
+///    own procfs at `/proc` after the chroot), writes the exec context,
+///    applies the Landlock floor, spawns the two daemons as its own
+///    children, and supervises them.
 ///
 /// The sidecar's own preparation (id validation, the MCS narrowing, the
 /// instance/keyring dirs, the bus socket bind, the passphrase) is done
-/// by [`apse::keyring::run`] *before* this is called; the socket file
-/// exists host-side and is single-file-bound into the sandbox (§4).
+/// by [`apse::keyring::provision`] *before* this is called; the socket
+/// file exists host-side and is dir-bound into the sandbox (§4).
 pub(crate) fn run(cfg: &Config, passphrase: &str) -> Result<i32> {
     let cfg = cfg.clone();
     let passphrase = passphrase.to_string();
+    // Fork A. A enters the namespaces and forks B; A only reaps.
     // SAFETY: fork(2) from a single-threaded point; the child only
-    // enters namespaces and never returns.
+    // enters namespaces, forks B and waits — it never returns.
     match unsafe { fork() }.context("forking the keyring-daemon host")? {
         ForkResult::Child => {
             let code = match DaemonHost::new(&cfg).and_then(|mut host| host.run(&passphrase)) {
@@ -112,6 +136,9 @@ pub(crate) fn run(cfg: &Config, passphrase: &str) -> Result<i32> {
             std::process::exit(code);
         }
         ForkResult::Parent { child } => {
+            // Reap A (the host). B is A's child and becomes an orphan
+            // only if A dies first — then the daemons go with its
+            // pidns.
             use nix::sys::wait::{WaitStatus, waitpid};
             match waitpid(Some(child), None) {
                 Ok(WaitStatus::Exited(_, code)) => Ok(code),
@@ -123,10 +150,11 @@ pub(crate) fn run(cfg: &Config, passphrase: &str) -> Result<i32> {
     }
 }
 
-/// The forked daemon host: enters the namespaces, builds the minimal
-/// rootfs, applies the Landlock floor, spawns the two daemons as its own
-/// children, and runs the teardown loop. Never returns on success — the
-/// caller [`fork`]s it and exits with its code.
+/// The forked daemon host ("A"): enters the user/mount/pid(/cgroup)
+/// namespaces, forks **B** — the new pidns's PID 1, which does the rest
+/// of the lifecycle (ipc/uts, rootfs, floor, daemons, teardown) — and
+/// reaps it. Never returns on success — the caller [`fork`]s A and
+/// exits with its code.
 struct DaemonHost {
     cfg: Config,
     bus_socket: String,
@@ -175,9 +203,14 @@ impl DaemonHost {
         })
     }
 
-    /// The full host lifecycle (runs in the forked child): scratch →
-    /// namespaces → rootfs → floor → daemons → teardown. Returns the
-    /// exit code.
+    /// The A side of the lifecycle (runs in the first forked child):
+    /// scratch → user/mount/pid(/cgroup) namespaces → **fork B** (the
+    /// new pidns's PID 1, which does the rest: ipc/uts → rootfs →
+    /// floor → daemons → teardown) → reap B. Returns B's exit code.
+    /// Mirrors the app pipeline's A (`super::mod`'s `run_sandboxed`):
+    /// A enters the namespaces and forks, B enters the remaining
+    /// namespaces and mounts — the procfs mount needs B's active pidns,
+    /// never A's.
     fn run(&mut self, passphrase: &str) -> Result<i32> {
         // The scratch dir: a per-instance dir on /var/tmp (outside the
         // trees the build replaces), 0700, removed on exit. It carries
@@ -193,9 +226,10 @@ impl DaemonHost {
         // and surviving daemon restarts — the previous per-run scratch
         // dir died with the scratch and pinned one inode.)
 
-        // The namespaces, in the run pipeline's order: user first (the
-        // maps grant the capability the rest needs), then mount, pid,
-        // cgroup (best-effort), ipc, uts.
+        // The namespaces A enters, in the run pipeline's order: user
+        // first (the maps grant the capability the rest needs), then
+        // mount, pid, cgroup (best-effort). ipc + uts are B's (after
+        // the fork below — the app's split does the same).
         userns::enter_userns(&self.creds)
             .context("entering the user namespace (keyring-daemon sandbox)")?;
         namespaces::enter_mountns().context("entering the mount namespace")?;
@@ -214,6 +248,52 @@ impl DaemonHost {
                 warn!("keyringd: cgroup namespace unavailable ({e:#}); continuing without it")
             }
         }
+        // The second fork, after the pid-ns unshare: B is PID 1 of the
+        // new pidns, and the procfs mount inside `build_rootfs` is
+        // keyed on B's active pidns (`fs/proc/root.c` — the mount's
+        // user_ns is the mounter's active pidns's user_ns; A's is still
+        // the host's, which is what EPERM'd the pre-fork mount). Same
+        // shape as the app's A/B split (`super::mod::run_sandboxed`).
+        // SAFETY: fork(2) from a single-threaded point; the child
+        // enters the remaining namespaces and never returns.
+        match unsafe { fork() }.context("forking the keyring-daemon's pid-1 child")? {
+            ForkResult::Child => {
+                let code = match self.run_child(passphrase) {
+                    Ok(code) => code,
+                    Err(e) => {
+                        eprintln!("apse: keyring-daemon sandbox: {e:#}");
+                        126
+                    }
+                };
+                std::process::exit(code);
+            }
+            ForkResult::Parent { child } => {
+                use nix::sys::wait::{WaitStatus, waitpid};
+                let code = match waitpid(Some(child), None) {
+                    Ok(WaitStatus::Exited(_, code)) => code,
+                    Ok(WaitStatus::Signaled(_, sig, _)) => 128 + sig as i32,
+                    Ok(other) => bail!("unexpected wait status for the pid-1 child: {other:?}"),
+                    Err(e) => bail!("waitpid for the pid-1 child: {e}"),
+                };
+                // The scratch teardown lives here, in A, *after* the
+                // reap: B has chrooted by then, so the host-side path
+                // `/var/tmp/.apse/…` no longer resolves in it (the
+                // old post-chroot `remove_dir_all` was a silent
+                // no-op — the scratch leaked per run). A never
+                // chroots, so the path still resolves.
+                let _ = std::fs::remove_dir_all(&self.scratch);
+                Ok(code)
+            }
+        }
+    }
+
+    /// The B side of the lifecycle: the new pidns's PID 1. Enters the
+    /// remaining namespaces (ipc, uts), builds the rootfs (mounting its
+    /// own procfs at `/proc` after the chroot — the mount is permitted
+    /// here and only here), writes the exec context, applies the
+    /// Landlock floor, spawns the two daemons as its own children, and
+    /// supervises them. Returns the exit code (or reports the error).
+    fn run_child(&mut self, passphrase: &str) -> Result<i32> {
         namespaces::enter_ipcns().context("entering the ipc namespace")?;
         namespaces::enter_utsns(&self.hostname).context("entering the uts namespace")?;
         userns::verify_locked(&self.creds)
@@ -277,10 +357,9 @@ impl DaemonHost {
         info!("keyringd: gnome-keyring-daemon spawned on the private bus");
 
         let code = self.supervise(&mut bus, &mut keyring);
-
-        // Teardown: remove the scratch (the rootfs is gone with the
-        // namespace), best-effort.
-        let _ = std::fs::remove_dir_all(&self.scratch);
+        // No scratch teardown here: B is chrooted by now, so the
+        // host-side path no longer resolves — A removes it after the
+        // reap (see `run`).
         Ok(code)
     }
 
