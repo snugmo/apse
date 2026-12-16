@@ -237,6 +237,28 @@ impl DaemonHost {
         )
         .context("building the keyring-daemon capability set")?;
 
+        // The exec context, written on **this** process *before* the
+        // Landlock floor (the app's B pattern, mod.rs:722): the forked
+        // daemon children inherit the pending `exec_sid` via their cred
+        // copy (LESSONS #42 — the child gets a *copy* at fork, and this
+        // process's cred keeps the pending SID), so each daemon's
+        // `execve` consumes it and transitions to `apse_keyringd_t`.
+        // Writing it in the children's `pre_exec` instead (the previous
+        // shape) could never work: the children are landlocked by then
+        // and `/proc` is Read-only in the floor, so the write was
+        // denied — and before the procfs mount it was ENOENT outright
+        // (the 2026-12-16 field run: `current_label()` returned `None`,
+        // `set_exec_context` returned `Ok` without writing, and the
+        // daemons kept `apse_t`). The write must happen while `/proc`
+        // is the host's (pre-chroot would be too late — the chroot is
+        // inside `build_rootfs`) and before the floor closes `/proc` to
+        // writes. `set_exec_context` reads the current label from
+        // `/proc/self/attr/current`, which the fresh procfs (step 3b)
+        // now provides post-chroot.
+        if let Err(e) = apse::mcs::set_exec_context("apse_keyringd_t") {
+            warn!("keyringd: the exec-context write failed ({e}); the daemons will keep apse_t");
+        }
+
         // The Landlock floor — **Landlock-only**, no seccomp-notify
         // filter, no supervisor (the module docs + LESSONS #113): the
         // daemons open `/proc` paths a notify supervisor could not
@@ -313,6 +335,29 @@ impl DaemonHost {
             mounts::mount(&format!("/dev/{n}"), &tgt, "none", libc::MS_BIND, "")
                 .with_context(|| format!("binding /dev/{n} into the daemon rootfs"))?;
         }
+
+        // 3b) `/proc`: a **fresh namespaced procfs** over the skeleton
+        //     dir (the rootless-container pattern, the same
+        //     `mounts::mount_namespaced` the app's B does). Without it
+        //     `/proc/self/attr/*` does not exist after the chroot —
+        //     which is exactly why the exec-context write was a silent
+        //     no-op (the 2026-12-16 field run: the read-back hit ENOENT,
+        //     `current_label()` returned `None`, `set_exec_context`
+        //     returned `Ok` without writing, and the daemons kept
+        //     `apse_t`). The daemons also open `/proc` paths (dbus reads
+        //     `/proc/sys/kernel/*`), so the mount is needed for them too.
+        //     Mounted pre-chroot at the `{root}/proc` target; the
+        //     member of the new pid ns is this process, so the view is
+        //     namespaced (the daemons are PID 1's children and see only
+        //     their own tree).
+        mounts::mount(
+            "proc",
+            &format!("{root}/proc"),
+            "proc",
+            libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
+            "",
+        )
+        .context("mounting the daemon /proc procfs")?;
 
         // 4) `/sys`: a fresh tmpfs (an empty skeleton — glibc's
         //    `/sys/devices/system/cpu` read is a *hint*; Landlock denies
@@ -453,11 +498,11 @@ impl DaemonHost {
             .env("HOME", home_dir()?)
             .env("XDG_RUNTIME_DIR", DAEMON_RUNTIME_DIR);
         // SAFETY: pre_exec runs in the forked child before exec; the
-        // closure only calls sigprocmask/setexecfilecon
-        // (async-signal-safe). The signal mask is reset so a daemon
-        // orphaned with every signal blocked could still be killed; the
-        // exec context carries the dedicated type (§3, committed
-        // 8b34bbf).
+        // closure only calls sigprocmask (async-signal-safe). The
+        // signal mask is reset so a daemon orphaned with every signal
+        // blocked could still be killed. The exec context is NOT written
+        // here — the parent set the pending `exec_sid` before the floor
+        // and this child inherited it via its cred copy (LESSONS #42).
         unsafe {
             cmd.pre_exec(|| {
                 nix::sys::signal::sigprocmask(
@@ -466,33 +511,11 @@ impl DaemonHost {
                     None,
                 )
                 .map_err(io::Error::other)?;
-                if let Err(e) = apse::mcs::set_exec_context("apse_keyringd_t") {
-                    let _ = writeln!(io::stderr(), "apse: {e}");
-                }
-                // Diagnostic (field 2026-12-16): the kernel source
-                // (`selinux_bprm_creds_for_exec`) says "no transition,
-                // no AVC, exec succeeds" happens only when `exec_sid`
-                // is zero at exec — i.e. the pending context did not
-                // survive to the execve. Read it back here, in the
-                // forked child right after the write, to tell "the
-                // write never landed" from "it landed but was
-                // consumed before the exec". A `writeln!` to the
-                // inherited stderr is safe in `pre_exec`.
-                match std::fs::read_to_string("/proc/self/attr/exec") {
-                    Ok(pending) => {
-                        let _ = writeln!(
-                            io::stderr(),
-                            "apse: keyringd bus attr/exec read-back {:?}",
-                            pending.trim_end_matches('\0')
-                        );
-                    }
-                    Err(e) => {
-                        let _ = writeln!(
-                            io::stderr(),
-                            "apse: keyringd bus attr/exec read failed: {e}"
-                        );
-                    }
-                }
+                // No exec-context write here: the parent wrote the
+                // pending `exec_sid` before the Landlock floor, and this
+                // child inherited it via its cred copy (LESSONS #42).
+                // Writing it here would be denied — `/proc` is Read-only
+                // in the floor — and was the original bug.
                 Ok(())
             });
         }
@@ -529,8 +552,8 @@ impl DaemonHost {
             .stdin(process::Stdio::piped())
             .stdout(process::Stdio::inherit())
             .stderr(process::Stdio::inherit());
-        // SAFETY: as in `spawn_bus` — the mask reset + the exec-context
-        // carry (the dedicated type, §3).
+        // SAFETY: as in `spawn_bus` — the mask reset only; the exec
+        // context is inherited from the parent's cred (LESSONS #42).
         unsafe {
             cmd.pre_exec(|| {
                 nix::sys::signal::sigprocmask(
@@ -539,9 +562,9 @@ impl DaemonHost {
                     None,
                 )
                 .map_err(io::Error::other)?;
-                if let Err(e) = apse::mcs::set_exec_context("apse_keyringd_t") {
-                    let _ = writeln!(io::stderr(), "apse: {e}");
-                }
+                // No exec-context write here: the parent wrote the
+                // pending `exec_sid` before the Landlock floor, and this
+                // child inherited it via its cred copy (LESSONS #42).
                 Ok(())
             });
         }
