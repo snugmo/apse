@@ -303,12 +303,33 @@ pub fn set_exec_context(target_type: &str) -> Result<()> {
         return Ok(()); // unconfined mode: keep the stock behavior
     }
     let ctx = format!("{user}:{role}:{target_type}:{range}");
-    write_exec_context(&ctx).map_err(|e| {
-        anyhow::anyhow!(
-            "writing /proc/self/attr/exec ({ctx}): {e} — continuing the \
-             exec without the per-instance range"
-        )
-    })
+    match write_exec_context(&ctx) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            // The 2026-12-16 field run: the keyring daemon's write died
+            // with EINVAL on `apse_keyringd_t:s0:c687`, while the
+            // self-narrowing's `apse_t:s0:c687` writes to the same file
+            // work — so the delta is the target type or the range.
+            // Retry once with the range dropped (`s0`): a success pins
+            // the type and loses only the per-instance category (the
+            // daemons run un-categorized, still confined); a failure
+            // keeps the original error, which names the context that
+            // the kernel rejected.
+            let ctx_plain = format!("{user}:{role}:{target_type}:s0");
+            if let Ok(()) = write_exec_context(&ctx_plain) {
+                log::warn!(
+                    "exec-context write rejected for {ctx} ({e}); pinned \
+                     {ctx_plain} instead — the target runs without the \
+                     per-instance category"
+                );
+                return Ok(());
+            }
+            Err(anyhow::anyhow!(
+                "writing /proc/self/attr/exec ({ctx}): {e} — continuing the \
+                 exec without the per-instance range"
+            ))
+        }
+    }
 }
 
 /// Preserve the current label (type *and* range) across a
