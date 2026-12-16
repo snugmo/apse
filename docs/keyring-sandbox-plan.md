@@ -350,20 +350,30 @@ the denials may have been the *desktop's* bus daemon, not ours).
    single trust unit: the keyring daemon is reachable only via the
    private bus, and the bus exists only to serve it.
 3. ~~**The bus socket's file label**~~ — **decided 2026-12-16: a
-   dedicated `apse_bussock_t`** (revised from the draft's "keep
-   `user_tmp_t`"). Field evidence: the socket is created by
-   `apse_keyringd_t` *inside* the daemon rootfs, not by `apse_t` in
-   the instance dir — the old `user_tmp_t` assumption was gone, and
-   the no-foreign-types rule forbids granting `tmp_t`/`tmpfs_t`
-   socket rules without a base-type allow. The module now carries
-   `(type apse_bussock_t)` + a named filetrans
-   (`apse_keyringd_t` creating `bus-priv.sock` under the tmpfs
-   parent) + the daemon-side client rules and the app-side connect
-   rules, all on module types. The filetrans is keyed on the *name* —
-   a `--bus-socket`-renamed socket falls back to the tmpfs default
-   (debug escape hatch; the default name is what the env carries).
-   The field answer (the socket's actual label under enforcing) is
-   pending the confined run — expect `apse_bussock_t:s0:cN`.
+   dedicated `apse_bussock_t`**, and **field-verified 2026-12-16**.
+   The socket's parent is the sidecar's stable `<inst>/bus` dir under
+   `$XDG_RUNTIME_DIR/apse/` — a `user_tmp_t` tree, dir-bound into the
+   daemon rootfs at the identical path (so the bind shares the dentry
+   and the socket's parent is `user_tmp_t`, *not* a fresh tmpfs as the
+   first cut assumed). The named filetrans is therefore keyed on the
+   `user_tmp_t` parent (`apse_t` and `apse_keyringd_t` both, the plain
+   sidecar path and the micro-sandbox path). **Field result:** the
+   socket is born `apse_bussock_t:s0` (target-low — the `user_tmp_t`
+   parent is `s0`, and a level is not recoverable by remove+recreate;
+   the `s0` is dominated by every `s0:cN`, so the app's `cN` connect
+   still passes the MLS constraint). The no-foreign-types rule holds:
+   every socket rule lands on `apse_bussock_t`, never `tmp_t`/
+   `tmpfs_t`/`user_tmp_t` sock_file rules. The filetrans is keyed on
+   the *name* — a `--bus-socket`-renamed socket falls back to the
+   parent default (debug escape hatch; the default name is what the
+   env carries).
+   **Open (the domain, not the socket):** the two daemons still run
+   as `apse_t:s0:cN`, not `apse_keyringd_t`, despite the exec-context
+   write succeeding — the field run's `getcap`-on-process AVC and the
+   comparison with the app's `apse_app_t` transition (which uses the
+   identical `mcs::set_exec_context` mechanism) is the open question;
+   see the "domain transition" note below. The *socket* label is
+   settled; the *daemon domain* is not.
 4. ~~**Does the daemon's sandbox need `/etc`**~~ — **decided: no `/etc`
    tree.** Source-verified (§5): the keyring daemon reads zero config;
    `dbus-daemon`'s `session.conf` include is `ignore_missing="yes"`
