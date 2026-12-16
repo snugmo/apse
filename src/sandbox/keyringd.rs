@@ -82,7 +82,9 @@ use nix::unistd::{ForkResult, fork};
 use rustix::event::{PollFd, PollFlags, poll};
 
 use super::{mounts, namespaces, policy, userns};
-use apse::keyring::{Config, bus_argv, keyring_argv, keyring_file, keyring_root};
+use apse::keyring::{
+    Config, BUS_CONF, bus_argv, bus_conf_text, keyring_argv, keyring_file, keyring_root,
+};
 
 /// The daemons' dedicated in-sandbox runtime dir. `XDG_RUNTIME_DIR` is
 /// pointed here so the keyring daemon's control directory
@@ -445,6 +447,24 @@ impl DaemonHost {
         //    host's file.
         write_machine_id(&format!("{root}/etc/machine-id"), &self.cfg)?;
 
+        // 7a) The private bus's **minimal** config ([`BUS_CONF`]). The
+        //     default session conf (`/usr/share/dbus-1/session.conf`,
+        //     read because the whole host `/usr` is bound) carries
+        //     `<standard_session_servicedirs>` + `<includedir>session.d`,
+        //     which turned the "private" bus into a full session bus
+        //     that activated desktop services inheriting `apse_keyringd_t`
+        //     (the 2026-12-16 field run's `execute_no_trans` wave). This
+        //     minimal conf — `<type>session</type>` + a single `<listen>`,
+        //     **no** `<standard_session_servicedirs>`/`<includedir>`/
+        //     `<servicedir>` — is what the bare `--config-file` (no
+        //     `--session`) points the daemon at (see [`spawn_bus`]), so
+        //     the host's session conf is never read and no desktop
+        //     service is activated. The `<listen>` is the sandbox-side
+        //     socket path the app's env resolves through.
+        let bus_socket = apse::keyring::sandbox_bus_socket_path(&self.cfg);
+        std::fs::write(format!("{root}{BUS_CONF}"), bus_conf_text(&bus_socket))
+            .with_context(|| format!("writing the private bus conf {BUS_CONF}"))?;
+
         // 7b) A minimal `/etc/passwd` + `/etc/group` for the run's own
         //     uid/gid. `dbus-daemon` does one `getpwuid_r` of the
         //     connecting process's uid on its connection path
@@ -565,6 +585,13 @@ impl DaemonHost {
         // "connection is closed" was the daemon binding the host path,
         // which does not resolve inside the rootfs.
         let socket = apse::keyring::sandbox_bus_socket_path(&self.cfg);
+        // `bus_argv` carries the bare `--config-file=[`BUS_CONF`]` (no
+        // `--session`): the minimal conf written into the rootfs, whose
+        // `<listen>` is the socket path and which has **no**
+        // `<standard_session_servicedirs>`/`<includedir>`/`<servicedir>`
+        // — so the host's session conf is never read and no desktop
+        // service is activated (the 2026-12-16 field run's
+        // `execute_no_trans` wave).
         let argv = bus_argv(&self.cfg, &socket);
         let mut cmd = process::Command::new(&argv[0]);
         cmd.args(&argv[1..])

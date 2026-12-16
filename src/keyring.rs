@@ -437,29 +437,85 @@ pub fn read_passphrase(cfg: &Config) -> Result<String> {
 /// (fd 1) so the sidecar can read it; `--nofork` keeps it as our child
 /// (the sidecar tracks it by pidfd — a daemonising `--fork` would exit
 /// 0 instantly and fire the pidfd before the loop can supervise it).
+/// The private bus's **minimal** dbus-daemon config (sandbox-side path).
+///
+/// The default session bus (`dbus-daemon --session`) reads
+/// `/usr/share/dbus-1/session.conf`, whose `<standard_session_servicedirs>`
+/// and `<includedir>session.d` make it a *full* session bus. The
+/// 2026-12-16 field run's private bus activated the at-spi bus
+/// launcher, gvfsd, and the xdg desktop/document portals — each
+/// `execve`'d with no typetransition from `apse_keyringd_t`, so it
+/// inherited the daemon's domain and grants (the `execute_no_trans`
+/// AVC wave). A private bus needs none of that: it exists only to
+/// carry `org.freedesktop.Secret.Service` between the app and
+/// `gnome-keyring-daemon`.
+///
+/// The fix is **not** `--config-file` on top of `--session` — the field
+/// binary proved that collides (`--config-file specified but configuration
+/// file /usr/share/dbus-1/session.conf already requested`): `--session`
+/// pre-registers the default conf path and `--config-file` refuses to
+/// override it. The working shape (verified against the field binary) is
+/// to **drop `--session`** and run a bare `--config-file` with a
+/// self-contained conf: `<type>session</type>` makes it a session bus
+/// (so `DBUS_SESSION_BUS_ADDRESS` clients behave normally), the `<listen>`
+/// is the socket path, and there is **no** `<standard_session_servicedirs>`,
+/// `<includedir>`, or `<servicedir>` — so no desktop service is ever
+/// activated and the host's session conf is never read.
+pub const BUS_CONF: &str = "/etc/apse-keyringd-bus.conf";
+
+/// The minimal private-bus config text (see [`BUS_CONF`]). `socket` is
+/// the sandbox-side socket path the bus listens on (the same string the
+/// app's `DBUS_SESSION_BUS_ADDRESS` resolves through).
+pub fn bus_conf_text(socket: &str) -> String {
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <!-- apse private keyring bus: minimal config, no service \
+              activation (docs/keyring-sandbox-plan.md section 5). Run \
+              via a bare config-file so the host session.conf is never \
+              read. (No double-hyphen sequences: illegal in XML \
+              comments.) -->\n\
+         <busconfig>\n\
+         \x20 <type>session</type>\n\
+         \x20 <keep_umask/>\n\
+         \x20 <listen>unix:path={socket}</listen>\n\
+         \x20 <auth>EXTERNAL</auth>\n\
+         \x20 <policy context=\"default\">\n\
+         \x20   <allow user=\"*\"/>\n\
+         \x20   <allow own=\"*\"/>\n\
+         \x20   <allow send_destination=\"*\"/>\n\
+         \x20   <allow receive_sender=\"*\"/>\n\
+         \x20 </policy>\n\
+         </busconfig>\n"
+    )
+}
+
 pub fn bus_argv(cfg: &Config, socket: &str) -> Vec<String> {
+    // The **minimal** config file path (sandbox-side). The bus is run
+    // with a bare `--config-file` — **no `--session`** — because
+    // `--session` pre-registers the host's `/usr/share/dbus-1/session.conf`
+    // and `--config-file` refuses to override it (the field binary's
+    // `--config-file specified but configuration file … already requested`).
+    // The minimal conf carries `<type>session</type>` + a single `<listen>`
+    // and **no** `<standard_session_servicedirs>`/`<includedir>`/
+    // `<servicedir>`, so the host's session conf is never read and no
+    // desktop service is activated (the 2026-12-16 field run's
+    // `execute_no_trans` wave). `socket` is the sandbox-side socket path
+    // the conf's `<listen>` and the app's `DBUS_SESSION_BUS_ADDRESS`
+    // both resolve through.
+    let _ = socket; // the listen address lives in the conf, not the CLI
     vec![
         cfg.bus_bin.clone(),
-        "--session".into(),
-        // The listen address is the `--address` option, **not**
-        // `--listen` — dbus-daemon has no `--listen` flag (it is a
-        // *config-file* directive); passing it makes the daemon print
-        // its usage and exit, which reads as "printed no address".
-        format!("--address=unix:path={socket}"),
+        format!("--config-file={BUS_CONF}"),
         "--print-address=1".into(),
         // `--nofork`, **not** `--fork`: with `--fork` the daemon
         // daemonises — the direct child prints the address and exits
         // 0, the pidfd fires instantly, and the sidecar loses the
         // daemon it is supposed to supervise. `--nofork` keeps it as
-        // our child (the session conf does not fork on its own).
+        // our child (the conf does not fork on its own).
         "--nofork".into(),
-        // The session conf's <pidfile> would write into the runtime
-        // dir; --nopidfile keeps the instance dir to just the socket.
+        // The conf's <pidfile> would write into the runtime dir;
+        // --nopidfile keeps the instance dir to just the socket.
         "--nopidfile".into(),
-        // The standard session conf is kept deliberately: its service
-        // activation and policies are what a Secret Service client
-        // expects. It is private by construction — nothing outside
-        // this bus can see it, and the socket is owner-only.
     ]
 }
 
@@ -797,11 +853,15 @@ mod tests {
     #[test]
     fn bus_paths_land_in_the_instance_dir() {
         let cfg = Config::new("firefox".into(), "1".into());
+        // The §4 dir-bind revision (revised 2026-12-16): the socket
+        // lives in the instance dir's `bus/` subdir (the stable,
+        // run-surviving dir both sandboxes bind — LESSONS #118), not
+        // at the instance-dir root.
         let host = bus_socket_path(&cfg);
-        assert!(host.ends_with("apse/firefox-1/bus-priv.sock"), "{host}");
+        assert!(host.ends_with("apse/firefox-1/bus/bus-priv.sock"), "{host}");
         let sand = sandbox_bus_socket_path(&cfg);
         assert!(
-            sand.starts_with("/run/user/") && sand.ends_with("apse/firefox-1/bus-priv.sock"),
+            sand.starts_with("/run/user/") && sand.ends_with("apse/firefox-1/bus/bus-priv.sock"),
             "{sand}"
         );
         assert_eq!(bus_address(&cfg), format!("unix:path={sand}"));
@@ -888,9 +948,17 @@ mod tests {
     #[test]
     fn bus_argv_is_a_private_session_bus() {
         let cfg = Config::new("firefox".into(), "1".into());
-        let argv = bus_argv(&cfg, "/run/user/1000/apse/firefox-1/bus-priv.sock");
+        let argv = bus_argv(&cfg, "/run/user/1000/apse/firefox-1/bus/bus-priv.sock");
         assert_eq!(argv[0], "dbus-daemon");
-        assert!(argv.contains(&"--session".to_string()));
+        // The bare `--config-file` pointing at the minimal conf — and
+        // **no `--session`**: `--session` pre-registers the host's
+        // `/usr/share/dbus-1/session.conf` and `--config-file` refuses
+        // to override it (the field binary's "already requested" error),
+        // so the session conf is read and its `<standard_session_servicedirs>`
+        // activates desktop services inheriting `apse_keyringd_t`. The
+        // minimal conf carries `<type>session</type>` itself.
+        assert!(argv.contains(&format!("--config-file={BUS_CONF}")));
+        assert!(!argv.contains(&"--session".to_string()));
         assert!(argv.contains(&"--print-address=1".to_string()));
         // `--nofork`: with `--fork` the daemon daemonises, the
         // direct child exits 0, and the pidfd fires before the loop
@@ -898,10 +966,46 @@ mod tests {
         assert!(argv.contains(&"--nofork".to_string()));
         assert!(!argv.contains(&"--fork".to_string()));
         assert!(argv.contains(&"--nopidfile".to_string()));
-        // `--address`, NOT `--listen` — dbus-daemon has no `--listen`
-        // flag (it is a config-file directive); the wrong one makes
-        // the daemon print its usage and exit.
-        assert!(argv.iter().any(|a| a.starts_with("--address=unix:path=")));
+        // The listen address is the conf's `<listen>`, not a
+        // `--address` option — there is no `--address` on the command
+        // line (and no `--listen` flag, which dbus-daemon does not have).
+        assert!(!argv.iter().any(|a| a.starts_with("--address")));
         assert!(!argv.iter().any(|a| a.starts_with("--listen")));
     }
+
+    /// The minimal conf is well-formed XML (no `--` inside the comment,
+    /// which is illegal), carries `<type>session</type>` + a `<listen>`
+    /// at the socket path, and **no** `<standard_session_servicedirs>`/
+    /// `<includedir>`/`<servicedir>` — the three that made the "private"
+    /// bus a full session bus that activated desktop services.
+    #[test]
+    fn bus_conf_is_minimal_and_service_free() {
+        let socket = "/run/user/1000/apse/firefox-1/bus/bus-priv.sock";
+        let conf = bus_conf_text(socket);
+        // Well-formedness guards: the XML declaration, a root element,
+        // and no double-hyphen sequences inside the comment (the field
+        // run's first cut had `--config-file`/`--session` in the comment
+        // and dbus-daemon rejected it as "not well-formed").
+        assert!(conf.starts_with("<?xml"), "{conf}");
+        assert!(conf.contains("<busconfig>"), "{conf}");
+        assert!(conf.contains("</busconfig>"), "{conf}");
+        // The comment *body* must not carry `--` (illegal in XML
+        // comments) — check between the delimiters, not including them.
+        if let Some(start) = conf.find("<!--") {
+            let body_start = start + 4; // skip "<!--"
+            if let Some(rel) = conf[body_start..].find("-->") {
+                let body = &conf[body_start..body_start + rel];
+                assert!(!body.contains("--"), "XML comment body carries '--': {body}");
+            }
+        }
+        // A session bus (so `DBUS_SESSION_BUS_ADDRESS` clients behave
+        // normally) listening at the socket path.
+        assert!(conf.contains("<type>session</type>"), "{conf}");
+        assert!(conf.contains(&format!("<listen>unix:path={socket}</listen>")), "{conf}");
+        // The three service-activation sources are absent.
+        assert!(!conf.contains("standard_session_servicedirs"), "{conf}");
+        assert!(!conf.contains("<includedir"), "{conf}");
+        assert!(!conf.contains("<servicedir"), "{conf}");
+    }
 }
+
