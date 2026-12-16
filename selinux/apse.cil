@@ -175,6 +175,16 @@
 ; rule stays absent by design.
 (type apse_keyringd_t)
 (roletype object_r apse_keyringd_t)
+; The `unconfined_r` roletype, as `apse_t`/`apse_app_t`/`apse_tmp_t`
+; carry it: the exec-context write (`/proc/self/attr/exec`) builds
+; `<user>:<role>:apse_keyringd_t:<range>` from the *current* label —
+; `unconfined_u:unconfined_r` for a confined run — and a context string
+; whose (user, role, type) triple has no roletype mapping is rejected by
+; the kernel outright (EINVAL, NOT an AVC — permissive does not absorb
+; it; the 2026-12-16 field run). Without this roletype the write dies
+; with EINVAL and the daemons keep `apse_t`. Same fix as the
+; `apse_tmp_t` relabel above.
+(roletype unconfined_r apse_keyringd_t)
 ; The private bus socket's own type (§7 decision 3, revised by the
 ; 2026-12-16 field run — twice): the socket lives in the sidecar's
 ; stable `<inst>/bus` dir, which is under `$XDG_RUNTIME_DIR/apse/`
