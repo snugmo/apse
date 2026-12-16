@@ -1490,7 +1490,10 @@
 ; `relabelto`/`relabelfrom` + `associate` mechanics as
 ; `apse_xsocket_t`): from the fresh tmpfs's `tmpfs_t` to
 ; `apse_tmp_t` at the instance's category.
-(allow apse_t apse_tmp_t (dir (relabelto relabelfrom setattr)))
+; `getattr`/`search`: the migration walk stats the `/tmp` mount root
+; (and traverses to it) before the relabel — the 2026-12-16 field dump
+; denied the `getattr` on `apse_tmp_t` dir.
+(allow apse_t apse_tmp_t (dir (getattr search relabelfrom relabelto setattr)))
 (allow apse_t tmpfs_t (dir (relabelfrom)))
 (allow apse_t tmpfs_t (file (relabelfrom)))
 (allow apse_tmp_t tmpfs_t (filesystem (associate)))
@@ -1926,7 +1929,11 @@
 (allow apse_app_t ld_so_cache_t (file (getattr map open read)))
 ; `getattr`: git (and glibc) stat /usr/share/locale for
 ; translations before falling back to the C locale
-(allow apse_app_t locale_t (dir (getattr search)))
+; `open`/`read`: the 2026-12-16 field dump showed the app opening
+; `/usr/lib/locale/C.utf8/LC_MESSAGES` (a locale_t dir) — glibc's
+; locale lookup enumerates the dir, which needs open+read on it,
+; not just the stat.
+(allow apse_app_t locale_t (dir (getattr open search read)))
 (allow apse_app_t locale_t (file (getattr map open read)))
 ; man: stats the man search dirs, enumerates the section
 ; subdirs (`man1`/`man6`/`man8` — `open`/`read`, the same
@@ -1956,8 +1963,12 @@
 (allow apse_app_t sysctl_fs_t (dir (getattr search)))
 (allow apse_app_t sysctl_fs_t (file (getattr open read)))
 ; `sysctl_vm_t` is the /proc/sys/vm subtree (a distinct type, not
-; `sysctl_t`): foot's glibc stats it for runtime tuning.
+; `sysctl_t`): foot's glibc stats it for runtime tuning. `open`/
+; `read` on the dir's files: the 2026-12-16 field dump showed the
+; app reading `/proc/sys/vm/mmap_min_addr` (WebKit's JIT checks it)
+; — a plain sysctl_vm_t file read, mirroring the overcommit grant.
 (allow apse_app_t sysctl_vm_t (dir (getattr search)))
+(allow apse_app_t sysctl_vm_t (file (getattr open read)))
 ; `/proc/sys/vm/overcommit_memory` has its own type; glibc's malloc
 ; runtime tuning reads it
 (allow apse_app_t sysctl_vm_overcommit_t (file (getattr open read)))
