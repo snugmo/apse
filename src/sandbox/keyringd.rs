@@ -336,29 +336,6 @@ impl DaemonHost {
                 .with_context(|| format!("binding /dev/{n} into the daemon rootfs"))?;
         }
 
-        // 3b) `/proc`: a **fresh namespaced procfs** over the skeleton
-        //     dir (the rootless-container pattern, the same
-        //     `mounts::mount_namespaced` the app's B does). Without it
-        //     `/proc/self/attr/*` does not exist after the chroot —
-        //     which is exactly why the exec-context write was a silent
-        //     no-op (the 2026-12-16 field run: the read-back hit ENOENT,
-        //     `current_label()` returned `None`, `set_exec_context`
-        //     returned `Ok` without writing, and the daemons kept
-        //     `apse_t`). The daemons also open `/proc` paths (dbus reads
-        //     `/proc/sys/kernel/*`), so the mount is needed for them too.
-        //     Mounted pre-chroot at the `{root}/proc` target; the
-        //     member of the new pid ns is this process, so the view is
-        //     namespaced (the daemons are PID 1's children and see only
-        //     their own tree).
-        mounts::mount(
-            "proc",
-            &format!("{root}/proc"),
-            "proc",
-            libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
-            "",
-        )
-        .context("mounting the daemon /proc procfs")?;
-
         // 4) `/sys`: a fresh tmpfs (an empty skeleton — glibc's
         //    `/sys/devices/system/cpu` read is a *hint*; Landlock denies
         //    it and the daemons fall back to the affinity mask).
@@ -473,6 +450,29 @@ impl DaemonHost {
         //    before this; after it the host is unreachable by path.
         mounts::chdir(&root)?;
         mounts::chroot(".")?;
+
+        // 10) `/proc`: a **fresh namespaced procfs** over the skeleton
+        //     dir — mounted **after** the chroot, at the absolute
+        //     `/proc`, exactly as the app's B does
+        //     (`mounts::mount_namespaced`, mod.rs:684). The pre-chroot
+        //     `{root}/proc` target EPERM'd (the 2026-12-16 field run):
+        //     a procfs mount on a subdir of the *host* root is not
+        //     permitted, while the same mount at the new root's `/proc`
+        //     is (the rootless-container pattern — the member of the new
+        //     pid ns mounts its own view). Without it `/proc/self/attr/*`
+        //     does not exist, which is why the exec-context write was a
+        //     silent no-op (the read-back hit ENOENT, `current_label()`
+        //     returned `None`, `set_exec_context` returned `Ok` without
+        //     writing, and the daemons kept `apse_t`). The daemons also
+        //     open `/proc` paths (dbus reads `/proc/sys/kernel/*`).
+        mounts::mount(
+            "proc",
+            "/proc",
+            "proc",
+            libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
+            "",
+        )
+        .context("mounting the daemon /proc procfs")?;
         Ok(())
     }
 
