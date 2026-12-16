@@ -469,6 +469,30 @@ impl DaemonHost {
                 if let Err(e) = apse::mcs::set_exec_context("apse_keyringd_t") {
                     let _ = writeln!(io::stderr(), "apse: {e}");
                 }
+                // Diagnostic (field 2026-12-16): the kernel source
+                // (`selinux_bprm_creds_for_exec`) says "no transition,
+                // no AVC, exec succeeds" happens only when `exec_sid`
+                // is zero at exec — i.e. the pending context did not
+                // survive to the execve. Read it back here, in the
+                // forked child right after the write, to tell "the
+                // write never landed" from "it landed but was
+                // consumed before the exec". A `writeln!` to the
+                // inherited stderr is safe in `pre_exec`.
+                match std::fs::read_to_string("/proc/self/attr/exec") {
+                    Ok(pending) => {
+                        let _ = writeln!(
+                            io::stderr(),
+                            "apse: keyringd bus attr/exec read-back {:?}",
+                            pending.trim_end_matches('\0')
+                        );
+                    }
+                    Err(e) => {
+                        let _ = writeln!(
+                            io::stderr(),
+                            "apse: keyringd bus attr/exec read failed: {e}"
+                        );
+                    }
+                }
                 Ok(())
             });
         }
