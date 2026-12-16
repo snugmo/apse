@@ -133,22 +133,38 @@ impl Config {
 }
 
 /// The private bus socket's host path.
-pub fn bus_socket_path(cfg: &Config) -> String {
+/// The bus socket's **directory** on the host: `<instance dir>/bus`.
+/// A stable dir created by [`provision`], NOT the daemon's scratch —
+/// the daemon restarts independently of the app (and of itself), and
+/// a *directory* bind shares the dir dentry, so the socket file can
+/// come and go (crash → restart → dbus unlinks + rebinds) without
+/// either side's bind going stale. The single-file bind this replaced
+/// pinned an inode that a restart invalidates (docs/keyring-sandbox-
+/// plan.md §4, revised 2026-12-16).
+pub fn bus_socket_dir(cfg: &Config) -> String {
     format!(
-        "{}/{}",
-        crate::sidecar::host_instance_dir(&cfg.app_id, &cfg.instance_id),
-        cfg.bus_socket_name
+        "{}/bus",
+        crate::sidecar::host_instance_dir(&cfg.app_id, &cfg.instance_id)
     )
+}
+
+/// The bus socket's directory *inside the sandbox* — the identical
+/// string the daemon binds it at and the app's env resolves through.
+pub fn sandbox_bus_socket_dir(cfg: &Config) -> String {
+    format!(
+        "{}/bus",
+        crate::sidecar::sandbox_instance_dir(&cfg.app_id, &cfg.instance_id)
+    )
+}
+
+pub fn bus_socket_path(cfg: &Config) -> String {
+    format!("{}/{}", bus_socket_dir(cfg), cfg.bus_socket_name)
 }
 
 /// The private bus socket's path *inside the sandbox* (the app's
 /// `DBUS_SESSION_BUS_ADDRESS` uses this).
 pub fn sandbox_bus_socket_path(cfg: &Config) -> String {
-    format!(
-        "{}/{}",
-        crate::sidecar::sandbox_instance_dir(&cfg.app_id, &cfg.instance_id),
-        cfg.bus_socket_name
-    )
+    format!("{}/{}", sandbox_bus_socket_dir(cfg), cfg.bus_socket_name)
 }
 
 /// The app's `DBUS_SESSION_BUS_ADDRESS` value for this instance.
@@ -654,8 +670,16 @@ pub fn provision(cfg: &Config) -> Result<(String, String)> {
             relabel_keyring_tree(&root);
         }
 
-        // The bus socket: refuse a live server, remove a stale one
-        // (decision #40's probe — the same rule `apse ps` uses).
+        // The bus socket's **dir** (the stable bind target — see
+        // `bus_socket_dir`): created owner-only, surviving daemon
+        // restarts. The socket *inside* it: refuse a live server,
+        // remove a stale one (decision #40's probe — the same rule
+        // `apse ps` uses). The probe still runs on the socket path
+        // itself: a live bus means a duplicate run, exactly as before.
+        let bus_dir = bus_socket_dir(cfg);
+        std::fs::create_dir_all(&bus_dir)
+            .with_context(|| format!("creating the bus socket dir {bus_dir:?}"))?;
+        let _ = std::fs::set_permissions(&bus_dir, std::fs::Permissions::from_mode(0o700));
         crate::sockets::prepare_bind_path(&socket)?;
 
         // The passphrase, read host-side. A failure here is fatal
