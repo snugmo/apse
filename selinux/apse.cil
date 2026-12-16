@@ -333,6 +333,9 @@
 (typeattributeset cil_gen_require net_conf_t)
 (typeattributeset cil_gen_require hostname_etc_t)
 (typeattributeset cil_gen_require machineid_t)
+; decision #61 (DNS): the systemd-resolved stub dir the resolv.conf
+; materialization follows the symlink into (`/run/systemd/resolve`).
+(typeattributeset cil_gen_require systemd_resolved_var_run_t)
 (typeattributeset mcs_constrained_type (apse_t apse_app_t apse_shim_t apse_keyringd_t apse_busd_t))
 ; `apse_exec_t` is a standard application executable: it carries the
 ; same attribute set the base policy gives `ssh_exec_t` /
@@ -624,12 +627,18 @@
 ; back to CAP_DAC_OVERRIDE (class cap_userns) when the mount-point
 ; check fails; without it the mount still succeeds (the app's uid
 ; matches the fresh-rootfs inodes) but a denial is logged every run
-(allow apse_t apse_t (cap_userns (sys_admin sys_chroot sys_ptrace net_admin dac_override)))
+(allow apse_t apse_t (cap_userns (sys_admin sys_chroot sys_ptrace net_admin dac_override dac_read_search)))
 (allow apse_t apse_t (user_namespace (create)))
 (allow apse_t file_type (filesystem (mount remount unmount transition)))
 (allow apse_t file_type (dir (mounton)))
 (allow apse_t tmp_t (dir (create getattr open search read write add_name remove_name rmdir mounton setattr)))
-(allow apse_t tmp_t (file (append create getattr map open read write unlink mounton)))
+; `rename`/`link`: the GLib/GIO atomic-write pattern (`g_file_set_contents`
+; / `secret-tool`'s passphrase staging) writes a `#NNNNNN` temp next to
+; the target and `rename`s it into place — the field dump's `#11db6e`
+; rename/unlink pair. (The `chr_file unlink` in the same dump is a
+; mis-parsed sibling of the same atomic-write teardown; the `file`
+; rename/unlink above covers the real op.)
+(allow apse_t tmp_t (file (append create getattr map open read write unlink rename link mounton)))
 ; task 8.10: A generates the per-instance /etc files (the
 ; `create` of the O_CREAT open and the `write` of the O_WRONLY|
 ; O_TRUNC one — truncation is checked as `write`, the kernel
@@ -829,7 +838,17 @@
 ; is FILE__GETATTR on the host file's label (without it the
 ; unconfined-mode `Path::exists()` passes and the confined one
 ; gets EACCES, so the guard must see the file under both modes)
-(allow apse_t net_conf_t (file (getattr mounton)))
+; task 8.10 + decision #61 (DNS): the bind target stats (above) *and*
+; the resolv.conf materialization — the build reads the host's
+; **effective** resolv.conf by following the systemd-resolved symlink
+; (`/etc/resolv.conf` -> `../run/systemd/resolve/stub-resolv.conf`) to
+; its content, so it needs: `lnk_file getattr read` on the `/etc`
+; symlink itself, `dir search` on `/run/systemd/resolve`, and
+; `file open read` on the stub (a `net_conf_t` file). The 2026-12-16
+; field dump showed exactly this triple.
+(allow apse_t net_conf_t (file (getattr mounton open read)))
+(allow apse_t net_conf_t (lnk_file (getattr read)))
+(allow apse_t systemd_resolved_var_run_t (dir (getattr search)))
 (allow apse_t hostname_etc_t (file (getattr mounton)))
 ; task 8.12: the machine-id bind target. Fedora labels /etc/machine-id
 ; `machineid_t` (confirmed with `matchpathcon /etc/machine-id` on the
@@ -898,6 +917,20 @@
 (allow apse_t user_home_dir_t (dir (getattr search)))
 (allow apse_t user_home_t (dir (getattr search)))
 (allow apse_t config_home_t (dir (getattr search)))
+; decision #60 (user fonts): the rootfs build stats the host's user
+; font dirs (`~/.local/share/fonts`, `~/.fonts` — `user_fonts_t`) as
+; the overlay's lowerdir sources, before mounting the overlay. The
+; 2026-12-16 field dump denied exactly the `getattr`/`search` on the
+; source dir. Mirrors the app's `user_fonts_t` set (minus the file
+; reads — the build only stats the dir, it never reads the fonts).
+(allow apse_t user_fonts_t (dir (getattr search)))
+; the user-fonts overlay's mount: the overlay filesystem's superblock
+; carries the host fs's default label (`fs_t` — the lowerdir lives on
+; the user's home fs, `dm-1`). `apse_t` joins no base attribute
+; (LESSONS #53), so the `file_type (filesystem (mount))` rule above
+; never reaches `fs_t`; the explicit mount grant is needed. (The
+; `getattr` is the mount's superblock stat.)
+(allow apse_t fs_t (filesystem (getattr mount)))
 ; the shim compile's PATH walk (decision #42): S's `cc` vfork
 ; and the exec that follows it inherit the session's PATH,
 ; whose home entry (`~/.local/bin` — `home_bin_t`) the walk
@@ -954,7 +987,15 @@
 ; above: a module type joins no base attribute (LESSONS #53), so
 ; `apse_t file_type (dir (mounton))` never reaches this type
 (allow apse_t apse_state_t (dir (create getattr open read search write add_name remove_name rmdir setattr mounton relabelfrom relabelto)))
-(allow apse_t apse_state_t (file (create getattr open read write unlink relabelfrom relabelto)))
+; `setattr`: the build `chmod`s files it writes into the tree (the
+; fontconfig hook's 0644, the machine-id's mode) — a mode change on a
+; file it just created. `execute`: the app's binary lives in the
+; per-app state tree (the private home), and B `exec`s it from there —
+; `execute` (no transition: the filetrans above already moved the exec
+; into `apse_app_t` at the `process` class, so the file-side check is a
+; plain `execute`). Both surfaced in the 2026-12-16 field dump
+; (`fonts.conf` setattr, `Buzz` execute).
+(allow apse_t apse_state_t (file (create getattr open read write unlink setattr execute relabelfrom relabelto)))
 (allow apse_t apse_state_t (lnk_file (getattr read relabelfrom relabelto)))
 (allow apse_t apse_state_t (sock_file (create getattr open read write unlink setattr)))
 (allow apse_t apse_state_t (unix_stream_socket (accept bind connect connectto create getattr read write getopt setopt listen)))
@@ -1119,6 +1160,13 @@
 (allow apse_keyringd_t urandom_device_t (chr_file (open read write getattr)))
 (allow apse_keyringd_t random_device_t (chr_file (getattr)))
 (allow apse_keyringd_t apse_keyringd_t (process (fork getattr signal sigkill signull sigstop getsched setsched getrlimit setpgid setexec setfscreate setkeycreate setsockcreate noatsecure rlimitinh siginh sigchld)))
+; The keyring daemon's own connected socket: `gdbus` (the Secret
+; Service client the daemon spawns for the `secret-tool`-equivalent
+; round-trip) reads/writes a socket whose object carries the
+; *creator's* label — the daemon's own `apse_keyringd_t` — exactly
+; like the bus daemon's accepted-socket case below. read+write only
+; (no connect/listen: the daemon never binds a socket of its own).
+(allow apse_keyringd_t apse_keyringd_t (unix_stream_socket (read write)))
 (allow apse_keyringd_t null_device_t (fifo_file (open read write getattr)))
 ; The private bus socket (§7 decision 3, field-verified 2026-12-16;
 ; split by domain 2026-12-16 — the `apse_busd_t` landing): the socket
@@ -1139,6 +1187,29 @@
 ; The bus daemon's process self-grant (the fork/exec/signal hygiene
 ; its own lifecycle needs), mirroring `apse_keyringd_t`'s.
 (allow apse_busd_t apse_busd_t (process (fork getattr signal sigkill signull sigstop getsched setsched getrlimit setpgid setexec setfscreate setkeycreate setsockcreate noatsecure rlimitinh siginh sigchld)))
+; The bus daemon's *accepted* client sockets: a socket the daemon
+; `accept`s carries the **creator's** label — the daemon's own
+; `apse_busd_t` (same rule as the bound socket object, LESSONS #120)
+; — so every per-client op (`accept` the new socket, then
+; `getattr`/`read`/`write`/`getopt`/`setopt` on it) is checked
+; against `apse_busd_t → apse_busd_t`. The field AVC dump showed
+; exactly this pair (tcontext=`apse_busd_t`) on the live bus.
+(allow apse_busd_t apse_busd_t (unix_stream_socket (accept getattr read write getopt setopt)))
+; The bus daemon's `/proc` self reads. dbus-daemon reads its own
+; `/proc/self/*` and `/proc/<pid>/fdinfo/*` (the connection bookkeeping
+; that maps a client fd to its credentials). Two label families:
+;  - the top-level `/proc/self` symlink and the `/proc` root stat are
+;    `proc_t` (the genfs rule);
+;  - the `/proc/<pid>/` tree (incl. `fdinfo/`) is labeled with the
+;    process's **own** context (the pident re-label, LESSONS #45), so
+;    those are self-type grants (`apse_busd_t → apse_busd_t`).
+; Mirrors the `apse_app_t` proc set, minus the app-only classes.
+(allow apse_busd_t proc_t (lnk_file (getattr read)))
+(allow apse_busd_t proc_t (dir (getattr search)))
+(allow apse_busd_t proc_t (file (getattr open read)))
+(allow apse_busd_t proc_t (filesystem (getattr)))
+(allow apse_busd_t apse_busd_t (dir (search)))
+(allow apse_busd_t apse_busd_t (file (getattr open read)))
 ; The bus daemon's device grants (the same trio `apse_keyringd_t`
 ; carries — /dev/null, /dev/urandom).
 (allow apse_busd_t null_device_t (chr_file (open read write getattr ioctl)))
