@@ -1,10 +1,15 @@
 # Keyring sandboxing — plan (draft, 2026-12-16)
 
-Status: **draft for review** — not started. Supersedes the "follow-up idea"
-note under PLAN.md 6.6 (the micro-sandbox for the keyring daemon) and
-absorbs PLAN.md 6.6 item 5's still-open SELinux treatment (the
-denial-driven loop's first harvest, 2026-12-16: the `unconfined_dbusd_t`
-AVC wave from the Goose/Buzz field runs).
+Status: **draft for review** — not started. Decision recorded 2026-12-16:
+the bus socket **stays in the instance dir** and reaches the daemon's
+sandbox as a **single-file bind** (§4); gnome-keyring-daemon has no fd
+passing for the bus (it connects by path from `DBUS_SESSION_BUS_ADDRESS`,
+confirmed in `gkd-main.c` — no listen-fd, no socket activation; stdin
+carries only the passphrase), so a path bind is the minimal mechanism.
+Supersedes the "follow-up idea" note under PLAN.md 6.6 (the micro-sandbox
+for the keyring daemon) and absorbs PLAN.md 6.6 item 5's still-open
+SELinux treatment (the denial-driven loop's first harvest, 2026-12-16:
+the `unconfined_dbusd_t` AVC wave from the Goose/Buzz field runs).
 
 ## 1. Why
 
@@ -64,8 +69,8 @@ Changes:
   a minimal rootfs (the `dbus-daemon`/`gnome-keyring-daemon` binaries
   and their libs, `/dev/null`, `/dev/urandom`, a fresh `/tmp`), a
   fresh pid ns, and — the crux — **no network ns of their own is
-  needed** (they talk to the app over the bus socket, which is a
-  *host-side* file; the sandbox's `/run` bind carries it).
+  needed** (they talk to the app over the bus socket, which is bound
+  into the rootfs as a single file — §4's decision).
 
 ## 3. One domain or two?
 
@@ -98,33 +103,56 @@ reachable — and the instance dir is the app's in-sandbox
 the bus socket there and then sandboxing the daemon re-opens the leak
 the keyring-store move (`29aecca`) closed.
 
-**Resolution (proposal):** move the bus socket **out of the instance
-dir** to a sibling path the app has no grant on:
+**Decision (2026-12-16): single-file bind — the bus socket stays in
+the instance dir** at `$XDG_RUNTIME_DIR/apse/<app>-<inst>/bus-priv.sock`
+and reaches the daemon's sandbox as a bind of **just the socket file**,
+not the directory.
 
-- New path: `$XDG_RUNTIME_DIR/apse/bus-<app>-<inst>.sock` — the
-  *parent* of the instance dir, the same trick the 6.5.9 copy-out arm
-  socket uses (decision: the arm socket lives at the parent level so
-  the app cannot self-arm; same principle, same mechanism).
-- The app's `DBUS_SESSION_BUS_ADDRESS` still points at it (the env is
-  set by `run --keyring`; the path resolves host-side for the daemon
-  and the in-sandbox path for the app — the app connects by *path*,
-  and the sandbox's `/run` bind carries only the instance dir, so the
-  sibling socket must be **bound in explicitly** as a single-file bind
-  (the `bind_etc` machinery, task 8.10) — a bind of the *socket file*
-  itself, not the dir).
-- The daemon's micro-sandbox gets the socket's **directory** (or the
-  socket file) as its only runtime-dir reach, plus the keyring dir.
+Why this, and why it is safe:
+
+- **The daemon connects by path, full stop.** `gnome-keyring-daemon`
+  resolves its bus from `DBUS_SESSION_BUS_ADDRESS` via GLib
+  `g_bus_get_sync` (`gkd-main.c`); there is no fd-passing/listen-fd
+  option, so "give the sandbox the socket" can only ever mean "make
+  the path resolve inside the sandbox". A single-file bind of the
+  socket at the same path is therefore the *minimal* mechanism — no
+  path relocation, no env divergence.
+- **The app never gets this reach for free.** The app's sandbox binds
+  the instance dir *from the host side of the rootfs build*, and the
+  app's nono/landlock grants cover the instance dir — but the daemon's
+  micro-sandbox is a *separate* rootfs build whose only runtime-dir
+  entry is this one file. The app's own sandbox does not gain the
+  socket file: the app connects to it over the host-side path (as
+  today, unchanged), not through the daemon's sandbox.
+- **The leak the keyring-store move closed stays closed** because the
+  file's *content* is a socket, not data: an app that can `connect(2)`
+  to it is the app talking to its own bus, which is the intended
+  Secret Service path (the app's connect lands on the existing
+  `apse_app_t → apse_t` socket rules, §6) — not on the keyring
+  *store*, which stays `apse_keyring_t` with no `apse_app_t` rule.
+
+Mechanics:
+
+- The daemon's rootfs build binds `bus-priv.sock` (single file) at
+  the identical absolute path it carries host-side, so the
+  `DBUS_SESSION_BUS_ADDRESS` the daemon is given resolves with **zero
+  translation** — same string the app uses.
+- The socket file's label is whatever the instance dir's filecon
+  already gives it (the §7 decision-3 question — `user_tmp_t` vs a
+  dedicated `apse_bussock_t` — is unaffected by this choice).
 - `run --keyring`'s env wiring and `keyring.rs`'s `bus_socket_path`
-  follow the new location; the `--bus-socket` custom-name flag keeps
-  working (the name is the file's basename).
+  **do not change** (the whole point: no relocation).
+- The `--bus-socket` custom-name flag keeps working unchanged.
 
-Alternative considered: keep the socket in the instance dir and give
-the daemon's sandbox a bind of *just the socket file* (not the dir).
-Works, but the instance dir is the app's runtime dir — a file there
-is one `restorecon`/path-confusion away from the app reaching it; the
-sibling path is structurally cleaner and matches the arm-socket
-precedent. **Decision needed: sibling path (proposed) vs.
-single-file bind in the instance dir.**
+Alternative considered and rejected: the **sibling path**
+(`$XDG_RUNTIME_DIR/apse/bus-<app>-<inst>.sock`, the 6.5.9 arm-socket
+precedent — parent level, app cannot reach it). Rejected because it
+buys isolation the socket does not need (the app is *supposed* to
+connect to this socket; hiding the path from it would break the
+Secret Service path) at the cost of relocating every reference
+(`bus_socket_path`, the env wiring, `ps`'s role split, the cleanup
+walk). The arm-socket precedent differs exactly here: the arm socket
+must be *unreachable* by the app; the bus socket must be reachable.
 
 ## 5. The micro-sandbox shape
 
@@ -140,8 +168,8 @@ Reuse the existing sandbox machinery rather than a new one:
   and their dependency closure (the `/usr` tree bind, read-only —
   the same `host_trees` machinery), `/dev/null` + `/dev/urandom`
   (the `DEV_NODES` subset), a fresh `/tmp` (`apse_tmp_t` — already
-  labeled, `b17c991`), and the two host paths the daemons need:
-  the bus socket's dir (or file) and the keyring dir.
+  labeled, `b17c991`), and the two host paths the daemons need: the
+  bus socket **file** (single-file bind, §4) and the keyring dir.
 - **No `/etc` tree bind** — the daemons don't need it (dbus-daemon
   reads its session conf from `/usr/share/dbus-1`; gnome-keyring
   reads nothing from `/etc`). Verify on the dev VM; if either wants
@@ -198,9 +226,11 @@ the denials may have been the *desktop's* bus daemon, not ours).
 
 ## 7. Open decisions (for review)
 
-1. **Socket location:** sibling path `bus-<app>-<inst>.sock` at the
-   instance-dir parent (proposed) vs. single-file bind in the
-   instance dir (§4).
+1. ~~**Socket location**~~ — **decided 2026-12-16: single-file bind in
+   the instance dir** (§4). gnome-keyring-daemon has no bus fd
+   passing (`gkd-main.c`: path-only connection via
+   `DBUS_SESSION_BUS_ADDRESS`), so a path bind is the minimal
+   mechanism; the sibling-path alternative is rejected.
 2. **One domain vs. two** (§3) — proposed: one.
 3. **The bus socket's file label** — keep `user_tmp_t` (the connect
    lands on existing rules) vs. a dedicated `apse_bussock_t` (§6).
@@ -217,9 +247,10 @@ the denials may have been the *desktop's* bus daemon, not ours).
 
 ## 8. Test plan
 
-- **Unit:** the socket-path relocation (the sibling path resolves,
-  the `run --keyring` env points at it, a stale socket at the old
-  path is not probed); the `apse_keyringd_t` exec-context carry-over
+- **Unit:** the single-file bind (the socket file resolves inside the
+  daemon's rootfs at the identical path, the rootfs build does *not*
+  bind the whole instance dir, a stale socket at the path is not
+  probed); the `apse_keyringd_t` exec-context carry-over
   (the `set_exec_context` target changes); the migration walk's
   no-op when already labeled.
 - **Integration (the existing `keyring` tests + new):** the sidecar
@@ -235,7 +266,8 @@ the denials may have been the *desktop's* bus daemon, not ours).
   keyring tree, the daemons' `/proc/<pid>/attr/current`.
 - **Regression:** the two-sibling-instance case (instance A's daemon
   cannot reach instance B's bus socket or keyring dir — the MCS `cN`
-  + the sibling-path isolation).
+  + the per-instance single-file binds; each daemon's rootfs carries
+  only its own socket).
 
 ## 9. Out of scope (unchanged)
 
