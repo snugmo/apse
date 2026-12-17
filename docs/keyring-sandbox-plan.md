@@ -4,8 +4,11 @@ Status: **implemented** (`src/sandbox/keyringd.rs`, commit `46fe03f`;
 the SELinux closure `apse_keyringd_t` in `8b34bbf`). The module
 **installs on the enforcing box** (`semodule -i` succeeded 2026-12-16,
 after the `machine_id_etc_t` → `machineid_t` repoint `dab72d2`).
-Pending: the zero-AVC *run* (a live `apse run --keyring` under
-enforcing — see §8's confined-mode line). Decision recorded 2026-12-16
+The zero-AVC *run* is **done** (2026-12-17, commit `30c5819`: the
+denial-driven closure loop — `setsid`/`dup2`/relabel/bus-path fixes
+plus the daemon-domain CIL grants — took a live `apse run --keyring`
+to zero AVCs across startup, runtime and teardown, field-verified
+under enforcing). Decision recorded 2026-12-16
 (revised twice the same day): the bus socket **stays in the instance
 dir**, under a stable `<inst>/bus` subdir, and reaches both sandboxes
 as a **directory bind** of that dir (§4). The first cut's *single-file*
@@ -215,8 +218,9 @@ Mechanics:
   `policy.rs` already covers the nested `bus/` — Landlock matches the
   inode chain of the resolved path, no new grant.
 - The socket file's label is whatever the bind dir's label gives it
-  when dbus-daemon creates it (the §7 decision-3 question — the field
-  answer is pending the confined run).
+  when dbus-daemon creates it (the §7 decision-3 question — field
+  answer: born `apse_bussock_t:s0`, the named filetrans on the
+  `user_tmp_t` parent; verified in the 2026-12-17 zero-AVC run).
 - The `--bus-socket` custom-name flag keeps working unchanged (the
   socket is created *inside* the bound dir under whatever name the
   config carries; the env wiring honours it too — the previous
@@ -389,7 +393,7 @@ the denials may have been the *desktop's* bus daemon, not ours).
    the missing `(roletype unconfined_r apse_keyringd_t)` in
    `selinux/apse.cil` — the same trap already documented for
    `apse_tmp_t`; `apse_t`/`apse_app_t` carry the roletype too, which
-   is why their transitions always landed (commit `43df2bb`, LESSONS
+   is why their transitions always landed (commit `9a98ac1`, LESSONS
    #119). With the roletype in place the write succeeds on the first
    try and the exec-context path pins the type + range directly (no
    typetransition lookup). The *socket* label and the *daemon domain*
