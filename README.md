@@ -957,3 +957,50 @@ grant), with the socket's path also bound into the rootfs (the fresh
   Uninstalled, the stack runs unconfined exactly as before: the module
   is a second containment layer on top of the namespaces + nono, not a
   replacement.
+
+## Relationship to flatpak (and other sandboxes)
+
+The `/app` convention (decision #63) and the discovery tiers
+(#64) borrow flatpak's *vocabulary*, which invites the question of
+whether apse is drifting towards a flatpak clone. It is not, and the
+convergences are worth separating from the divergences so the
+comparison is on the record.
+
+**Where it genuinely overlaps flatpak:**
+
+- the `/app` idea — a conventional in-sandbox home for an app's files;
+- the discovery tiers — a convention for where standalone apps live,
+  like flatpak's `~/.local/share/flatpak` / `/var/lib/flatpak`;
+- the `--no-sandbox` workaround for Chromium/Electron — the same one
+  flatpak documents;
+- dedicated SELinux types — flatpak ships its own policy module too.
+
+These are surface convergences of *problem shape*, not of design.
+
+**Where it diverges — and this is the whole point:**
+
+| | flatpak | apse |
+|---|---|---|
+| **What it is** | A **packaging/distribution system** — build, install, version, update, remove apps | A **confinement runtime** — run *existing* binaries sandboxed |
+| **The app** | Built *for* flatpak (a runtime + an extension format, OSTree commits) | Whatever the user already has — a downloaded tarball, an installed binary |
+| **Install** | `flatpak install` pulls a commit into a repo | None — you point it at a dir or a binary |
+| **The wall** | Namespaces + bubblewrap, *plus* its own sandboxing layer, *plus* portals for the desktop integration it has to mediate | namespaces + Landlock/seccomp + SELinux, **in-process**, no portal layer — the app talks Wayland directly through the relay |
+| **Desktop integration** | Extensive (portals, xdg-desktop-portal, its own DBus surface) | Deliberately minimal — the relay + broker are the *only* desktop touchpoints, and they're policy gates, not integration |
+| **State** | A repo you manage (`flatpak remotes`, updates) | A per-app private tree; no package management at all |
+
+The deepest difference: **flatpak solves "how do I ship and run an app
+I don't have"; apse solves "how do I run an app I already have,
+confined."** Flatpak's center of gravity is the *repository*; apse's is
+the *sandbox*. The `/app` and tier conventions are apse borrowing
+flatpak's vocabulary for a problem flatpak happened to solve first —
+not adopting flatpak's model.
+
+**The tell:** if apse were becoming a flatpak clone it would be
+growing a build step, a repo format, versioning, an install command, a
+portal integration layer. None of that is on the roadmap — the plan
+([PLAN.md](PLAN.md)) is all about the *sandbox* (namespaces, Landlock,
+the relay, the broker, SELinux, MCS). The `app_dir`/discovery work is
+explicitly framed as "the flatpak `/app` idea, **apse-shaped**" — the
+shaping is the divergence. Convergent vocabulary, divergent
+architecture: a sandbox that borrowed flatpak's best naming
+conventions, not a packaging system in denial.
