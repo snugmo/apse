@@ -984,6 +984,7 @@ fn s_branch(state: RunState, child: Pid) -> Result<i32> {
     // died with the children's mount ns; the directory
     // itself is a plain host directory on /var/tmp).
     let scratch = mounts::rootfs_scratch_dir(state.config);
+    mounts::make_scratch_removable(std::path::Path::new(&scratch));
     if let Err(e) = std::fs::remove_dir_all(&scratch)
         && e.kind() != std::io::ErrorKind::NotFound
     {

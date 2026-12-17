@@ -1541,6 +1541,44 @@ fn bind_user_fonts(root: &str, scratch: &str, home: &str) -> Result<()> {
     Ok(())
 }
 
+/// Open the 000-mode dirs the overlayfs workdir leaves behind so the
+/// scratch teardown's `remove_dir_all` can walk into them.
+///
+/// The kernel creates the overlay's internal `work/work` marker dir
+/// with mode `S_IFDIR | 0` (`ovl_workdir_create`, `ia_mode =
+/// S_IFDIR | 0`) — an unopenable 000 dir. `remove_dir_all` recurses
+/// by opening each subdir, so it hits EACCES on that marker and the
+/// whole scratch teardown fails (the 2026-12-17 field finding: every
+/// fonts-enabled run left its scratch behind with a
+/// "cleaning up the rootfs scratch … Permission denied" warning).
+/// The dir is the run's own scratch content and is discarded anyway,
+/// so chmod'ing it back to a walkable mode before the removal is
+/// safe and the honest fix. Best-effort: a dir that cannot be opened
+/// or chmod'd is left alone (the removal then degrades as before).
+pub(crate) fn make_scratch_removable(scratch: &std::path::Path) {
+    let mut stack = vec![scratch.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue; // unreadable (or the 000 dir itself): nothing to walk
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if meta.is_dir() {
+                // A 000-mode dir cannot be opened to recurse into, so
+                // `remove_dir_all` would fail on it — restore a
+                // walkable mode first.
+                if meta.permissions().mode() & 0o777 == 0 {
+                    let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700));
+                }
+                stack.push(path);
+            }
+        }
+    }
+}
+
 fn bind_profile(root: &str, prof: &crate::profile::Profile) -> Result<()> {
     let canon = |p: &str| -> String {
         std::fs::canonicalize(p)
