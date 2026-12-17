@@ -672,7 +672,11 @@ pending canonicalization; when editing one, update the other.)*
   the standard Chromium-in-a-sandbox workaround) plus the materialized
   `resolv.conf` (decision #61 — the dangling systemd-resolved symlink
   broke every DNS lookup in the sandbox; found by the Goose field run —
-  pending the dev-VM verification of `llm.r5t.eu` resolving).
+  pending the dev-VM verification of `llm.r5t.eu` resolving) plus the
+  `app_dir` profile field (decision #63 — a standalone app dir
+  rename-bound read-only at `/opt/apse/<app-id>`, the flatpak `/app`
+  idea; **field-verified** on the dev VM enforcing — zero AVCs,
+  write-immune; LESSONS #126 — the S/B capability-set view split).
   Verification level: the full chain is verified at probe level
   (a sandboxed `wayland-info` through the `--proxy` relay into live
   sway) and, under **enforcing mode**, with a real GUI app: `foot`
