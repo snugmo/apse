@@ -42,6 +42,18 @@ pub(crate) struct Profile {
     /// Extra writable binds, on top of the app's private per-app
     /// home/XDG tree (decision #43).
     pub rw_binds: Vec<String>,
+    /// A **standalone app dir** (downloaded and extracted, not
+    /// installed): a host directory bound read-only at the
+    /// conventional in-sandbox path `/opt/apse/<app-id>` — the
+    /// flatpak `/app` idea, apse-shaped. The app is then launched
+    /// from that conventional path regardless of where it lives on
+    /// the host, so a profile is portable (no personal paths) and
+    /// the app's world has one predictable home for user-installed
+    /// binaries. `None` (the default): no app dir. The bind is
+    /// read-only (an app dir is the app's *code*, never its data —
+    /// data lives in the private per-app tree or an explicit
+    /// `rw_binds`).
+    pub app_dir: Option<String>,
     /// Environment variables added for the app (on top of the
     /// session environment).
     pub env: BTreeMap<String, String>,
@@ -78,6 +90,7 @@ impl Default for Profile {
             tmp_size_mib: 2048,
             ro_binds: Vec::new(),
             rw_binds: Vec::new(),
+            app_dir: None,
             env: BTreeMap::new(),
             unix_sockets: Vec::new(),
             ipc: "shm".to_string(),

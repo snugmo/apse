@@ -785,8 +785,16 @@ pub(crate) fn build_rootfs(cfg: &SandboxConfig) -> Result<()> {
     // 2) The new root: a fresh tmpfs with the static skeleton.
     new_root(&root, &home)?;
     // 3) The host trees the app sees: /usr, /etc, /opt and the
-    //    usrmerge names (bound; in-root links re-created).
-    host_trees(&root)?;
+    //    usrmerge names (bound; in-root links re-created). When the
+    //    profile carries an `app_dir`, `/opt` is left to that bind
+    //    (the skeleton placeholder stays writable so the rename-bind
+    //    target can be created under it).
+    let skip: &[&str] = if cfg.profile.app_dir.is_some() {
+        &["opt"]
+    } else {
+        &[]
+    };
+    host_trees(&root, skip)?;
     // 4) The volatile trees on the new root: /dev (+ a fresh
     //    devpts instance, /dev/shm, the GPU), /sys (devices/ +
     //    class/ + dev/), /run (**only** the per-instance dir), /tmp
@@ -819,6 +827,12 @@ pub(crate) fn build_rootfs(cfg: &SandboxConfig) -> Result<()> {
         bind_user_fonts(&root, &scratch, &home)?;
     }
     bind_profile(&root, &cfg.profile)?;
+    // The profile's standalone app dir (downloaded, not installed):
+    // bound read-only at the conventional /opt/apse/<app-id> path —
+    // the flatpak /app idea, apse-shaped. The target lives under the
+    // skeleton `/opt` [host_trees] left unbound for it (see the
+    // `skip` above); after bind_profile, before the swap.
+    bind_app_dir(&root, &cfg.app_id, &cfg.profile)?;
     // 7) The swap: the assembled root becomes the process root.
     //    Every bind source was resolved against the host root
     //    before this; after it, the scratch — and everything the
@@ -1053,8 +1067,16 @@ fn clear_placeholder(tgt: &str) -> Result<()> {
 /// The order is significant: the content trees come before the
 /// usrmerge names, so a re-created link into one of them resolves
 /// after the target's own entry is in place.
-fn host_trees(root: &str) -> Result<()> {
+fn host_trees(root: &str, skip: &[&str]) -> Result<()> {
     for (i, name) in HOST_TREES.iter().enumerate() {
+        if skip.contains(name) {
+            // A tree the profile claims for itself (the `app_dir`
+            // stand-in under `/opt`): the skeleton placeholder stays
+            // a plain writable dir so [bind_app_dir] can create its
+            // target inside it. The host's content there is then
+            // invisible — the deliberate trade-off of the rename bind.
+            continue;
+        }
         let required = i < 2; // usr, etc
         let host = format!("/{name}");
         let tgt = format!("{root}/{name}");
@@ -1601,6 +1623,68 @@ fn bind_profile(root: &str, prof: &crate::profile::Profile) -> Result<()> {
     Ok(())
 }
 
+/// The conventional in-sandbox path an `app_dir` is bound at:
+/// `/opt/apse/<app-id>` — the flatpak `/app` idea, apse-shaped. The
+/// app is launched from this path regardless of where its files live
+/// on the host, so a profile carries no personal paths and the app's
+/// world has one predictable home for user-installed binaries.
+pub(crate) fn app_dir_mount_point(app_id: &str) -> String {
+    format!("/opt/apse/{app_id}")
+}
+
+/// Whether the app_dir's conventional mount point (`/opt/apse/<app-id>`)
+/// exists **in the current view** — the guard the `capability_set`
+/// app_dir grant keys on (policy.rs).
+///
+/// The mount point is a **sandbox-only** path (the build creates it in
+/// the new root's skeleton `/opt`), so the two views differ on
+/// purpose: S (host root, never chroots) skips the grant, B (after
+/// the build) makes it — the grant covers the mount point's inodes,
+/// which exist only in B's view. Same shape as
+/// [user_fonts_target_exists] (LESSONS #113: `allow_path` hard-fails
+/// on a missing path, so the guard turns the hard failure into the
+/// intended skip).
+pub(crate) fn app_dir_mount_point_exists(app_id: &str) -> bool {
+    Path::new(&app_dir_mount_point(app_id)).is_dir()
+}
+
+/// Bind the profile's `app_dir` (a standalone app the user downloaded
+/// and extracted, not installed) read-only at the conventional
+/// `/opt/apse/<app-id>` path. This is the **rename** bind the plain
+/// `ro_binds`/`rw_binds` never do: the host source and the in-sandbox
+/// target differ, so the app finds its binary at a fixed conventional
+/// path instead of wherever it was extracted.
+///
+/// The target sits under `/opt`. [host_trees] **skips** the host's
+/// `/opt` bind when a profile carries an `app_dir`, so the skeleton
+/// `/opt` stays a plain writable tmpfs dir the target can be created
+/// in — a root-owned host `/opt` bind could never host it (EACCES).
+/// The trade-off: the host's `/opt` content is then invisible to the
+/// app. A missing source dir is a hard error (the profile named a
+/// path that does not exist — the same stance as a bad `ro_binds`
+/// entry). Read-only: an app dir is the app's *code*, never its data.
+fn bind_app_dir(root: &str, app_id: &str, prof: &crate::profile::Profile) -> Result<()> {
+    let Some(src) = &prof.app_dir else {
+        return Ok(());
+    };
+    if !Path::new(src).is_dir() {
+        bail!(
+            "profile app_dir {src:?} is not a directory (the profile named a path that does not exist)"
+        );
+    }
+    let mp = app_dir_mount_point(app_id);
+    let tgt = format!("{root}{mp}");
+    std::fs::create_dir_all(&tgt).with_context(|| format!("creating the app_dir target {tgt}"))?;
+    let canon = std::fs::canonicalize(src)
+        .with_context(|| format!("resolving the app_dir source {src}"))?;
+    let src_s = canon
+        .to_str()
+        .with_context(|| format!("non-UTF-8 app_dir path {canon:?}"))?;
+    mount(src_s, &tgt, "none", libc::MS_BIND, "")
+        .with_context(|| format!("binding the app_dir {src} at {mp}"))?;
+    Ok(())
+}
+
 /// Whether `/opt` becomes an **independent bind** of the new root
 /// (its content is not reached through any other tree's bind),
 /// for the conditional `/opt` Read grant in the capability set
@@ -1608,6 +1692,13 @@ fn bind_profile(root: &str, prof: &crate::profile::Profile) -> Result<()> {
 /// and B (the new root's `/opt`) agree by construction, since
 /// [host_trees] re-creates exactly the links whose target stays
 /// inside the new root.
+///
+/// One exception, and policy.rs accounts for it: an `app_dir`
+/// profile makes [host_trees] **skip** the host's `/opt` bind, so
+/// B's `/opt` is the skeleton tmpfs dir while S's is the host's —
+/// the views no longer agree, but the grant is then unconditional
+/// anyway (the app reads its code from `/opt/apse/<app-id>` in
+/// both views).
 pub(crate) fn opt_is_bind() -> bool {
     let Ok(meta) = std::fs::symlink_metadata("/opt") else {
         return false; // no /opt: no entry in the new root, no grant

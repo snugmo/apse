@@ -54,7 +54,17 @@ pub(crate) fn capability_set(config: &SandboxConfig, instance_dir: &Path) -> Res
     // `/usr`) has no grant of its own: its content is under the
     // already-granted `/usr` — and a link into `/var` resolves to
     // an empty stand-in, which needs nothing.
-    if mounts::opt_is_bind() {
+    //
+    // An `app_dir` overrides that logic: the mount point lives under
+    // `/opt` in **both** views (S: the host's real `/opt`; B: the
+    // skeleton tmpfs dir `host_trees` left unbound), and the app
+    // reads its own code from there — so the grant is unconditional
+    // in that case. Without it S would lack the `/opt` subtree
+    // coverage on an rpm-ostree layout and its supervisor string
+    // check would false-deny the app's reads (the Landlock floor is
+    // inode-based and stays correct either way — this is purely the
+    // S-side coverage).
+    if config.profile.app_dir.is_some() || mounts::opt_is_bind() {
         caps = caps
             .allow_path("/opt", AccessMode::Read)
             .context("granting read access to /opt")?;
@@ -197,6 +207,30 @@ pub(crate) fn capability_set(config: &SandboxConfig, instance_dir: &Path) -> Res
         caps = caps
             .allow_path(p, AccessMode::ReadWrite)
             .with_context(|| format!("granting read+write access to the rw-bind {p}"))?;
+    }
+    // The standalone app dir: granted at its **conventional
+    // in-sandbox** path (`/opt/apse/<app-id>`), not the host source
+    // — the app reads its code from the mount point, and that is the
+    // path the grant must cover. (`/opt` may already carry a Read
+    // grant via `opt_is_bind`; an explicit grant here is harmless and
+    // keeps the app_dir independent of the /opt layout question.)
+    //
+    // The mount point exists only in B's view (the build creates it
+    // under the new root's skeleton `/opt`); S never chroots and sees
+    // the host root, where `/opt/apse/<app-id>` does not exist, and
+    // `allow_path` hard-fails on a missing path. So the grant keys on
+    // the same per-view existence guard the fonts grant uses (LESSONS
+    // #113): S skips it, B makes it. B's grant is what matters — the
+    // Landlock floor is applied by B — while S's copy is used only for
+    // supervisor string checks, and the app's reads of `/opt/apse/...`
+    // are covered there by the `/opt` subtree grant on the hosts where
+    // `/opt` is a bind (and are inode-correct via the Landlock floor
+    // regardless).
+    if config.profile.app_dir.is_some() && mounts::app_dir_mount_point_exists(&config.app_id) {
+        let mp = mounts::app_dir_mount_point(&config.app_id);
+        caps = caps
+            .allow_path(&mp, AccessMode::Read)
+            .with_context(|| format!("granting read access to the app_dir mount point {mp}"))?;
     }
     for p in &config.profile.unix_sockets {
         caps = caps
