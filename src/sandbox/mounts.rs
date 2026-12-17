@@ -16,8 +16,8 @@
 //! `PLAN.md` §3.3 (decisions #17–#21, #28, #43/#44, #54).
 
 use std::io;
-use std::os::unix::fs::{PermissionsExt, symlink};
-use std::path::Path;
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 
@@ -372,9 +372,11 @@ fn env_or(var: &str, fallback: &str) -> String {
 /// the directory is root-owned and the nodes' access follows the
 /// `render` group either way.
 ///
-/// Access to the nodes follows the host's group rule: the user must
-/// be in the `render` group (the same requirement rootless podman
-/// documents) — [precheck_gpu] enforces it before the fork.
+/// Access to the nodes follows whatever the host grants — the
+/// `render` group **or** a systemd-logind ACL (Fedora adds a per-seat
+/// `user:<seat-user>:rw-` ACL on `/dev/dri/card*` at graphical login)
+/// — so [precheck_gpu] probes actual openability instead of guessing
+/// from group membership.
 fn build_gpu(root: &str) -> Result<()> {
     if !Path::new("/dev/dri").is_dir() {
         bail!("GPU requested but the host has no /dev/dri (pass --no-gpu)");
@@ -390,9 +392,18 @@ fn build_gpu(root: &str) -> Result<()> {
 }
 
 /// The GPU precheck, run in the supervisor **before** the fork (it
-/// tests host-side properties): `/dev/dri` must exist, and the user
-/// must be in the `render` group (the same requirement as rootless
-/// podman). `--no-gpu` skips the whole path.
+/// tests host-side properties): `/dev/dri` must exist, and at least
+/// one render node (`renderD*`) must be openable r/w by the current
+/// user. `--no-gpu` skips the whole path.
+///
+/// The check is a **real access probe**, not a group-membership
+/// guess: the grant that makes a node usable can be the `render`
+/// group, a systemd-logind ACL (Fedora's logind drops a per-seat
+/// `user:<seat-user>:rw-` ACL on the `/dev/dri/*` nodes at graphical
+/// login), or plain mode bits. `open(..., O_RDWR)` resolves all of
+/// them in one syscall — and what the sandbox's `/dev/dri` bind
+/// actually delivers is exactly the same host nodes, so the probe is
+/// the honest answer for the app too.
 pub(crate) fn precheck_gpu() -> Result<()> {
     if !Path::new("/dev/dri").is_dir() {
         bail!(
@@ -400,33 +411,74 @@ pub(crate) fn precheck_gpu() -> Result<()> {
              the sandbox would have no graphics"
         );
     }
-    if !in_render_group() {
-        bail!(
-            "GPU requested but the current user is not in the `render` group \
-             (required for GPU access, same as rootless podman). Add it: \
-             `usermod -aG render <user>`, then log in again — or pass --no-gpu"
-        );
+    if let Some(path) = first_openable_render_node() {
+        log::debug!("GPU precheck: render node {} is accessible", path.display());
+        return Ok(());
     }
-    Ok(())
+    bail!(
+        "GPU requested but no /dev/dri/renderD* node is openable r/w by \
+         the current user. The usual grant is the `render` group — add \
+         yourself: `usermod -aG render <user>`, then log in again. (A \
+         graphical systemd-logind seat also ACLs the card nodes, but \
+         the render nodes are what the sandbox binds.) Or pass --no-gpu"
+    );
 }
 
-/// Whether the current process is in the `render` group (primary or
-/// supplementary).
-fn in_render_group() -> bool {
-    let name = cstr("render");
-    // SAFETY: a valid NUL-terminated name; `getgrnam` returns a
-    // static, libc-owned group entry (or NULL).
-    let grp = unsafe { libc::getgrnam(name.as_ptr().cast()) };
-    if grp.is_null() {
+/// The first `/dev/dri/renderD*` node this process can open r/w
+/// (sorted by major/minor, the way the device manager numbers them),
+/// or `None` when there are none or none is accessible. The open is
+/// closed immediately — this is a pure probe.
+fn first_openable_render_node() -> Option<PathBuf> {
+    let mut nodes: Vec<(u64, u64, PathBuf)> = Vec::new();
+    let entries = match std::fs::read_dir("/dev/dri") {
+        Ok(rd) => rd,
+        Err(_) => return None,
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(rest) = name.to_str().and_then(|s| s.strip_prefix("renderD")) else {
+            continue;
+        };
+        if !rest.chars().all(|c| c.is_ascii_digit()) || rest.is_empty() {
+            continue;
+        }
+        let path = entry.path();
+        // A read_dir name is always NUL-free on Linux, but be safe:
+        // skip anything that would truncate in the C interface.
+        if path.to_string_lossy().contains('\0') {
+            continue;
+        }
+        match std::fs::metadata(&path) {
+            Ok(md) => {
+                let rdev = md.rdev();
+                nodes.push((rdev >> 8, rdev & 0xff, path));
+            }
+            Err(_) => continue, // vanished or unreachable
+        }
+    }
+    nodes.sort();
+    nodes
+        .into_iter()
+        .map(|(_, _, path)| path)
+        .find(|path| is_accessible_rw(path))
+}
+
+/// Whether `path` can be opened r/w by the current process. The
+/// open is closed immediately; a device that exists but refuses the
+/// open (driver gone, permissions/ACL say no) is simply not
+/// accessible.
+fn is_accessible_rw(path: &Path) -> bool {
+    let Some(s) = path.to_str() else { return false };
+    // SAFETY: `s` is converted to a NUL-terminated C string that
+    // outlives the `open` call; the fd returned is closed right away.
+    let c = cstr(s);
+    let fd = unsafe { libc::open(c.as_ptr().cast(), libc::O_RDWR, 0) };
+    if fd < 0 {
         return false;
     }
-    let gid = unsafe { (*grp).gr_gid }; // SAFETY: non-null from getgrnam
-    if nix::unistd::getgid().as_raw() == gid {
-        return true;
-    }
-    nix::unistd::getgroups()
-        .map(|gs| gs.iter().any(|g| g.as_raw() == gid))
-        .unwrap_or(false)
+    // SAFETY: `fd` is the fd `open` just returned (>= 0).
+    unsafe { libc::close(fd) };
+    true
 }
 
 /// The generated `/etc/hosts` (task 8.10): podman's localhost
@@ -2042,25 +2094,15 @@ mod tests {
         }
     }
 
-    /// 3.3: the GPU path — in the `render` group, `/dev/dri` is built
-    /// and the nodes are openable; otherwise the precheck fails
-    /// before the fork with a message naming the group.
+    /// 3.3: the GPU path — `/dev/dri` is built when the host has an
+    /// accessible render node, and the precheck passes on real
+    /// openability (render group **or** a logind ACL — whatever the
+    /// host grants), not on group membership.
     #[test]
-    fn the_gpu_path_follows_the_render_group() {
-        let name = cstr("render");
-        // SAFETY: a valid NUL-terminated name; `getgrnam` returns a
-        // static, libc-owned entry (or NULL).
-        let grp = unsafe { libc::getgrnam(name.as_ptr().cast()) };
-        if grp.is_null() {
-            panic!("no `render` group on this host; cannot test the GPU path");
-        }
-        let gid = unsafe { (*grp).gr_gid }; // SAFETY: non-null from getgrnam
-        let in_render = nix::unistd::getgid().as_raw() == gid
-            || nix::unistd::getgroups()
-                .map(|gs| gs.iter().any(|g| g.as_raw() == gid))
-                .unwrap_or(false);
+    fn the_gpu_path_follows_node_accessibility() {
+        let accessible = super::first_openable_render_node().is_some();
 
-        if in_render {
+        if accessible {
             let (code, out, err) = run_cmd(
                 &[
                     "/bin/sh",
@@ -2088,8 +2130,8 @@ mod tests {
                 "the GPU precheck must fail before the fork (harness exit 2):\n{err}"
             );
             assert!(
-                err.contains("render"),
-                "the precheck error must name the render group:\n{err}"
+                err.contains("renderD"),
+                "the precheck error must name the render nodes:\n{err}"
             );
         }
     }
