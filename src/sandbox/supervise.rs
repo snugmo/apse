@@ -457,7 +457,7 @@ fn handle_open(
     let raw = read_notif_path(pid, path_ptr)
         .with_context(|| format!("reading the open path from pid {pid} (notif {})", notif.id))?;
     let resolved = resolve_notif_path(pid, dirfd, &raw)?;
-    // The chroot path-translation (decision #62): the app runs
+    // The chroot path-translation (decision #63): the app runs
     // chrooted into the new root, so a *relative* openat resolves
     // through `/proc/<pid>/...` to the host-side scratch path
     // (`{scratch}/root/...`) — a string no grant contains, which
@@ -490,7 +490,7 @@ fn handle_open(
     }
 }
 
-/// The chroot path translation (decision #62): strip this run's
+/// The chroot path translation (decision #63): strip this run's
 /// scratch-root prefix (`{scratch}/root`) from a resolved path, so
 /// the host-side string the app's chrooted `openat`s resolve to is
 /// checked as the sandbox-side path the grants were built for.
@@ -854,7 +854,7 @@ mod tests {
     /// A read of a base-granted path goes through the openat
     /// notification and is allowed — the app sees the host's file.
     ///
-    /// decision #62: the chroot path translation. The scratch-root
+    /// decision #63: the chroot path translation. The scratch-root
     /// prefix is stripped component-aligned; a suffix outside every
     /// grant is still denied (the translation narrows, never widens);
     /// `..` in the suffix resolves to nothing the grants contain.

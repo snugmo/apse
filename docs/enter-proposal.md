@@ -17,7 +17,7 @@ The pieces mostly already exist:
   signal forwarding and the `AppKillGuard`; `enter` would reuse it.
 - **A stable per-instance scratch dir**: `/var/tmp/.apse/<inst>` holds
   the built rootfs (`root/`), the carried runtime dir, and the state
-  tree — decision #62's chroot path translation already treats this as
+  tree — decision #63's chroot path translation already treats this as
   the host-side address of the sandbox's filesystem.
 - **The debug precedent**: task 8.7 (`--debug` + the
   `apse_app_ptrace` boolean) already answers "I need to debug inside
@@ -133,7 +133,7 @@ inside its namespaces — but the question is what it runs *with*:
 - **Debugging a sandbox-only failure**: `apse enter buzz 1 -- strace -f
   buzz` — see the actual syscalls/failures *inside* the rootfs, with
   the app's env, without `--debug`'s ptrace dance and without host-
-  side path confusion (decision #62's translation stays internal).
+  side path confusion (decision #63's translation stays internal).
 - **Reproducing "works on my machine" in reverse**: the shell sees the
   exact whitelist rootfs, the exact binds, the exact env — the
   `fc-conflist`-style checks (decision #60) become one command.

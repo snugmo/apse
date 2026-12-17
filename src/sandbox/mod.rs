@@ -869,7 +869,7 @@ fn s_branch(state: RunState, child: Pid) -> Result<i32> {
             {
                 Ok(caps) => {
                     let stop2 = Arc::clone(&stop);
-                    // decision #62: the chroot path translation —
+                    // decision #63: the chroot path translation —
                     // the app's chrooted openats resolve through
                     // /proc to the host-side scratch path; the
                     // supervisor strips this prefix before the
