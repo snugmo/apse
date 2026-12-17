@@ -1,0 +1,20 @@
+# Example apse profile: Firefox (Fedora rpm layout).
+#
+# Install: ~/.config/apse/apps/firefox.toml, then
+#   apse run --app-id firefox --instance-id 1 --wayland -- /usr/lib64/firefox/firefox
+#
+# A browser wants the full GPU stack (WebRender) and a generous /tmp
+# for the shader cache. Firefox's own content sandbox is namespace-
+# based and works inside apse's (unlike Chromium/Electron apps, which
+# need --no-sandbox — see docs/example-profiles.md).
+#
+# NOTE: the private per-app home means a FRESH browser profile per
+# instance by default. For a persistent profile (history/logins),
+# bind the real one — a deliberate exposure, since a browser profile
+# holds session data:
+#   rw_binds = ["/home/you/.mozilla"]
+
+gpu = true
+vulkan = true
+tmp_size_mib = 4096
+ro_binds = ["/usr/lib64/firefox"]
