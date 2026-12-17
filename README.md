@@ -199,6 +199,16 @@ assembles:
     pointing fontconfig at them. The app's fontconfig *cache* is
     **not** shared — it stays in the private `$XDG_CACHE_HOME` (a
     shared writable cache would be a cross-boundary write).
+10b. The profile's **`app_dir`** (decision #63), if set: the app's
+    standalone dir (downloaded and extracted, not installed) is bound
+    read-only at the conventional in-sandbox path `/opt/apse/<app-id>`
+    — the flatpak `/app` idea, apse-shaped. The app is then launched
+    from that fixed path regardless of where its files live on the
+    host, so a profile is portable (no personal paths). This is the
+    **rename** bind the plain binds never do (host source ≠ target);
+    step 3 therefore *skips* the host's `/opt` bind so the skeleton
+    `/opt` stays a writable dir the target can be created in (the
+    trade-off: the host's `/opt` content is invisible to that app).
 11. **The swap**: `A` `chdir`s into the new root and `chroot`s on it.
     Every bind was resolved against the host's root before this step;
     after it, the scratch — and `/var`, `/boot`, `/srv`, `/media`,
@@ -212,7 +222,8 @@ disagree) is a default-deny `CapabilitySet`: **Read** on `/`, `/usr`,
 `/lib`, `/lib64`, `/bin`, `/sbin`, `/etc`, `/proc`, `/sys` (all dirs of
 the whitelist root — the usrmerge names are redundant with `/` but
 harmless: the rules are inode-based), and on `/opt` when the layout
-gives it its own tree (item 3's lstat rule);
+gives it its own tree (item 3's lstat rule) or the profile carries an
+`app_dir` (item 10b — the app reads its code from `/opt/apse/<app-id>`);
 **read-write** on `/dev`, `/tmp`, the per-instance dir, and `$HOME`; the
 profile's `ro_binds` (read), `rw_binds` (read-write), `unix_sockets`
 (connect). The host netns stays shared by default (`--network=none` adds
@@ -600,6 +611,13 @@ ro_binds = ["/opt/rustrover"]
 # Extra writable binds, on top of the app's private
 # per-app home/XDG tree (decision #43).
 rw_binds = []
+
+# A standalone app you downloaded and extracted (not installed):
+# the dir is bound read-only at the conventional in-sandbox path
+# /opt/apse/<app-id> and the app is launched from there (decision
+# #63) — portable profiles, no personal paths. For an *installed*
+# app's dir, use ro_binds instead.
+# app_dir = "/home/you/apps/foo"
 
 # Environment variables added for the app, on top of the session env.
 [env]

@@ -197,7 +197,10 @@ it before non-trivial changes (the full write-ups live in
   includes it via `prefix="xdg"` — no `/etc` interaction, which the
   host's root-owned `/etc` makes impossible for a user-uid build);
   no fontconfig cache sharing — the cache stays in the private
-  `$XDG_CACHE_HOME`),
+  `$XDG_CACHE_HOME`), and the `app_dir` **rename bind** (decision
+  #63: a standalone app dir bound read-only at the conventional
+  `/opt/apse/<app-id>`; `host_trees` skips the host's `/opt` bind so
+  the skeleton stays writable for the target),
   `vulkan` (the `--vulkan` ICD/layer wiring — decision #56: the
   host-side scan of `/usr/share/vulkan/icd.d` that produces the
   app's explicit `VK_ICD_FILENAMES`/`VK_LAYER_PATH`, each manifest's
@@ -222,8 +225,9 @@ it before non-trivial changes (the full write-ups live in
   build replaces, and fork+`chdir(cwd)`+exec apps (foot's `slave_spawn`)
   would otherwise die on the vanished path — sd-notify, #33)
 - `src/profile/` — per-app TOML profiles (`gpu`, `ro_binds`, `rw_binds`,
-  `env`, …; `deny_unknown_fields`; the app's home is always the
-  private per-app tree — #43/#44)
+  `app_dir` (decision #63 — a standalone app dir rename-bound at
+  `/opt/apse/<app-id>`), `env`, …; `deny_unknown_fields`; the app's
+  home is always the private per-app tree — #43/#44)
 - `src/systemd.rs` — the transient session-bus scope (phase 6.1, #35)
 - `src/ps.rs` — the `ps` subcommand's listing (phase 11, decision
   #58): one row per per-instance runtime dir under

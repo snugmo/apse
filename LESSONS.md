@@ -1740,3 +1740,26 @@ write-up.
     that a kernel filesystem populated, expect internal nodes with
     hostile modes and fix them before the recursive removal.
     — *the confined Firefox run, 2026-12-17 (`f5e0a25`).*
+
+126. **A `capability_set` grant for a sandbox-only path must key on
+    the *current view's* existence — S and B disagree on purpose, and
+    `allow_path` turns a missing path into a hard error.** The
+    capability set is built identically in S (the supervisor, forked
+    pre-build, never chrooted) and B (post-build, pre-exec), from one
+    pure function. That works for host paths, but a path the *build
+    creates* — `/run/host/user-fonts` (#113), `/opt/apse/<app-id>`
+    (decision #63's mount point) — exists only in B's view: S sees the
+    host root, where it does not exist, and nono's `allow_path`
+    hard-fails on a missing path. The unguarded grant killed the
+    supervisor ("capability set unavailable … Path does not exist"),
+    and the LESSONS #113 cascade followed: the seccomp-notify filter
+    still trapped the app's syscalls with no responder → default
+    ENOSYS → the dynamic loader failed (`libtinfo.so.6: cannot open
+    shared object file`, exit 127) — a loader error that looked like a
+    separate bug but was the disabled-supervisor symptom. The guard
+    (`user_fonts_target_exists`, `app_dir_mount_point_exists`) answers
+    per view: S skips the grant, B makes it. **The general rule:**
+    any grant whose path is created by the rootfs build needs a
+    view-differing existence guard, or the S-side build of the shared
+    pure function dies before B ever runs.
+    — *the app_dir field run, 2026-12-17.*

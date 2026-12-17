@@ -3,20 +3,27 @@
 #
 # This is the shape for apps you grab as a tarball/zip and unpack into
 # e.g. ~/apps/ (Discord, BitWarden, and the many Electron apps that
-# ship no package). The app's *binary* lives in the home tree, so the
-# profile binds that one dir read-only — nothing else about the install
-# is special.
+# ship no package). `app_dir` binds the extracted dir read-only at the
+# conventional in-sandbox path /opt/apse/discord (decision #63 — the
+# flatpak /app idea, apse-shaped), so the profile is portable: no
+# personal paths inside the sandbox, and the app is launched from a
+# fixed conventional path on every host.
 #
 # Install: ~/.config/apse/apps/discord.toml, then (adjust the path to
 # wherever you extracted it):
 #   apse run --app-id discord --instance-id 1 --wayland -- \
-#     /home/you/apps/discord/Discord --no-sandbox
+#     /opt/apse/discord/Discord --no-sandbox
 #
 # Discord is Electron/Chromium: it needs --no-sandbox inside apse (the
 # setuid-helper problem — the standard Chromium-in-a-sandbox
 # workaround), and it wants the full GPU stack + a big /tmp.
 #
-# NOTE: the private per-app home means a FRESH Discord config per
+# NOTE 1: with an app_dir the host's /opt is NOT bound into the
+# sandbox (the mount point needs a writable dir to live in), so the
+# host's /opt content is invisible to this app. Fine for a standalone
+# app's own dir; if you need both, use ro_binds instead.
+#
+# NOTE 2: the private per-app home means a FRESH Discord config per
 # instance by default. For a persistent login/config, bind the real
 # one — a deliberate exposure (it holds session data):
 #   rw_binds = ["/home/you/.config/discord"]
@@ -24,7 +31,5 @@
 gpu = true
 vulkan = true
 tmp_size_mib = 2048
-# The extracted app dir, read-only. The bind's *source* is the host
-# path (canonicalized); the *target* is the same absolute path inside
-# the new root — so the app finds its binary where you told it to.
-ro_binds = ["/home/you/apps/discord"]
+# The extracted app dir, bound read-only at /opt/apse/discord.
+app_dir = "/home/you/apps/discord"

@@ -267,31 +267,35 @@ Notes:
 
 The shape for apps you **download and extract** rather than install —
 the tarball/zip desktop apps with no package: Discord, BitWarden, and
-the many Electron apps that ship a single unpacked directory. The app's
-binary lives under your home (e.g. `~/apps/`), so the profile binds
-that one dir read-only; nothing else about the install is special.
+the many Electron apps that ship a single unpacked directory. The
+profile declares the extraction dir with **`app_dir`** (decision #63):
+it is bound read-only at the conventional in-sandbox path
+`/opt/apse/<app-id>` — the flatpak `/app` idea, apse-shaped — and the
+app is launched from there. Nothing else about the install is special.
 
 ```toml
 # ~/.config/apse/apps/discord.toml
 gpu = true
 vulkan = true
 tmp_size_mib = 2048
-ro_binds = ["/home/you/apps/discord"]   # wherever you extracted it
+app_dir = "/home/you/apps/discord"   # wherever you extracted it
 ```
 
 ```sh
 apse run --app-id discord --instance-id 1 --wayland -- \
-  /home/you/apps/discord/Discord --no-sandbox
+  /opt/apse/discord/Discord --no-sandbox
 ```
 
 Notes:
-- The bind's **source** is the host path (canonicalized); the
-  **target** is the same absolute path inside the new root — so the
-  app finds its binary exactly where you told it. A bind under the
-  home shadows the private-home bind for that subpath (the private
-  tree stays reachable at its own path), which is what makes this
-  work: the app's `~/apps/...` path resolves to the *bound* dir, not
-  the empty private home.
+- The bind is a **rename** bind: the source is the host path
+  (canonicalized), the target is the conventional `/opt/apse/<app-id>`
+  — so the profile is portable (no personal paths inside the sandbox)
+  and every host agrees on where the app lives. The bind is
+  read-only (an app dir is the app's *code*, never its data).
+- With an `app_dir` the host's `/opt` is *not* bound into the sandbox
+  (the target needs a writable dir to live in) — the host's `/opt`
+  content is invisible to that app. Fine for a standalone app's own
+  dir; if you need both, don't use `app_dir` (use `ro_binds` instead).
 - Discord/BitWarden are Electron/Chromium: `--no-sandbox` inside apse
   (the setuid-helper problem — the standard Chromium-in-a-sandbox
   workaround), full GPU stack, big `/tmp`.
@@ -300,7 +304,7 @@ Notes:
   exposure (it holds session data):
   `rw_binds = ["/home/you/.config/discord"]`.
 - BitWarden is the same shape with its own extracted dir and
-  `ro_binds = ["/home/you/apps/bitwarden"]`.
+  `app_dir = "/home/you/apps/bitwarden"`.
 
 ---
 
