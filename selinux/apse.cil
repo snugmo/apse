@@ -898,7 +898,16 @@
 ; the new root before re-creating it as a link (`rmdir(2)` is a
 ; dedicated hook: `remove_name` on the parent *and* `rmdir` on
 ; the dir).
-(allow apse_t tmpfs_t (dir (add_name create getattr remove_name rmdir search setattr write)))
+; `mounton`: the user-fonts overlay (decision #60) mounts over a dir
+; on the fresh /run tmpfs (`/run/host/user-fonts`) — the mount-on
+; check lands on this type's dirs. The fresh tmpfs carries the
+; unlabeled-mount default `tmpfs_t` (the `/tmp` relabel to
+; `apse_tmp_t` covers the app's /tmp, not the build's /run). Found
+; by the first confined Firefox run 2026-12-17: the overlay mount
+; returned EACCES with no AVC (the mount-on check fails before the
+; audit hook for an overlay's compound mount) — the `--no-selinux`
+; run mounts it fine, confirming SELinux is the cause.
+(allow apse_t tmpfs_t (dir (add_name create getattr remove_name rmdir search setattr write mounton)))
 ; the app's `wl_shm` buffer: foot `memfd_create`s its pixel pool and
 ; passes the fd to the relay over the downstream socket (SCM_RIGHTS).
 ; That memfd is an anonymous inode in the sandbox's fresh `/dev/shm`
@@ -1050,6 +1059,19 @@
 (allow apse_t config_home_t (file (relabelfrom)))
 ; setattr: chmod of created dirs (mode 0700) and of the sockets
 ; (bind_listener sets 0600)
+; `mounton`: the rootfs build bind-mounts the carried /dev nodes
+; (the scratch `{scratch}/dev/<node>` files — `user_tmp_t` under
+; /var/tmp) over the fresh root's /dev, and the per-instance /etc
+; single-file binds (task 8.10) mount over /etc targets; every
+; bind target's `mounton` check lands on this type. The explicit
+; grant, not the `file_type` attribute one above: a module type
+; joins no base attribute (LESSONS #53), so the attribute rule
+; never reaches `user_tmp_t`. Found by the first confined-mode
+; Firefox run 2026-12-17 (the `--no-gpu`/`--no-vulkan` path was
+; the first `apse run` under the *current* module on this box —
+; the earlier runs predate the module's /var/tmp scratch layout).
+(allow apse_t user_tmp_t (dir (mounton)))
+(allow apse_t user_tmp_t (file (mounton)))
 (allow apse_t user_tmp_t (dir (create getattr open search read write add_name remove_name rmdir setattr)))
 ; `relabelfrom`: the pdeathsig-restore shim's relabel to
 ; `apse_shim_t` (below) starts from this type — the `.so` is
