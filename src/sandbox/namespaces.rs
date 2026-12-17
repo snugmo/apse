@@ -333,6 +333,7 @@ mod tests {
             gpu: false,
             vulkan: false,
             profile: crate::profile::Profile::adhoc(),
+            config: crate::profile::Config::default(),
             wayland: None,
             debug: false,
             machine_id: Default::default(),

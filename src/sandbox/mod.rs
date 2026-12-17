@@ -62,6 +62,11 @@ pub(crate) struct SandboxConfig {
     pub network: namespaces::NetworkMode,
     /// The app profile (TOML file, built-in, or the ad-hoc default).
     pub profile: crate::profile::Profile,
+    /// The global config (`~/.config/apse/config.toml`, decision
+    /// #64): the app-dir discovery tiers. Loaded once in `main`
+    /// (a malformed file is a hard error) and carried here so the
+    /// sandbox resolves the app dir from the same view S and B use.
+    pub config: crate::profile::Config,
     /// The final GPU decision: the profile's value unless overridden
     /// by `--gpu`/`--no-gpu`.
     pub gpu: bool,
@@ -143,6 +148,14 @@ struct RunState<'a> {
     /// run has no Vulkan. Computed in `build_run_state` (the
     /// host-side scan) and carried into the app's env at B's exec.
     vulkan_icds: Vec<String>,
+    /// The resolved standalone app dir (decision #63/#64): the
+    /// profile's explicit `app_dir`, or the first discovery tier
+    /// that contains `<app-id>`, or `None`. Resolved once in
+    /// `build_run_state` (host-side, before the fork) so S and B
+    /// agree by construction — the build (`bind_app_dir`, the
+    /// `host_trees` skip) and the capability grants both key off
+    /// this one value.
+    app_dir: Option<String>,
     shim: Option<std::path::PathBuf>,
     sandbox_runtime: String,
     tagged: Option<crate::wayland::TaggedWayland>,
@@ -267,6 +280,14 @@ fn build_run_state<'a>(command: &'a [OsString], config: &'a SandboxConfig) -> Re
     } else {
         Vec::new()
     };
+    // The standalone app dir (decisions #63/#64): resolved once,
+    // host-side, before the fork — the profile's explicit `app_dir`
+    // or the first discovery tier that contains the app-id. Carried
+    // on the RunState so the build (bind_app_dir, the host_trees
+    // skip) and the capability grants agree by construction; the
+    // mount-point grant still keys on the per-view existence guard
+    // (S never sees the mount point, B does — LESSONS #126).
+    let app_dir = crate::profile::resolve_app_dir(&config.app_id, &config.profile, &config.config)?;
     // The per-instance runtime dir on the host: created before the
     // fork, so A can bind it into the fresh `/run` (it is also the
     // home of the tagged Wayland socket).
@@ -405,6 +426,7 @@ fn build_run_state<'a>(command: &'a [OsString], config: &'a SandboxConfig) -> Re
         runtime_dir,
         runtime_dir_preexisting,
         vulkan_icds,
+        app_dir,
         shim,
         sandbox_runtime,
         tagged,
@@ -482,7 +504,7 @@ fn a_branch(state: RunState) -> ! {
         error!("cgroup namespace setup failed: {e:#}");
         std::process::exit(126);
     }
-    if let Err(e) = mounts::build_rootfs(state.config) {
+    if let Err(e) = mounts::build_rootfs(state.config, state.app_dir.as_deref()) {
         error!("rootfs construction failed: {e:#}");
         std::process::exit(126);
     }
@@ -726,9 +748,12 @@ fn b_branch(state: RunState) -> ! {
         // drives both floors, install the combined
         // filter first, then the Landlock floor (the
         // filter must precede Landlock — decision #22).
-        let caps =
-            policy::capability_set(state.config, std::path::Path::new(&state.sandbox_runtime))
-                .context("building the app's capability set")?;
+        let caps = policy::capability_set(
+            state.config,
+            std::path::Path::new(&state.sandbox_runtime),
+            state.app_dir.as_deref(),
+        )
+        .context("building the app's capability set")?;
         let notify = policy::apply(&caps, !state.config.debug)
             .context("installing the seccomp-notify filter + Landlock floor")?;
         // Hand the listener up to the supervisor
@@ -865,8 +890,11 @@ fn s_branch(state: RunState, child: Pid) -> Result<i32> {
                 std::process::id(),
                 notify.as_raw_fd()
             );
-            match policy::capability_set(state.config, std::path::Path::new(&state.sandbox_runtime))
-            {
+            match policy::capability_set(
+                state.config,
+                std::path::Path::new(&state.sandbox_runtime),
+                state.app_dir.as_deref(),
+            ) {
                 Ok(caps) => {
                     let stop2 = Arc::clone(&stop);
                     // decision #63: the chroot path translation —
@@ -1831,6 +1859,7 @@ mod tests {
             instance_id: "1".to_string(),
             network: NetworkMode::Shared,
             profile: crate::profile::Profile::adhoc(),
+            config: crate::profile::Config::default(),
             gpu: false,
             vulkan: false,
             wayland: Some(WaylandSpec {
@@ -2019,6 +2048,7 @@ print('CONNECT-OK')";
                             instance_id: "1".to_string(),
                             network: NetworkMode::Shared,
                             profile: crate::profile::Profile::adhoc(),
+                            config: crate::profile::Config::default(),
                             gpu: false,
                             vulkan: false,
                             wayland: None,
@@ -2030,6 +2060,7 @@ print('CONNECT-OK')";
                 );
                 p
             },
+            config: crate::profile::Config::default(),
             gpu: false,
             vulkan: false,
             wayland: None,
@@ -2110,6 +2141,7 @@ print('CONNECT-OK')";
             instance_id: "1".to_string(),
             network: NetworkMode::Shared,
             profile: crate::profile::Profile::adhoc(),
+            config: crate::profile::Config::default(),
             gpu: false,
             vulkan: false,
             wayland: None,
@@ -2159,6 +2191,7 @@ print('CONNECT-OK')";
             instance_id: "1".to_string(),
             network: NetworkMode::Shared,
             profile: crate::profile::Profile::adhoc(),
+            config: crate::profile::Config::default(),
             gpu: false,
             vulkan: false,
             wayland: None,

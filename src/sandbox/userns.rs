@@ -689,6 +689,7 @@ pub(crate) mod tests {
             instance_id: "1".to_string(),
             network: crate::sandbox::namespaces::NetworkMode::Shared,
             profile: crate::profile::Profile::adhoc(),
+            config: crate::profile::Config::default(),
             gpu: false,
             vulkan: false,
             wayland: None,

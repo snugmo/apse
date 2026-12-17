@@ -90,6 +90,9 @@ fn main() -> Result<()> {
                 Some(p) => p,
                 None => profile::Profile::adhoc(),
             };
+            // The global config (decision #64 — the app-dir
+            // discovery tiers; a malformed file is a hard error).
+            let cfg = profile::load_config()?.unwrap_or_default();
             let gpu = if args.gpu {
                 true
             } else if args.no_gpu {
@@ -128,6 +131,7 @@ fn main() -> Result<()> {
                     _ => sandbox::namespaces::NetworkMode::Shared,
                 },
                 profile,
+                config: cfg,
                 gpu,
                 vulkan,
                 wayland,

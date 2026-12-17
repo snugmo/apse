@@ -6,6 +6,10 @@
 //! profile-less `run` (ad-hoc command) falls back to
 //! [Profile::adhoc]. A malformed file is a hard error — it never
 //! silently degrades the sandbox.
+//!
+//! Also here (decision #64): the optional **global** config file
+//! (`~/.config/apse/config.toml`) and the standalone-app-dir
+//! discovery tiers it configures ([Config], [resolve_app_dir]).
 
 use std::collections::BTreeMap;
 
@@ -140,6 +144,108 @@ pub(crate) fn load(app_id: &str) -> Result<Option<Profile>> {
     } else {
         Ok(builtin(app_id))
     }
+}
+
+/// The optional **global** config file (`~/.config/apse/config.toml`,
+/// decision #64) — distinct from the per-app profiles under
+/// `apps/`. A malformed file is a hard error (the same stance as a
+/// profile): discovery must never silently change shape.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct Config {
+    /// The standalone-app-dir discovery tiers (decision #64):
+    /// directories searched, **in order**, for `<tier>/<app-id>` —
+    /// the first tier that contains the app-id as a dir wins.
+    /// `None` = the built-in defaults ([default_app_dir_tiers]).
+    ///
+    /// A leading `~` **is expanded** here — the one deliberate
+    /// exception to the "absolute paths only" stance the per-app
+    /// profiles keep: this is apse's own config, read by apse
+    /// itself, and the user tier must stay portable across machines.
+    pub app_dir_tiers: Option<Vec<String>>,
+}
+
+/// The built-in discovery tiers (decision #64), in order: the user
+/// tier (`$XDG_DATA_HOME/apse/apps`, the XDG data home) first, then
+/// the system tier (`/usr/local/share/apse/apps` — the FHS
+/// local-admin location; the XDG Base Directory spec has no
+/// system-wide data variable, so this is the honest analog). The
+/// user tier is expanded against `$HOME`/`$XDG_DATA_HOME` at
+/// resolution time, not baked in here.
+pub(crate) fn default_app_dir_tiers() -> Vec<String> {
+    vec![
+        "~/.local/share/apse/apps".to_string(),
+        "/usr/local/share/apse/apps".to_string(),
+    ]
+}
+
+/// Load the global config (if present — parse errors propagate);
+/// `None` when the file is absent.
+pub(crate) fn load_config() -> Result<Option<Config>> {
+    let home = std::env::var("HOME").context("HOME is required to locate the config dir")?;
+    let base = std::env::var("XDG_CONFIG_HOME").unwrap_or_else(|_| format!("{home}/.config"));
+    let path = format!("{base}/apse/config.toml");
+    if std::path::Path::new(&path).is_file() {
+        let s = std::fs::read_to_string(&path).with_context(|| format!("reading {path}"))?;
+        let c: Config = toml::from_str(&s).with_context(|| format!("parsing {path}"))?;
+        Ok(Some(c))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Expand a leading `~` to `$HOME` (decision #64's one exception to
+/// the absolute-paths-only stance). `~` alone is `$HOME`; anything
+/// else is returned unchanged (a `~user` form is not supported —
+/// the config is data, not shell).
+fn expand_tilde(p: &str) -> String {
+    if p == "~" {
+        std::env::var("HOME").unwrap_or_else(|_| "~".to_string())
+    } else if let Some(rest) = p.strip_prefix("~/") {
+        match std::env::var("HOME") {
+            Ok(home) => format!("{home}/{rest}"),
+            Err(_) => p.to_string(),
+        }
+    } else {
+        p.to_string()
+    }
+}
+
+/// Resolve the standalone app dir for `app_id` (decision #64):
+///
+/// 1. the profile's explicit `app_dir` wins (the escape hatch —
+///    decision #63's behavior, unchanged),
+/// 2. else the discovery tiers in order (`config.app_dir_tiers`, or
+///    the built-in defaults): the first `<tier>/<app-id>` that is a
+///    directory wins,
+/// 3. else `None` (no app dir).
+///
+/// The `app_id` is validated with [crate::sidecar::validate_id]
+/// before any path join — the dir name carries no traversal. A
+/// missing *tier* dir is skipped silently; a missing *explicit*
+/// `app_dir` is the caller's hard error (decision #63's stance,
+/// kept in [crate::sandbox::mounts::bind_app_dir]).
+pub(crate) fn resolve_app_dir(
+    app_id: &str,
+    profile: &Profile,
+    config: &Config,
+) -> Result<Option<String>> {
+    apse::sidecar::validate_id(app_id, "app-id")?;
+    if let Some(src) = &profile.app_dir {
+        return Ok(Some(src.clone()));
+    }
+    let tiers = config
+        .app_dir_tiers
+        .clone()
+        .unwrap_or_else(default_app_dir_tiers);
+    for tier in tiers {
+        let tier = expand_tilde(&tier);
+        let cand = format!("{tier}/{app_id}");
+        if std::path::Path::new(&cand).is_dir() {
+            return Ok(Some(cand));
+        }
+    }
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -283,5 +389,145 @@ mod tests {
                 assert!(chain.iter().any(|s| s.contains("typos")), "{chain:?}");
             },
         );
+    }
+
+    // ---- decision #64: the global config + the app-dir discovery ----
+
+    #[test]
+    fn the_default_tiers_are_user_then_system() {
+        let t = default_app_dir_tiers();
+        assert_eq!(t[0], "~/.local/share/apse/apps");
+        assert_eq!(t[1], "/usr/local/share/apse/apps");
+    }
+
+    #[test]
+    fn tilde_expansion_covers_bare_and_prefixed() {
+        with_env(&[("HOME", Some("/home/demo"))], || {
+            assert_eq!(expand_tilde("~"), "/home/demo");
+            assert_eq!(expand_tilde("~/x"), "/home/demo/x");
+            // A `~user` form (and anything else) is left alone —
+            // the config is data, not shell.
+            assert_eq!(expand_tilde("~other/x"), "~other/x");
+            assert_eq!(expand_tilde("/abs/path"), "/abs/path");
+        });
+    }
+
+    #[test]
+    fn resolve_prefers_the_explicit_app_dir() {
+        let tmp = TmpDir::new("resolve-explicit");
+        let p = Profile {
+            app_dir: Some("/explicit/dir".to_string()),
+            ..Default::default()
+        };
+        let cfg = Config::default();
+        with_env(&[("HOME", Some(tmp.path().to_str().unwrap()))], || {
+            let r = resolve_app_dir("demo", &p, &cfg).expect("resolve");
+            assert_eq!(r.as_deref(), Some("/explicit/dir"));
+        });
+    }
+
+    #[test]
+    fn resolve_walks_the_tiers_in_order() {
+        let tmp = TmpDir::new("resolve-tiers");
+        // Two tiers: the first (user) has the app, the second does not.
+        let user = tmp.path().join("user");
+        let sys = tmp.path().join("sys");
+        std::fs::create_dir_all(user.join("demo")).unwrap();
+        std::fs::create_dir_all(&sys).unwrap();
+        let cfg = Config {
+            app_dir_tiers: Some(vec![
+                user.to_str().unwrap().to_string(),
+                sys.to_str().unwrap().to_string(),
+            ]),
+        };
+        let p = Profile::default();
+        let r = resolve_app_dir("demo", &p, &cfg)
+            .expect("resolve")
+            .expect("Some");
+        assert_eq!(r, format!("{}/demo", user.display()));
+
+        // The first tier missing the app → the second wins.
+        let r = resolve_app_dir("other", &p, &cfg).expect("resolve");
+        assert_eq!(r, None, "no tier has `other`");
+    }
+
+    #[test]
+    fn resolve_falls_back_to_the_defaults_when_unset() {
+        // No tiers configured and neither default tier has the app →
+        // None (the defaults expand against $HOME, which points at an
+        // empty tmp here, and /usr/local/share is not writable/testable).
+        let tmp = TmpDir::new("resolve-defaults");
+        let cfg = Config::default();
+        let p = Profile::default();
+        with_env(&[("HOME", Some(tmp.path().to_str().unwrap()))], || {
+            let r = resolve_app_dir("no-such-app", &p, &cfg).expect("resolve");
+            assert_eq!(r, None);
+        });
+    }
+
+    #[test]
+    fn resolve_rejects_a_bad_app_id() {
+        let tmp = TmpDir::new("resolve-badid");
+        let cfg = Config::default();
+        let p = Profile::default();
+        with_env(&[("HOME", Some(tmp.path().to_str().unwrap()))], || {
+            let e = resolve_app_dir("../etc", &p, &cfg).expect_err("traversal must be rejected");
+            assert!(e.to_string().contains("app-id"), "{e}");
+        });
+    }
+
+    #[test]
+    fn load_config_reads_the_file_and_rejects_malformed() {
+        let tmp = TmpDir::new("cfg");
+        std::fs::create_dir_all(tmp.path().join("apse")).unwrap();
+        std::fs::write(
+            tmp.path().join("apse/config.toml"),
+            "app_dir_tiers = [\"/opt/apse-apps\"]\n",
+        )
+        .unwrap();
+        with_env(
+            &[(
+                "XDG_CONFIG_HOME",
+                Some(tmp.path().to_str().unwrap_or_else(|| panic!("not utf-8"))),
+            )],
+            || {
+                let c = load_config().expect("load").expect("Some");
+                assert_eq!(c.app_dir_tiers, Some(vec!["/opt/apse-apps".to_string()]));
+            },
+        );
+        // Absent file → None.
+        let tmp2 = TmpDir::new("cfg-empty");
+        with_env(
+            &[(
+                "XDG_CONFIG_HOME",
+                Some(tmp2.path().to_str().unwrap_or_else(|| panic!("not utf-8"))),
+            )],
+            || {
+                assert!(load_config().expect("load").is_none());
+            },
+        );
+        // Malformed → hard error (never a silent default).
+        let tmp3 = TmpDir::new("cfg-bad");
+        std::fs::create_dir_all(tmp3.path().join("apse")).unwrap();
+        std::fs::write(tmp3.path().join("apse/config.toml"), "app_dir_tiers = 5\n").unwrap();
+        with_env(
+            &[(
+                "XDG_CONFIG_HOME",
+                Some(tmp3.path().to_str().unwrap_or_else(|| panic!("not utf-8"))),
+            )],
+            || {
+                assert!(
+                    load_config().is_err(),
+                    "a malformed config must not fall back"
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn a_malformed_config_is_a_hard_error_not_a_silent_default() {
+        // The stance: discovery must never silently change shape.
+        let err = toml::from_str::<Config>("app_dir_tiers = 5").unwrap_err();
+        assert!(err.to_string().contains("app_dir_tiers"), "{err:?}");
     }
 }

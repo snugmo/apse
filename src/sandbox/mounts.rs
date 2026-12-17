@@ -757,7 +757,7 @@ fn machine_id_for(cfg: &SandboxConfig) -> Option<String> {
 /// in A: after the user/mount/pid/**cgroup** namespaces (the
 /// cgroup ns must be unshared *before* the build — decision #12)
 /// and before the second fork.
-pub(crate) fn build_rootfs(cfg: &SandboxConfig) -> Result<()> {
+pub(crate) fn build_rootfs(cfg: &SandboxConfig, app_dir: Option<&str>) -> Result<()> {
     let uid = nix::unistd::getuid().as_raw();
     let home = std::env::var("HOME").context("HOME is required for the private home")?;
     let scratch = rootfs_scratch_dir(cfg);
@@ -786,14 +786,11 @@ pub(crate) fn build_rootfs(cfg: &SandboxConfig) -> Result<()> {
     new_root(&root, &home)?;
     // 3) The host trees the app sees: /usr, /etc, /opt and the
     //    usrmerge names (bound; in-root links re-created). When the
-    //    profile carries an `app_dir`, `/opt` is left to that bind
-    //    (the skeleton placeholder stays writable so the rename-bind
-    //    target can be created under it).
-    let skip: &[&str] = if cfg.profile.app_dir.is_some() {
-        &["opt"]
-    } else {
-        &[]
-    };
+    //    run has an app dir (explicit or discovered — decision
+    //    #63/#64), `/opt` is left to that bind (the skeleton
+    //    placeholder stays writable so the rename-bind target can be
+    //    created under it).
+    let skip: &[&str] = if app_dir.is_some() { &["opt"] } else { &[] };
     host_trees(&root, skip)?;
     // 4) The volatile trees on the new root: /dev (+ a fresh
     //    devpts instance, /dev/shm, the GPU), /sys (devices/ +
@@ -832,7 +829,7 @@ pub(crate) fn build_rootfs(cfg: &SandboxConfig) -> Result<()> {
     // the flatpak /app idea, apse-shaped. The target lives under the
     // skeleton `/opt` [host_trees] left unbound for it (see the
     // `skip` above); after bind_profile, before the swap.
-    bind_app_dir(&root, &cfg.app_id, &cfg.profile)?;
+    bind_app_dir(&root, &cfg.app_id, app_dir)?;
     // 7) The swap: the assembled root becomes the process root.
     //    Every bind source was resolved against the host root
     //    before this; after it, the scratch — and everything the
@@ -1648,29 +1645,32 @@ pub(crate) fn app_dir_mount_point_exists(app_id: &str) -> bool {
     Path::new(&app_dir_mount_point(app_id)).is_dir()
 }
 
-/// Bind the profile's `app_dir` (a standalone app the user downloaded
-/// and extracted, not installed) read-only at the conventional
-/// `/opt/apse/<app-id>` path. This is the **rename** bind the plain
-/// `ro_binds`/`rw_binds` never do: the host source and the in-sandbox
-/// target differ, so the app finds its binary at a fixed conventional
-/// path instead of wherever it was extracted.
+/// Bind the run's `app_dir` (a standalone app the user downloaded and
+/// extracted, not installed — decision #63/#64) read-only at the
+/// conventional `/opt/apse/<app-id>` path. This is the **rename** bind
+/// the plain `ro_binds`/`rw_binds` never do: the host source and the
+/// in-sandbox target differ, so the app finds its binary at a fixed
+/// conventional path instead of wherever it was extracted.
 ///
 /// The target sits under `/opt`. [host_trees] **skips** the host's
-/// `/opt` bind when a profile carries an `app_dir`, so the skeleton
-/// `/opt` stays a plain writable tmpfs dir the target can be created
-/// in — a root-owned host `/opt` bind could never host it (EACCES).
-/// The trade-off: the host's `/opt` content is then invisible to the
-/// app. A missing source dir is a hard error (the profile named a
+/// `/opt` bind when the run has an app dir, so the skeleton `/opt`
+/// stays a plain writable tmpfs dir the target can be created in — a
+/// root-owned host `/opt` bind could never host it (EACCES). The
+/// trade-off: the host's `/opt` content is then invisible to the app.
+/// `src` is the **resolved** source (decision #63/#64: the profile's
+/// explicit `app_dir`, or the first discovery tier that contains the
+/// app-id — `profile::resolve_app_dir`); `None` = no app dir, no
+/// bind. A missing source dir is a hard error (the profile named a
 /// path that does not exist — the same stance as a bad `ro_binds`
-/// entry). Read-only: an app dir is the app's *code*, never its data.
-fn bind_app_dir(root: &str, app_id: &str, prof: &crate::profile::Profile) -> Result<()> {
-    let Some(src) = &prof.app_dir else {
+/// entry; a *discovered* dir always exists by construction, so this
+/// only fires for an explicit one). Read-only: an app dir is the
+/// app's *code*, never its data.
+fn bind_app_dir(root: &str, app_id: &str, src: Option<&str>) -> Result<()> {
+    let Some(src) = src else {
         return Ok(());
     };
     if !Path::new(src).is_dir() {
-        bail!(
-            "profile app_dir {src:?} is not a directory (the profile named a path that does not exist)"
-        );
+        bail!("app_dir {src:?} is not a directory (the profile named a path that does not exist)");
     }
     let mp = app_dir_mount_point(app_id);
     let tgt = format!("{root}{mp}");
@@ -1693,12 +1693,12 @@ fn bind_app_dir(root: &str, app_id: &str, prof: &crate::profile::Profile) -> Res
 /// [host_trees] re-creates exactly the links whose target stays
 /// inside the new root.
 ///
-/// One exception, and policy.rs accounts for it: an `app_dir`
-/// profile makes [host_trees] **skip** the host's `/opt` bind, so
-/// B's `/opt` is the skeleton tmpfs dir while S's is the host's —
-/// the views no longer agree, but the grant is then unconditional
-/// anyway (the app reads its code from `/opt/apse/<app-id>` in
-/// both views).
+/// One exception, and policy.rs accounts for it: a run with an app
+/// dir (explicit or discovered — decision #63/#64) makes
+/// [host_trees] **skip** the host's `/opt` bind, so B's `/opt` is
+/// the skeleton tmpfs dir while S's is the host's — the views no
+/// longer agree, but the grant is then unconditional anyway (the
+/// app reads its code from `/opt/apse/<app-id>` in both views).
 pub(crate) fn opt_is_bind() -> bool {
     let Ok(meta) = std::fs::symlink_metadata("/opt") else {
         return false; // no /opt: no entry in the new root, no grant
@@ -1754,6 +1754,7 @@ mod tests {
             gpu,
             vulkan: false,
             profile: p,
+            config: crate::profile::Config::default(),
             wayland: None,
             debug: false,
             machine_id: Default::default(),

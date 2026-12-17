@@ -39,7 +39,11 @@ const BASE_READ: &[&str] = &[
 /// Landlock floor binds in B; for the default XDG it equals the
 /// host path, for a divergent XDG it does not (decision #28, the
 /// Phase-5 path translation).
-pub(crate) fn capability_set(config: &SandboxConfig, instance_dir: &Path) -> Result<CapabilitySet> {
+pub(crate) fn capability_set(
+    config: &SandboxConfig,
+    instance_dir: &Path,
+    app_dir: Option<&str>,
+) -> Result<CapabilitySet> {
     let mut caps = CapabilitySet::new();
     for p in BASE_READ {
         caps = caps
@@ -55,7 +59,8 @@ pub(crate) fn capability_set(config: &SandboxConfig, instance_dir: &Path) -> Res
     // already-granted `/usr` — and a link into `/var` resolves to
     // an empty stand-in, which needs nothing.
     //
-    // An `app_dir` overrides that logic: the mount point lives under
+    // A resolved app dir (explicit or discovered — decision
+    // #63/#64) overrides that logic: the mount point lives under
     // `/opt` in **both** views (S: the host's real `/opt`; B: the
     // skeleton tmpfs dir `host_trees` left unbound), and the app
     // reads its own code from there — so the grant is unconditional
@@ -64,7 +69,7 @@ pub(crate) fn capability_set(config: &SandboxConfig, instance_dir: &Path) -> Res
     // check would false-deny the app's reads (the Landlock floor is
     // inode-based and stays correct either way — this is purely the
     // S-side coverage).
-    if config.profile.app_dir.is_some() || mounts::opt_is_bind() {
+    if app_dir.is_some() || mounts::opt_is_bind() {
         caps = caps
             .allow_path("/opt", AccessMode::Read)
             .context("granting read access to /opt")?;
@@ -226,7 +231,7 @@ pub(crate) fn capability_set(config: &SandboxConfig, instance_dir: &Path) -> Res
     // are covered there by the `/opt` subtree grant on the hosts where
     // `/opt` is a bind (and are inode-correct via the Landlock floor
     // regardless).
-    if config.profile.app_dir.is_some() && mounts::app_dir_mount_point_exists(&config.app_id) {
+    if app_dir.is_some() && mounts::app_dir_mount_point_exists(&config.app_id) {
         let mp = mounts::app_dir_mount_point(&config.app_id);
         caps = caps
             .allow_path(&mp, AccessMode::Read)
