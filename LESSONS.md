@@ -1640,7 +1640,7 @@ write-up.
     permissive does not absorb it and the daemons stay `apse_t` with
     no denial logged. Diagnosis marker: the s0-range retry (commit
     `0e424c0`) also EINVAL'd, proving the failure was the triple, not
-    the category. Fix: the roletype (`43df2bb`); both daemons then
+    the category. Fix: the roletype (`9a98ac1`); both daemons then
     ran `apse_keyringd_t:s0:cN` on the next field run. **The general
     rule:** any code path that *writes a context string* (exec,
     create, relabel) needs the type to carry a roletype for every role
@@ -1670,3 +1670,73 @@ write-up.
     right one for the consumer, instead of granting the consumer
     against whatever domain happens to create it.
     — *the keyring-sandbox field runs, 2026-12-16.*
+
+121. **A forked daemon child inherits the parent's controlling
+    terminal — `setsid()` before the exec, and `dup2` *before* the
+    `close` when redirecting fd 1/2.** The keyring micro-sandbox's
+    daemon children reached the *user's* PTY through the inherited
+    ctty (glib/dbus `/dev/tty` opens → the `user_devpts_t` wave),
+    independent of any fd 1/2 redirect. `setsid()` in the child
+    pre-exec drops the ctty (a new session has none), so a
+    `/dev/tty` open fails ENXIO and the daemon falls back to no
+    terminal — the right posture for a service. The fd redirect has
+    its own trap: **both `dup2`s must run before the `close` of the
+    `/dev/null` fd** — closing it after the first dup2 leaves the
+    second reading a closed fd (the fd-2-still-the-log bug). And the
+    bus's stdout (fd 1) is the address pipe, dup2'd by the spawner
+    *after* pre-exec runs, so the redirect must not clobber it.
+    — *the keyring zero-AVC closure, 2026-12-17 (`30c5819`).*
+
+122. **Relabel the mount root *and* its pre-existing child dirs —
+    and bind daemons at the host-shaped path, never through a
+    relabeled `/run`.** Relabeling the `/run` mount root to
+    `apse_tmp_t` alone leaves an existing child dir (`/run/apse-keyringd`)
+    on the old `tmpfs_t` label, so a socket created inside it lands on
+    the wrong type. And a daemon that binds at the *sandbox-shaped*
+    path (under the relabeled `/run`) resolves its bind source inside
+    the fresh `/run` and comes up ENOENT — the bind target and both
+    Landlock sets must use the same **host-shaped** path the daemon
+    actually binds at (`sandbox_bus_socket_dir_in_daemon`).
+    — *the keyring zero-AVC closure, 2026-12-17 (`30c5819`).*
+
+123. **The whitelist rootfs build's bind targets need explicit
+    `mounton` grants on the scratch's types — and a module type joins
+    no base attribute, so attribute rules never reach them.** The
+    first confined Firefox run hit two silent EACCES failures: the
+    carried `/dev` nodes and per-instance `/etc` files bind over
+    `user_tmp_t` scratch files, and the user-fonts overlay mounts over
+    a dir on the fresh `/run` tmpfs. The fix is explicit grants
+    (`user_tmp_t` dir+file `mounton`, `tmpfs_t` dir `mounton`), **not**
+    the `file_type` attribute rule — a module type joins no base
+    attribute (LESSONS #53), so `(allow … file_type …)` never reaches
+    `user_tmp_t`. The overlay's EACCES produced **no AVC** (the
+    mount-on check fails before the audit hook for a compound
+    overlay mount) — diagnosed by `--no-selinux` succeeding and C
+    replicas in the exact userns layout passing.
+    — *the confined Firefox run, 2026-12-17 (`8d499e1`).*
+
+124. **The GPU precheck must probe render-node access, not group
+    membership.** On Fedora, systemd-logind drops a per-seat
+    `user:<seat-user>:rw-` ACL on the `/dev/dri/*` nodes at graphical
+    login, so a user can have full GPU access without being in the
+    `render` group — the old `getgrnam("render")` check refused a box
+    that could render. The honest check is a real `open(O_RDWR)`
+    probe of the `renderD*` nodes (sorted by major/minor): it resolves
+    the group, the ACL, and the mode bits in one syscall, and matches
+    what the `/dev/dri` bind actually delivers to the app.
+    — *the confined Firefox run, 2026-12-17 (`bb4cab6`).*
+
+125. **overlayfs leaves a `work/work` marker dir with mode `000` —
+    `remove_dir_all` cannot recurse into it, so the scratch teardown
+    fails and the scratch leaks.** The kernel's `ovl_workdir_create`
+    creates the internal workdir marker with `ia_mode = S_IFDIR | 0`
+    (`fs/overlayfs/super.c`) — an unopenable dir. `remove_dir_all`
+    recurses by opening each subdir, hits EACCES on the marker, and
+    the whole teardown fails with "Permission denied", leaving the
+    per-run scratch on `/var/tmp`. The fix (`make_scratch_removable`)
+    walks the scratch before the removal and restores a walkable mode
+    on any 000-mode dir — it is the run's own discarded content, so
+    the chmod is safe. **The general rule:** when tearing down a tree
+    that a kernel filesystem populated, expect internal nodes with
+    hostile modes and fix them before the recursive removal.
+    — *the confined Firefox run, 2026-12-17 (`f5e0a25`).*
