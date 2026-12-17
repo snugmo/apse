@@ -834,6 +834,15 @@
 ; scope) — these connections are glibc NSS dragging them in on the
 ; confined supervisor's behalf.
 (allow apse_t systemd_userdbd_t (unix_stream_socket (connectto)))
+; The session bus itself: apse's *own* transient-scope call
+; (`src/systemd.rs`, `Manager.StartTransientUnit`) connects to the
+; host session bus, and on this box that bus is dbus-broker running
+; as `unconfined_dbusd_t` (Fedora's `dbus-broker` user service). The
+; connectto check is against the *socket's* creator type, so the
+; grant names the daemon's type. Found by the 2026-12-17 confined
+; Firefox run (the `connectto` denial on `/run/user/1000/bus` —
+; without it the run degrades to "no systemd scope").
+(allow apse_t unconfined_dbusd_t (unix_stream_socket (connectto)))
 (allow apse_t systemd_userdbd_runtime_t (dir (search open read getattr)))
 (allow apse_t systemd_userdbd_runtime_t (lnk_file (read)))
 (allow apse_t systemd_userdbd_runtime_t (sock_file (write)))
@@ -1077,7 +1086,12 @@
 ; `apse_shim_t` (below) starts from this type — the `.so` is
 ; created here (the default label for files in the instance dir)
 ; before `ensure_shim` sets the shim label on it.
-(allow apse_t user_tmp_t (file (append create getattr ioctl open read write unlink relabelfrom)))
+; `rename`/`link`: the same GLib/GIO atomic-write pattern as the
+; `tmp_t` grant above — glib writes a `#NNNN` temp next to a target
+; in the per-instance runtime dir (`user_tmp_t`) and `rename`s it
+; into place. Found by the 2026-12-17 confined Firefox run (the
+; `#2e7` rename denial against `user_tmp_t`).
+(allow apse_t user_tmp_t (file (append create getattr ioctl open read write unlink rename link relabelfrom)))
 (allow apse_t user_tmp_t (sock_file (create getattr open read write unlink setattr)))
 ; the relay receives the compositor's shm fds (the XKB keymap file,
 ; clipboard buffers) over SCM_RIGHTS — the receive-side `fd:use`
