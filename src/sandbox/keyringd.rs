@@ -336,12 +336,11 @@ impl DaemonHost {
         // shape this replaced could not give the two daemons different
         // domains, and a floor-after-both-spawns shape would leave an
         // un-floor'd window.
-        let bus_caps =
-            bus_capability_set(
+        let bus_caps = bus_capability_set(
             &self.cfg,
             &apse::keyring::sandbox_bus_socket_dir_in_daemon(&self.cfg),
         )
-                .context("building the bus daemon capability set")?;
+        .context("building the bus daemon capability set")?;
         let keyring_caps = keyring_capability_set(
             &self.cfg,
             &apse::keyring::sandbox_bus_socket_dir_in_daemon(&self.cfg),
@@ -490,8 +489,7 @@ impl DaemonHost {
         //     the host's session conf is never read and no desktop
         //     service is activated. The `<listen>` is the sandbox-side
         //     socket path the app's env resolves through.
-        let bus_socket =
-            apse::keyring::sandbox_bus_socket_path_in_daemon(&self.cfg);
+        let bus_socket = apse::keyring::sandbox_bus_socket_path_in_daemon(&self.cfg);
         std::fs::write(format!("{root}{BUS_CONF}"), bus_conf_text(&bus_socket))
             .with_context(|| format!("writing the private bus conf {BUS_CONF}"))?;
 
@@ -915,11 +913,7 @@ fn daemon_child_pre_exec(spec: &DaemonChildSpec<'_>) -> Result<(), String> {
     // `dup2` replaces the PTY fds and the `close` after releases the
     // originals. The `/dev/null` open is plain libc.
     unsafe {
-        let null = libc::open(
-            c"/dev/null".as_ptr(),
-            libc::O_WRONLY | libc::O_NOCTTY,
-            0,
-        );
+        let null = libc::open(c"/dev/null".as_ptr(), libc::O_WRONLY | libc::O_NOCTTY, 0);
         if null >= 0 {
             // Both dup2s BEFORE the close: closing `null` after the
             // first dup2 would leave the second one reading a closed
@@ -1425,10 +1419,7 @@ mod tests {
         // `/run` and would resolve the bind source inside the fresh
         // `/run` — the 2026-12-17 ENOENT). Both end in `/apse/<inst>/bus`.
         let daemon_dir = apse::keyring::sandbox_bus_socket_dir_in_daemon(&cfg);
-        assert!(
-            daemon_dir.ends_with("/apse/firefox-1/bus"),
-            "{daemon_dir}"
-        );
+        assert!(daemon_dir.ends_with("/apse/firefox-1/bus"), "{daemon_dir}");
         // The app-facing path is the same suffix (the app's env still
         // resolves through it in the app's own sandbox).
         let sandbox_dir = apse::keyring::sandbox_bus_socket_dir(&cfg);

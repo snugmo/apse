@@ -1030,17 +1030,22 @@ mod tests {
             let body_start = start + 4; // skip "<!--"
             if let Some(rel) = conf[body_start..].find("-->") {
                 let body = &conf[body_start..body_start + rel];
-                assert!(!body.contains("--"), "XML comment body carries '--': {body}");
+                assert!(
+                    !body.contains("--"),
+                    "XML comment body carries '--': {body}"
+                );
             }
         }
         // A session bus (so `DBUS_SESSION_BUS_ADDRESS` clients behave
         // normally) listening at the socket path.
         assert!(conf.contains("<type>session</type>"), "{conf}");
-        assert!(conf.contains(&format!("<listen>unix:path={socket}</listen>")), "{conf}");
+        assert!(
+            conf.contains(&format!("<listen>unix:path={socket}</listen>")),
+            "{conf}"
+        );
         // The three service-activation sources are absent.
         assert!(!conf.contains("standard_session_servicedirs"), "{conf}");
         assert!(!conf.contains("<includedir"), "{conf}");
         assert!(!conf.contains("<servicedir"), "{conf}");
     }
 }
-
