@@ -249,6 +249,7 @@ set by name.
 
 For a run whose profile selects set `N` (a new profile field, e.g.
 `toolchain = "gcc"`), the run does:
+
 - **new step 2.5** (after the step-2 self-bind, before 7.5): for each
   target the set populates (`/usr` and `/etc`): `bind <ns>/usr →
   scratch/tc/lower/usr` (likewise `etc`); `mkdir

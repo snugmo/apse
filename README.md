@@ -71,7 +71,7 @@ layered:
 `apse run` builds the sandbox with a three-process pipeline (decisions
 #12, #23–#26 in [PLAN.md](PLAN.md)):
 
-```
+```text
 S  apse (the supervisor — outside every namespace)
    │   • GPU precheck; creates the per-instance runtime dir
    │   • optional: registers a transient systemd user SCOPE via D-Bus
@@ -279,6 +279,7 @@ uses display=ID 1 / client IDs from 2 / server IDs from `0xFF000000`,
 while C `libwayland` uses display=ID 0 / client IDs from 1 / server IDs
 from `0x80000000`; the first message of a connection pins the convention
 for both ends. On the way *in* from the app it can apply:
+
 - **`--allow-globals=<iface,…>`** — hide every other global from the
   registry and reject a bind of any name the app was never shown
   (`wl_display.error` `invalid_object`). Unset: pass-through, all
@@ -356,6 +357,7 @@ The broker is a **host-side user service** (not in the sandbox — it must
 reach the session bus for `notify-send`, and it is the thing that waits
 for *you*). It speaks **N-D-JSON** with three request kinds, all over its
 one socket (`$XDG_RUNTIME_DIR/apse-broker`):
+
 - **`clipboard-read`** — request/response: the relay's gate dropped a
   foreign read and is asking for consent. The broker announces it with a
   desktop notification (carrying the prompt id and a ready-made reply
@@ -383,7 +385,7 @@ The *user's* answer travels over a **second, session-scoped socket**
 apse decide                       # list the pending prompts (oldest first, each with an id)
 apse decide --decision allow      # resolve the oldest (or =deny)
 apse decide --prompt 3 --decision allow   # resolve a named one
-```
+```text
 
 If the decision socket cannot be bound, the broker degrades: interactive
 prompts are denied at once (`no-decision-socket`) instead of waited on;
@@ -414,6 +416,7 @@ Nine subcommands (the relay logic lives in `src/proxy/`, the broker in
 `src/broker.rs`, the wire protocol in `src/protocol.rs`, the `--focus`
 resolution in `src/focus.rs`, the instance listing in `src/ps.rs`, the
 sandbox in `src/sandbox/`):
+
 1. **`run`** — run a command inside the sandbox (the `S → A → B`
    pipeline above). Options: `--app-id` / `--instance-id` (default `app`
    / `1`; feed the UTS hostname (`apse-<app>-<instance>`) and the
@@ -562,7 +565,7 @@ $ cosign verify-blob apse_0.4.0_linux_amd64 \
     --certificate-identity "https://github.com/snugmo/apse/.github/workflows/release.yml@refs/tags/v0.4.0" \
     --certificate-oidc-issuer "https://token.actions.githubusercontent.com"
 Verified OK
-```
+```text
 
 The identity is the workflow's source URI — the cert's subject is bound
 to the exact workflow file *and* tag ref, so a signature minted by any
@@ -572,6 +575,7 @@ and the SBOM is attested with the binary as a second subject (queryable
 with `gh attestation` — the full recipes live in `docs/verifying.md`).
 
 **Or build from source:** one binary and (optionally) one user unit:
+
 1. **Build.** `cargo build --release` → `target/release/apse`. Install
    it wherever you like; the broker unit below expects
    `/usr/local/bin/apse` (override `ExecStart` in a drop-in if yours
@@ -657,7 +661,7 @@ apse run --app-id rustrover --instance-id 1 --wayland -- /opt/rustrover/bin/rove
 
 # cut the network:
 apse run --app-id rustrover --wayland --network none -- /opt/rustrover/bin/rover
-```
+```text
 
 ### Standalone apps: the discovery convention (decision #64)
 
@@ -692,6 +696,7 @@ unit** (decision, [PLAN.md](PLAN.md) task 7.1): the public socket's path
 must match the socket the app's environment points at (`XDG_RUNTIME_DIR`
 + `WAYLAND_DISPLAY`) — per-instance coordination a template instance
 cannot derive. Two constraints on the paths:
+
 - the **public** socket must land *inside* the per-instance runtime dir
   (that dir is what the app sees as its `$XDG_RUNTIME_DIR`), so the app
   can reach it;
@@ -709,7 +714,7 @@ apse wayland \
   --clipboard-policy deny \
   --broker-socket "$XDG_RUNTIME_DIR/apse-broker" \
   --notify-copy-out
-```
+```text
 
 **Copy-out gate (6.5.9).** Add `--copy-out-gate` to the relay command
 to flip the write side from pass-through to hold-and-release: the app's
@@ -738,7 +743,7 @@ variables to the *in-sandbox* instance dir, whose location is fixed at
 [env]
 XDG_RUNTIME_DIR = "/run/user/1000/apse/rustrover-1"
 WAYLAND_DISPLAY = "wayland-1"
-```
+```text
 
 ```sh
 apse run --app-id rustrover --instance-id 1 -- /opt/rustrover/bin/rover
@@ -760,7 +765,7 @@ persistent and greppable:
 ExecStart=/usr/local/bin/apse wayland --proxy …
 StandardError=journal
 LogDriver=passthrough
-```
+```text
 
 `journalctl -u <unit>` then shows one `audit:` line per selection event.
 

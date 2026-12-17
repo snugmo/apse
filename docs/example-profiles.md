@@ -46,6 +46,7 @@ apse run --app-id firefox --instance-id 1 --wayland -- \
 ```
 
 Notes:
+
 - The private home means **a fresh profile every instance** unless you
   bind one: for a persistent browser profile add
   `rw_binds = ["/home/you/.mozilla"]` (paths are absolute — `~` is
@@ -104,6 +105,7 @@ apse run --app-id signal --instance-id 1 --wayland --keyring -- \
 ```
 
 Notes:
+
 - `--keyring` points the app at its **own** Secret Service (the
   private bus in the instance dir); Signal's encrypted-store
   passphrase lands in the per-app keyring tree, never the desktop's.
@@ -136,6 +138,7 @@ apse run --app-id rustrover --instance-id 1 --wayland -- \
 ```
 
 Notes:
+
 - `WLToolkit` (the wlroots toolkit) is the env the README example
   carries; verify against the IDE version — newer JetBrains builds
   auto-detect Wayland.
@@ -168,6 +171,7 @@ apse run --app-id goose --instance-id 1 --wayland --keyring -- \
 ```
 
 Notes:
+
 - `/usr/bin/Goose` is a symlink to `/usr/lib/Goose/Goose`; binding
   `/usr/lib/Goose` (the real tree) is what makes the exec resolve —
   the symlink target must be inside a carried/ro-bound tree.
@@ -196,6 +200,7 @@ apse run --app-id buzz --instance-id 1 --wayland --keyring -- \
 ```
 
 Notes:
+
 - The whisper models land in the private per-app tree (fine — they
   persist for the instance's home tree; a *fresh* instance re-downloads
   them, which is the isolation working as designed).
@@ -225,6 +230,7 @@ apse run --app-id zed --instance-id 1 --wayland --keyring --gpu --vulkan -- \
 ```
 
 Notes:
+
 - Zed's extensions/config live in the private tree (`~/.config/zed`,
   `~/.local/share/zed` inside the sandbox) — bind them if you want
   them to persist across instances.
@@ -254,6 +260,7 @@ apse run --app-id code --instance-id 1 --wayland --keyring -- \
 ```
 
 Notes:
+
 - VSCode's `--user-data-dir` lets you point it at a **bound** dir so
   settings/extensions persist; without it everything lands in the
   private tree (fresh per instance).
@@ -294,6 +301,7 @@ tmp_size_mib = 2048
 ```
 
 Notes:
+
 - The bind is a **rename** bind: the source is the discovered host
   dir, the target is the conventional `/opt/apse/<app-id>` — so the
   profile is portable (no personal paths inside the sandbox) and every

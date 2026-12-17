@@ -77,7 +77,7 @@ is missing.
 
 Illustrative shape (not final):
 
-```
+```text
 # /etc/apparmor.d/apse
 #include <tunables/global>
 profile apse /usr/local/bin/apse flags=(attach_disconnected) {
