@@ -33,10 +33,11 @@ pub(crate) struct Profile {
     pub tmp_size_mib: u64,
     /// Read-only paths the app may read: explicit binds into the
     /// whitelist root (decision #54), e.g. the app's install dir
-    /// (`/opt/<app>`). A target under the home or a carried tree
-    /// lands where that tree already lands (a no-op); a target
-    /// outside every carried tree becomes a real entry of the new
-    /// root.
+    /// (`/opt/<app>`, or an app extracted under `~/apps/`). Each
+    /// becomes a real entry of the new root at the same absolute
+    /// path. A bind under the app's home shadows the private-home
+    /// bind for that subpath (the private tree stays reachable at
+    /// its own path).
     pub ro_binds: Vec<String>,
     /// Extra writable binds, on top of the app's private per-app
     /// home/XDG tree (decision #43).

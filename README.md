@@ -183,10 +183,12 @@ assembles:
    (Landlock grants `Read` only; in confined mode `apse_etc_t` is
    read-only).
 10. The profile's **explicit binds** (`ro_binds` read-only, `rw_binds`
-    writable): a target under the home or a carried tree lands where
-    that tree already lands (a no-op); a target outside every carried
-    tree becomes a real entry of the new root — this is how the
-    app's install dir (e.g. `/opt/rustrover`) gets in.
+    writable): each becomes a real entry of the new root at the same
+    absolute path — this is how the app's install dir (e.g.
+    `/opt/rustrover`, or an app you extracted under `~/apps/`) gets
+    in. A bind under the app's home shadows the private-home bind for
+    that subpath (the private tree stays reachable at its own path),
+    so it is the mechanism for reaching a host tree the app needs.
 10a. **User fonts** (decision #60, profile `fonts`, default on): the
     host's `~/.local/share/fonts` (+ `~/.fonts`) are exposed at
     `/run/host/user-fonts` (+ `-legacy`) as **write-immune overlays**
@@ -590,9 +592,9 @@ vulkan = false             # wire the Vulkan loader's ICD/layer search (CLI --vu
 tmp_size_mib = 2048        # size of the fresh /tmp (0 = kernel default)
 
 # Explicit read-only binds into the whitelist root (decision #54):
-# a target under the home or a carried tree lands where that tree
-# already lands (a no-op); one outside every carried tree becomes a
-# real entry of the new root — here, the app's install dir.
+# each becomes a real entry of the new root at the same absolute
+# path — here, the app's install dir. (An app you extracted under
+# ~/apps/ binds the same way: ro_binds = ["/home/you/apps/foo"].)
 ro_binds = ["/opt/rustrover"]
 
 # Extra writable binds, on top of the app's private

@@ -263,6 +263,45 @@ Notes:
   needing a per-profile relaxation; expect the helper to fail inside
   the sandbox until that's addressed.
 
+## Standalone binary app (downloaded, not installed)
+
+The shape for apps you **download and extract** rather than install —
+the tarball/zip desktop apps with no package: Discord, BitWarden, and
+the many Electron apps that ship a single unpacked directory. The app's
+binary lives under your home (e.g. `~/apps/`), so the profile binds
+that one dir read-only; nothing else about the install is special.
+
+```toml
+# ~/.config/apse/apps/discord.toml
+gpu = true
+vulkan = true
+tmp_size_mib = 2048
+ro_binds = ["/home/you/apps/discord"]   # wherever you extracted it
+```
+
+```sh
+apse run --app-id discord --instance-id 1 --wayland -- \
+  /home/you/apps/discord/Discord --no-sandbox
+```
+
+Notes:
+- The bind's **source** is the host path (canonicalized); the
+  **target** is the same absolute path inside the new root — so the
+  app finds its binary exactly where you told it. A bind under the
+  home shadows the private-home bind for that subpath (the private
+  tree stays reachable at its own path), which is what makes this
+  work: the app's `~/apps/...` path resolves to the *bound* dir, not
+  the empty private home.
+- Discord/BitWarden are Electron/Chromium: `--no-sandbox` inside apse
+  (the setuid-helper problem — the standard Chromium-in-a-sandbox
+  workaround), full GPU stack, big `/tmp`.
+- The private home means a **fresh config per instance** by default.
+  For a persistent login, bind the real config dir — a deliberate
+  exposure (it holds session data):
+  `rw_binds = ["/home/you/.config/discord"]`.
+- BitWarden is the same shape with its own extracted dir and
+  `ro_binds = ["/home/you/apps/bitwarden"]`.
+
 ---
 
 ## Cross-cutting notes
