@@ -1,16 +1,22 @@
 # Example apse profile: Discord — a standalone binary app, downloaded
-# and extracted under the home dir (NOT installed on the host).
+# and extracted (NOT installed on the host).
 #
-# This is the shape for apps you grab as a tarball/zip and unpack into
-# e.g. ~/apps/ (Discord, BitWarden, and the many Electron apps that
-# ship no package). `app_dir` binds the extracted dir read-only at the
-# conventional in-sandbox path /opt/apse/discord (decision #63 — the
-# flatpak /app idea, apse-shaped), so the profile is portable: no
-# personal paths inside the sandbox, and the app is launched from a
-# fixed conventional path on every host.
+# This is the shape for apps you grab as a tarball/zip and unpack
+# (Discord, BitWarden, and the many Electron apps that ship no
+# package). Extract the app to a **discovery tier** (decision #64) and
+# this profile carries NO path at all — apse finds it by app-id and
+# binds it read-only at the conventional in-sandbox path
+# /opt/apse/discord (the flatpak /app idea, apse-shaped), launching
+# the app from there.
 #
-# Install: ~/.config/apse/apps/discord.toml, then (adjust the path to
-# wherever you extracted it):
+# Default tiers, searched in order:
+#   ~/.local/share/apse/apps/discord      (your extractions)
+#   /usr/local/share/apse/apps/discord    (shared installs)
+# Configurable via app_dir_tiers in ~/.config/apse/config.toml.
+#
+# Setup:
+#   mkdir -p ~/.local/share/apse/apps/discord
+#   # ... unpack Discord into ~/.local/share/apse/apps/discord ...
 #   apse run --app-id discord --instance-id 1 --wayland -- \
 #     /opt/apse/discord/Discord --no-sandbox
 #
@@ -18,7 +24,7 @@
 # setuid-helper problem — the standard Chromium-in-a-sandbox
 # workaround), and it wants the full GPU stack + a big /tmp.
 #
-# NOTE 1: with an app_dir the host's /opt is NOT bound into the
+# NOTE 1: with an app dir the host's /opt is NOT bound into the
 # sandbox (the mount point needs a writable dir to live in), so the
 # host's /opt content is invisible to this app. Fine for a standalone
 # app's own dir; if you need both, use ro_binds instead.
@@ -27,9 +33,11 @@
 # instance by default. For a persistent login/config, bind the real
 # one — a deliberate exposure (it holds session data):
 #   rw_binds = ["/home/you/.config/discord"]
+#
+# An app outside the discovery convention can still be declared with
+# `app_dir = "/path/to/extracted"` (decision #63) — it wins over
+# discovery. Omitted here: the tier convention is the portable shape.
 
 gpu = true
 vulkan = true
 tmp_size_mib = 2048
-# The extracted app dir, bound read-only at /opt/apse/discord.
-app_dir = "/home/you/apps/discord"

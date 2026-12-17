@@ -199,16 +199,22 @@ assembles:
     pointing fontconfig at them. The app's fontconfig *cache* is
     **not** shared — it stays in the private `$XDG_CACHE_HOME` (a
     shared writable cache would be a cross-boundary write).
-10b. The profile's **`app_dir`** (decision #63), if set: the app's
-    standalone dir (downloaded and extracted, not installed) is bound
-    read-only at the conventional in-sandbox path `/opt/apse/<app-id>`
-    — the flatpak `/app` idea, apse-shaped. The app is then launched
-    from that fixed path regardless of where its files live on the
-    host, so a profile is portable (no personal paths). This is the
+10b. The run's **app dir** (decisions #63/#64): a standalone app
+    (downloaded and extracted, not installed) is bound read-only at
+    the conventional in-sandbox path `/opt/apse/<app-id>` — the
+    flatpak `/app` idea, apse-shaped. The app is then launched from
+    that fixed path regardless of where its files live on the host,
+    so a profile is portable (no personal paths). This is the
     **rename** bind the plain binds never do (host source ≠ target);
     step 3 therefore *skips* the host's `/opt` bind so the skeleton
     `/opt` stays a writable dir the target can be created in (the
     trade-off: the host's `/opt` content is invisible to that app).
+    The source is the profile's `app_dir` if set, else the first
+    **discovery tier** that contains `<app-id>` (decision #64): by
+    default `~/.local/share/apse/apps` (the user tier), then
+    `/usr/local/share/apse/apps` (the system tier) — configurable via
+    `app_dir_tiers` in `~/.config/apse/config.toml`. So an app
+    extracted to the convention needs **no `app_dir` at all**.
 11. **The swap**: `A` `chdir`s into the new root and `chroot`s on it.
     Every bind was resolved against the host's root before this step;
     after it, the scratch — and `/var`, `/boot`, `/srv`, `/media`,
@@ -222,8 +228,8 @@ disagree) is a default-deny `CapabilitySet`: **Read** on `/`, `/usr`,
 `/lib`, `/lib64`, `/bin`, `/sbin`, `/etc`, `/proc`, `/sys` (all dirs of
 the whitelist root — the usrmerge names are redundant with `/` but
 harmless: the rules are inode-based), and on `/opt` when the layout
-gives it its own tree (item 3's lstat rule) or the profile carries an
-`app_dir` (item 10b — the app reads its code from `/opt/apse/<app-id>`);
+gives it its own tree (item 3's lstat rule) or the run has a resolved
+app dir (item 10b — the app reads its code from `/opt/apse/<app-id>`);
 **read-write** on `/dev`, `/tmp`, the per-instance dir, and `$HOME`; the
 profile's `ro_binds` (read), `rw_binds` (read-write), `unix_sockets`
 (connect). The host netns stays shared by default (`--network=none` adds
@@ -616,7 +622,11 @@ rw_binds = []
 # the dir is bound read-only at the conventional in-sandbox path
 # /opt/apse/<app-id> and the app is launched from there (decision
 # #63) — portable profiles, no personal paths. For an *installed*
-# app's dir, use ro_binds instead.
+# app's dir, use ro_binds instead. Usually you can omit this: an
+# app extracted to a discovery tier (~/.local/share/apse/apps/<id>,
+# or /usr/local/share/apse/apps/<id> — decision #64, configurable
+# via app_dir_tiers in ~/.config/apse/config.toml) is found by
+# app-id alone.
 # app_dir = "/home/you/apps/foo"
 
 # Environment variables added for the app, on top of the session env.
@@ -648,6 +658,32 @@ apse run --app-id rustrover --instance-id 1 --wayland -- /opt/rustrover/bin/rove
 # cut the network:
 apse run --app-id rustrover --wayland --network none -- /opt/rustrover/bin/rover
 ```
+
+### Standalone apps: the discovery convention (decision #64)
+
+An app you **download and extract** (not install) can live in an
+opinionated default location and be found **by app-id alone** — the
+profile then carries no path at all. Two default tiers, searched in
+order:
+
+| Tier | Path | Who |
+|---|---|---|
+| user | `~/.local/share/apse/apps/<app-id>` (`$XDG_DATA_HOME/apse/apps/`) | your own extractions |
+| system | `/usr/local/share/apse/apps/<app-id>` | admin-shared installs |
+
+Extract the app to `<tier>/<app-id>` and run
+`apse run --app-id <app-id> ... -- /opt/apse/<app-id>/<binary>` — no
+`app_dir` needed. The tiers are configurable in the optional global
+`~/.config/apse/config.toml` (a list, first match wins; a leading `~`
+is expanded here — the one place apse expands it):
+
+```toml
+# ~/.config/apse/config.toml — optional
+app_dir_tiers = ["~/.local/share/apse/apps", "/usr/local/share/apse/apps"]
+```
+
+The profile's `app_dir` (if set) still wins over discovery — the
+escape hatch for an app that lives outside the convention.
 
 ## Running the relay (per-app)
 

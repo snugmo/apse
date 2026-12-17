@@ -227,7 +227,11 @@ it before non-trivial changes (the full write-ups live in
 - `src/profile/` — per-app TOML profiles (`gpu`, `ro_binds`, `rw_binds`,
   `app_dir` (decision #63 — a standalone app dir rename-bound at
   `/opt/apse/<app-id>`), `env`, …; `deny_unknown_fields`; the app's
-  home is always the private per-app tree — #43/#44)
+  home is always the private per-app tree — #43/#44) — plus the
+  optional **global** `~/.config/apse/config.toml` (`Config`, decision
+  #64: the `app_dir_tiers` discovery list) and `resolve_app_dir` (the
+  app-dir resolution: explicit `app_dir`, else the first tier with
+  `<app-id>`, tilde-expanded)
 - `src/systemd.rs` — the transient session-bus scope (phase 6.1, #35)
 - `src/ps.rs` — the `ps` subcommand's listing (phase 11, decision
   #58): one row per per-instance runtime dir under
@@ -676,7 +680,12 @@ pending canonicalization; when editing one, update the other.)*
   `app_dir` profile field (decision #63 — a standalone app dir
   rename-bound read-only at `/opt/apse/<app-id>`, the flatpak `/app`
   idea; **field-verified** on the dev VM enforcing — zero AVCs,
-  write-immune; LESSONS #126 — the S/B capability-set view split).
+  write-immune; LESSONS #126 — the S/B capability-set view split)
+  plus the app-dir **discovery tiers** (decision #64 — `~/.local/share/apse/apps`
+  + `/usr/local/share/apse/apps`, configurable via
+  `~/.config/apse/config.toml`; **field-verified** on the dev VM
+  enforcing — user/system/custom tiers, explicit-wins, and the
+  no-app-dir case all run with zero AVCs).
   Verification level: the full chain is verified at probe level
   (a sandboxed `wayland-info` through the `--proxy` relay into live
   sway) and, under **enforcing mode**, with a real GUI app: `foot`

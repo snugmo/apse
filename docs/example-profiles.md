@@ -267,35 +267,46 @@ Notes:
 
 The shape for apps you **download and extract** rather than install —
 the tarball/zip desktop apps with no package: Discord, BitWarden, and
-the many Electron apps that ship a single unpacked directory. The
-profile declares the extraction dir with **`app_dir`** (decision #63):
-it is bound read-only at the conventional in-sandbox path
-`/opt/apse/<app-id>` — the flatpak `/app` idea, apse-shaped — and the
-app is launched from there. Nothing else about the install is special.
+the many Electron apps that ship a single unpacked directory. Extract
+the app to a **discovery tier** (decision #64) and the profile carries
+**no path at all** — apse finds it by app-id and binds it read-only at
+the conventional in-sandbox path `/opt/apse/<app-id>` (the flatpak
+`/app` idea, apse-shaped), launching the app from there.
 
-```toml
-# ~/.config/apse/apps/discord.toml
-gpu = true
-vulkan = true
-tmp_size_mib = 2048
-app_dir = "/home/you/apps/discord"   # wherever you extracted it
-```
+The default tiers, searched in order: `~/.local/share/apse/apps/<app-id>`
+(your extractions), then `/usr/local/share/apse/apps/<app-id>` (shared
+installs). Configurable via `app_dir_tiers` in
+`~/.config/apse/config.toml`.
 
 ```sh
+# Extract to the user tier, then run — no app_dir, no personal paths:
+mkdir -p ~/.local/share/apse/apps/discord
+# ... unpack Discord into ~/.local/share/apse/apps/discord ...
 apse run --app-id discord --instance-id 1 --wayland -- \
   /opt/apse/discord/Discord --no-sandbox
 ```
 
+```toml
+# ~/.config/apse/apps/discord.toml — note: NO app_dir
+gpu = true
+vulkan = true
+tmp_size_mib = 2048
+```
+
 Notes:
-- The bind is a **rename** bind: the source is the host path
-  (canonicalized), the target is the conventional `/opt/apse/<app-id>`
-  — so the profile is portable (no personal paths inside the sandbox)
-  and every host agrees on where the app lives. The bind is
-  read-only (an app dir is the app's *code*, never its data).
-- With an `app_dir` the host's `/opt` is *not* bound into the sandbox
+- The bind is a **rename** bind: the source is the discovered host
+  dir, the target is the conventional `/opt/apse/<app-id>` — so the
+  profile is portable (no personal paths inside the sandbox) and every
+  host agrees on where the app lives. The bind is read-only (an app
+  dir is the app's *code*, never its data).
+- With an app dir the host's `/opt` is *not* bound into the sandbox
   (the target needs a writable dir to live in) — the host's `/opt`
   content is invisible to that app. Fine for a standalone app's own
-  dir; if you need both, don't use `app_dir` (use `ro_binds` instead).
+  dir; if you need both, use `ro_binds` instead.
+- An app outside the convention (or a one-off) can still be declared
+  with **`app_dir`** in the profile (decision #63) — it wins over
+  discovery. Use that escape hatch when the tier convention doesn't
+  fit.
 - Discord/BitWarden are Electron/Chromium: `--no-sandbox` inside apse
   (the setuid-helper problem — the standard Chromium-in-a-sandbox
   workaround), full GPU stack, big `/tmp`.
@@ -303,8 +314,9 @@ Notes:
   For a persistent login, bind the real config dir — a deliberate
   exposure (it holds session data):
   `rw_binds = ["/home/you/.config/discord"]`.
-- BitWarden is the same shape with its own extracted dir and
-  `app_dir = "/home/you/apps/bitwarden"`.
+- BitWarden is the same shape: extract to
+  `~/.local/share/apse/apps/bitwarden`, run from
+  `/opt/apse/bitwarden/...`.
 
 ---
 
