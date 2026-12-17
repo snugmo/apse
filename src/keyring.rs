@@ -157,6 +157,28 @@ pub fn sandbox_bus_socket_dir(cfg: &Config) -> String {
     )
 }
 
+/// The bus socket's directory **inside the daemon micro-sandbox** —
+/// the identical string `dbus-daemon` binds the socket at and
+/// `gnome-keyring-daemon`'s `DBUS_SESSION_BUS_ADDRESS` resolves
+/// through (`sandbox_bus_socket_path`), and the **bind target** in
+/// `keyringd::build_rootfs`. It must NOT be the app-facing
+/// `sandbox_bus_socket_dir`: that path lives under `/run/user/`, which
+/// the micro-sandbox binds *into* its relabeled `/run` (the
+/// `apse_tmp_t` relabel, 2026-12-17) — binding through it would
+/// resolve the source **inside** the just-mounted `/run` and fail
+/// ENOENT (the 2026-12-17 field run: the bind target came up
+/// empty and the bus never got its socket). The micro-sandbox keeps
+/// the app-facing path out of its rootfs and uses this host-shaped
+/// path instead; the app is unaffected — its own sandbox binds the
+/// host instance dir at the in-sandbox path the env resolves
+/// through (the same string, different namespace).
+pub fn sandbox_bus_socket_dir_in_daemon(cfg: &Config) -> String {
+    format!(
+        "{}/bus",
+        crate::sidecar::host_instance_dir(&cfg.app_id, &cfg.instance_id)
+    )
+}
+
 pub fn bus_socket_path(cfg: &Config) -> String {
     format!("{}/{}", bus_socket_dir(cfg), cfg.bus_socket_name)
 }
@@ -165,6 +187,19 @@ pub fn bus_socket_path(cfg: &Config) -> String {
 /// `DBUS_SESSION_BUS_ADDRESS` uses this).
 pub fn sandbox_bus_socket_path(cfg: &Config) -> String {
     format!("{}/{}", sandbox_bus_socket_dir(cfg), cfg.bus_socket_name)
+}
+
+/// The bus socket's path **inside the daemon micro-sandbox** — the
+/// `--address`/`<listen>` string for the private bus conf and the
+/// keyring daemon's `DBUS_SESSION_BUS_ADDRESS` (see
+/// [`sandbox_bus_socket_dir_in_daemon`] for why it is *not* the
+/// app-facing path).
+pub fn sandbox_bus_socket_path_in_daemon(cfg: &Config) -> String {
+    format!(
+        "{}/{}",
+        sandbox_bus_socket_dir_in_daemon(cfg),
+        cfg.bus_socket_name
+    )
 }
 
 /// The app's `DBUS_SESSION_BUS_ADDRESS` value for this instance.

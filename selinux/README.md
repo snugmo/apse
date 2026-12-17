@@ -202,10 +202,16 @@ table alone (the filetrans is invisible to them); without one, a
   `tmpfs_t` baseline every other tmpfs on the box carries. A fresh tmpfs
   mount is born `tmpfs_t` (the unlabeled-mount default), so the build
   relabels the mount root explicitly (`mounts::rebuild_tmp` →
-  `relabel_tmp_root`; confined mode only, best-effort). Access:
+  `relabel_tmp_root`; confined mode only, best-effort). The keyring
+  micro-sandbox relabels its `/tmp` **and `/run`** to this type too
+  (the 2026-12-16 decision — the keyring daemon creates its `control`
+  socket under `/run/apse-keyringd/`; its rootfs root, `/dev` and
+  `/sys` stay `tmpfs_t`, search-only). Access:
   `apse_app_t` (the full dir/file/lnk/sock/fifo lifecycle, incl.
-  `lock`/`watch`), `apse_keyringd_t` (the daemons' own temp files),
-  `apse_t` (the relabel), `unconfined_t` (inspection/cleanup).
+  `lock`/`watch`), `apse_keyringd_t` (the daemons' own temp files
+  and the control socket), `apse_busd_t` (the bus daemon's view of
+  the same scratch), `apse_t` (the relabel), `unconfined_t`
+  (inspection/cleanup).
 - `apse_busd_t` — the private bus daemon's domain (`dbus-daemon`,
   docs/keyring-sandbox-plan.md §7 decision 6, 2026-12-16): **split
   from `apse_keyringd_t`** — a socket object carries its *creator's*

@@ -138,8 +138,12 @@
 ; grants untouched. Labeling: the build relabels the `/tmp` mount
 ; root to this type after the mount (the `apse_xsocket_t` relabel
 ; mechanics); everything the app creates beneath inherits it (the
-; no-rule default is the parent's own type). Per-instance, so it
-; carries the instance's MCS category `cN` — each instance's `/tmp`
+; no-rule default is the parent's own type). The **keyring micro-
+; sandbox's** `/tmp` *and* `/run` get the same treatment
+; (`src/sandbox/keyringd.rs` — the 2026-12-16 decision: the daemons'
+; scratch tmpfs is on our type too; `/run` because the keyring
+; daemon creates its control socket under it). Per-instance, so it
+; carries the instance's MCS category `cN` — each instance's scratch
 ; is isolated from every other instance's by the incomparability of
 ; `cN`/`cM`, on top of the private mount.
 (type apse_tmp_t)
@@ -212,6 +216,14 @@
 ; without a base-type rule, hence this type.
 (type apse_bussock_t)
 (roletype object_r apse_bussock_t)
+; The socket object's `filesystem:associate` (the 2026-12-17 field
+; run's `apse_bussock_t → tmpfs_t filesystem associate`): a socket
+; object carries its creator's context, and the create check
+; (`may_create` → `filesystem:associate`) verifies the new label can
+; be associated with the containing filesystem — the instance dir's
+; tmpfs (`tmpfs_t`). The same grant every other apse object type
+; carries (`apse_etc_t`, `apse_state_t`, `apse_keyring_t`).
+(allow apse_bussock_t tmpfs_t (filesystem (associate)))
 ; The socket's parent dir is the **bound host** `<inst>/bus` dir,
 ; which lives under `$XDG_RUNTIME_DIR/apse/` — a `user_tmp_t` tree,
 ; NOT the daemon rootfs's fresh tmpfs. The dir bind (§4) shares the
@@ -1152,14 +1164,62 @@
 ; they need. The self-grant mirrors `apse_app_t`'s, minus the
 ; app-specific classes.
 (allow apse_keyringd_t apse_keyring_t (dir (create getattr open read search write add_name remove_name)))
-(allow apse_keyringd_t apse_keyring_t (file (create getattr open read write unlink)))
+(allow apse_keyringd_t apse_keyring_t (file (create getattr open read write unlink link rename)))
 (allow apse_keyringd_t apse_keyring_t (lnk_file (getattr read)))
-(allow apse_keyringd_t apse_tmp_t (dir (create getattr open read search write add_name remove_name)))
+(allow apse_keyringd_t apse_tmp_t (dir (create getattr open read search write add_name remove_name rmdir)))
 (allow apse_keyringd_t apse_tmp_t (file (create getattr open read write unlink)))
+; The keyring daemon's `control` socket: created under `/run/apse-keyringd/`
+; in the sandbox's fresh `/run` tmpfs, which the build now relabels
+; `apse_tmp_t` alongside `/tmp` (the 2026-12-16 decision: `/run` + `/tmp`
+; carry `apse_tmp_t`, the rootfs root/`/dev`/`/sys` stay `tmpfs_t` —
+; search-only). The `sock_file` class was missing: the 2026-12-16 field
+; run's `sock_file create` denial at `/run/apse-keyringd/keyring/control`.
+(allow apse_keyringd_t apse_tmp_t (sock_file (create getattr open read write unlink)))
+; The keyring daemon's `/proc` + sysctl startup reads (the same set
+; `apse_busd_t` carries — glibc/glib/nss probes: `/proc/filesystems`,
+; `/proc/<self>/mounts` (pident-labeled, so the self-dir/file grants
+; below), `/proc/sys/kernel/cap_last_cap`,
+; `/proc/sys/crypto/fips_enabled`). The 2026-12-17 field run's
+; keyring-side wave; the bus already had its own proc block.
+(allow apse_keyringd_t proc_t (lnk_file (getattr read)))
+(allow apse_keyringd_t proc_t (dir (getattr search)))
+(allow apse_keyringd_t proc_t (file (getattr open read)))
+(allow apse_keyringd_t proc_t (filesystem (getattr)))
+(allow apse_keyringd_t apse_keyringd_t (dir (search)))
+(allow apse_keyringd_t apse_keyringd_t (file (getattr open read)))
+(allow apse_keyringd_t sysctl_t (dir (search)))
+(allow apse_keyringd_t sysctl_kernel_t (dir (search)))
+(allow apse_keyringd_t sysctl_kernel_t (file (getattr open read)))
+(allow apse_keyringd_t sysctl_crypto_t (dir (search)))
+(allow apse_keyringd_t sysctl_crypto_t (file (getattr open read)))
 (allow apse_keyringd_t null_device_t (chr_file (open read write getattr ioctl)))
 (allow apse_keyringd_t urandom_device_t (chr_file (open read write getattr)))
 (allow apse_keyringd_t random_device_t (chr_file (getattr)))
-(allow apse_keyringd_t apse_keyringd_t (process (fork getattr signal sigkill signull sigstop getsched setsched getrlimit setpgid setexec setfscreate setkeycreate setsockcreate noatsecure rlimitinh siginh sigchld)))
+; The keyring daemon's **own** library loads (the same wave as the bus
+; daemon's — `libgio`/`libglib`/`libgcrypt`/`ld-linux` from the bound
+; host `/usr` + `/lib`; the 2026-12-17 field run's `libgio-2.0`/
+; `gconv-modules.cache`/`ld-linux` denials). Same scoped grants as
+; `apse_busd_t` above.
+(allow apse_keyringd_t usr_t (dir (search)))
+(allow apse_keyringd_t usr_t (file (getattr open read map execute)))
+(allow apse_keyringd_t lib_t (dir (search getattr)))
+(allow apse_keyringd_t lib_t (file (getattr open read map execute)))
+(allow apse_keyringd_t lib_t (lnk_file (read)))
+(allow apse_keyringd_t ld_so_t (file (getattr open read map execute)))
+(allow apse_keyringd_t ld_so_cache_t (file (getattr map open read)))
+(allow apse_keyringd_t locale_t (file (getattr map open read)))
+(allow apse_keyringd_t apse_keyringd_t (process (fork getattr getcap signal sigkill signull sigstop getsched setsched getrlimit setpgid setexec setfscreate setkeycreate setsockcreate noatsecure rlimitinh siginh sigchld)))
+; The keyring daemon connects to the **bus** socket: the socket object
+; carries the bus daemon's context (`apse_busd_t`, the creator —
+; LESSONS #120), so the keyring daemon's `connectto` is checked
+; against `apse_busd_t`, not `apse_bussock_t`. The 2026-12-17 field
+; run's `unix_stream_socket connectto` on `apse_busd_t`.
+(allow apse_keyringd_t apse_busd_t (unix_stream_socket (connectto getattr read write getopt setopt)))
+(allow apse_keyringd_t apse_busd_t (sock_file (getattr open read write)))
+; The keyring daemon traverses the **bus socket's dir** (the instance
+; dir's `bus/` subdir, a `user_tmp_t` tree) to reach the socket by
+; path — the 2026-12-17 field run's `dir user_tmp_t search` on `bus`.
+(allow apse_keyringd_t user_tmp_t (dir (search)))
 ; The keyring daemon's own connected socket: `gdbus` (the Secret
 ; Service client the daemon spawns for the `secret-tool`-equivalent
 ; round-trip) reads/writes a socket whose object carries the
@@ -1167,6 +1227,21 @@
 ; like the bus daemon's accepted-socket case below. read+write only
 ; (no connect/listen: the daemon never binds a socket of its own).
 (allow apse_keyringd_t apse_keyringd_t (unix_stream_socket (read write)))
+; The keyring daemon's **own** `control` socket lifecycle: the daemon
+; creates + binds + listens a socket of its own under
+; `/run/apse-keyringd/keyring/control` and then `connect`s its own
+; `gdbus` client back to it (the 2026-12-17 field run's
+; `unix_stream_socket {create bind listen connect getattr}` wave —
+; the existing grant above covers only the *accepted*-socket side).
+(allow apse_keyringd_t apse_keyringd_t (unix_stream_socket (create bind listen connect getattr)))
+; The daemon ↔ sidecar **pipes**: the bus address pipe (`--print-address=1`)
+; and the keyring passphrase pipe are created by the **sidecar**
+; (`apse_t`) and handed to the child across the fork, so the pipe
+; inode carries the creator's `apse_t` label — the daemons' read
+; (keyring) / write (bus) ends need the grant (LESSONS #118's
+; handoff, the 2026-12-17 field run's `fifo_file` denials).
+(allow apse_busd_t apse_t (fifo_file (read write)))
+(allow apse_keyringd_t apse_t (fifo_file (read write)))
 (allow apse_keyringd_t null_device_t (fifo_file (open read write getattr)))
 ; The private bus socket (§7 decision 3, field-verified 2026-12-16;
 ; split by domain 2026-12-16 — the `apse_busd_t` landing): the socket
@@ -1186,7 +1261,14 @@
 (allow apse_keyringd_t apse_bussock_t (fd (use)))
 ; The bus daemon's process self-grant (the fork/exec/signal hygiene
 ; its own lifecycle needs), mirroring `apse_keyringd_t`'s.
-(allow apse_busd_t apse_busd_t (process (fork getattr signal sigkill signull sigstop getsched setsched getrlimit setpgid setexec setfscreate setkeycreate setsockcreate noatsecure rlimitinh siginh sigchld)))
+(allow apse_busd_t apse_busd_t (process (fork getattr getcap signal sigkill signull sigstop getsched setsched getrlimit setpgid setexec setfscreate setkeycreate setsockcreate noatsecure rlimitinh siginh sigchld)))
+; The bus daemon introspects its **connecting client's** `/proc/<pid>`
+; (dbus peer bookkeeping reads the client's `cmdline` to identify it —
+; the 2026-12-17 field run's `dir/file apse_keyringd_t` reads). The
+; client is the keyring daemon, so the bus reads the *keyringd* domain's
+; proc tree (pident-labeled with the keyringd context, LESSONS #45).
+(allow apse_busd_t apse_keyringd_t (dir (search)))
+(allow apse_busd_t apse_keyringd_t (file (getattr open read)))
 ; The bus daemon's *accepted* client sockets: a socket the daemon
 ; `accept`s carries the **creator's** label — the daemon's own
 ; `apse_busd_t` (same rule as the bound socket object, LESSONS #120)
@@ -1195,6 +1277,23 @@
 ; against `apse_busd_t → apse_busd_t`. The field AVC dump showed
 ; exactly this pair (tcontext=`apse_busd_t`) on the live bus.
 (allow apse_busd_t apse_busd_t (unix_stream_socket (accept getattr read write getopt setopt)))
+; The bus daemon's **own** bind side: it creates, binds and listens
+; the private bus socket (the 2026-12-17 field run's
+; `unix_stream_socket {create bind listen}` — the existing grant
+; above covers the *accepted*-client side only).
+(allow apse_busd_t apse_busd_t (unix_stream_socket (create bind listen)))
+; The bus daemon's view of the micro-sandbox's scratch tmpfs: the
+; same fresh `/run` + `/tmp` the keyring daemon writes (relabeled
+; `apse_tmp_t` by the build — the 2026-12-16 decision). `dbus-daemon`
+; only searches the rootfs tree and touches nothing under these, but
+; the shared type gets the shared grant set so the "scratch is on
+; our type" rule holds for both daemons (the field run's 97
+; `tmpfs_t dir search` denials were the un-relabelled mount roots —
+; covered by the relabel and this grant alike).
+(allow apse_busd_t apse_tmp_t (dir (create getattr open read search write add_name remove_name)))
+(allow apse_busd_t apse_tmp_t (file (create getattr open read write unlink)))
+(allow apse_busd_t apse_tmp_t (sock_file (create getattr open read write unlink)))
+(allow apse_busd_t apse_tmp_t (lnk_file (getattr read)))
 ; The bus daemon's `/proc` self reads. dbus-daemon reads its own
 ; `/proc/self/*` and `/proc/<pid>/fdinfo/*` (the connection bookkeeping
 ; that maps a client fd to its credentials). Two label families:
@@ -1210,11 +1309,75 @@
 (allow apse_busd_t proc_t (filesystem (getattr)))
 (allow apse_busd_t apse_busd_t (dir (search)))
 (allow apse_busd_t apse_busd_t (file (getattr open read)))
+; The bus daemon's `/proc` + sysctl startup reads, mirroring
+; `apse_app_t`'s set: glibc/glib probe `/proc/filesystems`,
+; `/proc/sys/kernel/cap_last_cap`, and (glib) the NSS/fips
+; `/proc/sys/crypto/fips_enabled`; the `/proc/<pid>/` tree is
+; pident-labeled with the *process's own* context (LESSONS #45),
+; so the self-reads are the `apse_busd_t → apse_busd_t` grants
+; above. The 2026-12-17 field run's bus-side wave.
+(allow apse_busd_t sysctl_t (dir (search)))
+(allow apse_busd_t sysctl_kernel_t (dir (search)))
+(allow apse_busd_t sysctl_kernel_t (file (getattr open read)))
+(allow apse_busd_t proc_type (file (getattr)))
+(allow apse_busd_t proc_type (dir (getattr)))
+(allow apse_busd_t proc_type (lnk_file (getattr)))
+; The bus daemon's **bind side** of the private bus socket: the socket
+; dir is the host instance dir's `bus/` subdir (a `user_tmp_t` tree —
+; the same label the filetrans at line ~230 keys on), and
+; `dbus-daemon` unlinks + rebinds the socket inside it, so the bind
+; side needs `search/write/add_name` on the `user_tmp_t` parent dir.
+; The 2026-12-17 field run: `dir user_tmp_t {search, write, add_name}`.
+(allow apse_busd_t user_tmp_t (dir (search write add_name remove_name)))
+; The daemons' **self-exec**: each child dyntransitions (writes its own
+; `/proc/self/attr/exec`) and execs its own stock-typed binary —
+; `/usr/bin/dbus-daemon` (`dbusd_exec_t`) and
+; `/usr/bin/gnome-keyring-daemon` (`gkeyringd_exec_t`), both
+; `application_exec_type` members (verified with
+; `seinfo -x -a application_exec_type`). The exec's `file:execute` is
+; checked against the *new* SID (the audit shows `scontext=apse_busd_t`
+; on `dbusd_exec_t`), so the grant lands on the daemon domains, not on
+; `apse_t`. `execute_no_trans`: the file's own exec type must not force
+; a second transition (the exec-context write already moved the SID).
+; The 2026-12-17 field run's `entrypoint/execute/map/read` wave.
+(allow apse_busd_t dbusd_exec_t (file (entrypoint execute execute_no_trans getattr map open read)))
+(allow apse_keyringd_t gkeyringd_exec_t (file (entrypoint execute execute_no_trans getattr map open read)))
 ; The bus daemon's device grants (the same trio `apse_keyringd_t`
 ; carries — /dev/null, /dev/urandom).
 (allow apse_busd_t null_device_t (chr_file (open read write getattr ioctl)))
 (allow apse_busd_t urandom_device_t (chr_file (open read write getattr)))
 (allow apse_busd_t random_device_t (chr_file (getattr)))
+; The daemons' **own** library loads: each daemon binds the host's
+; `/usr` + `/lib` into its rootfs (`bind_host_trees`) and dlopen/mmaps
+; its dependency closure from there — `libdbus-1`/`libgio`/`libglib`
+; and the dynamic linker `ld-linux`. The 2026-12-17 field run's
+; `lib_t`/`usr_t`/`ld_so_t` wave. These mirror the `apse_app_t` grants
+; (lines ~1830-1930) but scoped to the two daemon domains; the
+; `execute` on `lib_t` is the `PROT_EXEC` mmap requirement (LESSONS
+; #41), `map`/`read`/`getattr` the load itself.
+; The daemons traverse their **own private rootfs skeleton** (the fresh
+; tmpfs `/`, `/etc`, the `/home/...` chain to the bound keyring dir) —
+; the build relabels only `/tmp` and `/run` to `apse_tmp_t`, the rest
+; of the skeleton stays the unlabeled `tmpfs_t` default. The grant is
+; the narrow `search` (traversal) the app carries (line ~1595), scoped
+; to the two daemon domains: it is *their* private rootfs, so a
+; traversal grant on it reveals nothing foreign (the 2026-12-17 field
+; run's 396 + 82 `tmpfs_t dir search` denials). The bus additionally
+; **reads** its own minimal conf (`/etc/apse-keyringd-bus.conf`, born
+; `tmpfs_t` in the skeleton).
+(allow apse_busd_t tmpfs_t (dir (search getattr)))
+(allow apse_busd_t tmpfs_t (file (getattr open read)))
+(allow apse_busd_t tmpfs_t (lnk_file (read)))
+(allow apse_keyringd_t tmpfs_t (dir (search getattr)))
+(allow apse_keyringd_t tmpfs_t (lnk_file (read)))
+(allow apse_busd_t usr_t (dir (search)))
+(allow apse_busd_t usr_t (file (getattr open read map execute)))
+(allow apse_busd_t lib_t (dir (search getattr)))
+(allow apse_busd_t lib_t (file (getattr open read map execute)))
+(allow apse_busd_t lib_t (lnk_file (read)))
+(allow apse_busd_t ld_so_t (file (getattr open read map execute)))
+(allow apse_busd_t ld_so_cache_t (file (getattr map open read)))
+(allow apse_busd_t locale_t (file (getattr map open read)))
 
 ; The app's connect to the bus (the Secret Service path) — the rule
 ; that makes enforcing work: the app's `connectto` to the bus socket
@@ -1494,6 +1657,17 @@
 ; (and traverses to it) before the relabel — the 2026-12-16 field dump
 ; denied the `getattr` on `apse_tmp_t` dir.
 (allow apse_t apse_tmp_t (dir (getattr search relabelfrom relabelto setattr)))
+; The 2026-12-17 field run exposed the second half of the relabel
+; mechanics: `setxattr(security.selinux)` is checked against the
+; **writer's own** context too (`avc_has_perm(SECVCLASS_FILE__SETATTR)`
+; on the current SID) — with the `/run` mount root relabeled to
+; `apse_tmp_t` *before* the build creates the `/run/user/<uid>/…/bus`
+; chain inside it, the chain is born `apse_tmp_t` and every
+; `create_dir_all`/`mounton` step under it needs the build's
+; `write/add_name/create/mounton` on the type, not just the
+; `getattr`/`search` the `/tmp` relabel ever needed.
+(allow apse_t apse_tmp_t (dir (write add_name create mounton)))
+(allow apse_t apse_tmp_t (file (create open write)))
 (allow apse_t tmpfs_t (dir (relabelfrom)))
 (allow apse_t tmpfs_t (file (relabelfrom)))
 (allow apse_tmp_t tmpfs_t (filesystem (associate)))

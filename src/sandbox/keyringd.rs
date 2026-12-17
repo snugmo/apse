@@ -337,11 +337,14 @@ impl DaemonHost {
         // domains, and a floor-after-both-spawns shape would leave an
         // un-floor'd window.
         let bus_caps =
-            bus_capability_set(&self.cfg, &apse::keyring::sandbox_bus_socket_dir(&self.cfg))
+            bus_capability_set(
+            &self.cfg,
+            &apse::keyring::sandbox_bus_socket_dir_in_daemon(&self.cfg),
+        )
                 .context("building the bus daemon capability set")?;
         let keyring_caps = keyring_capability_set(
             &self.cfg,
-            &apse::keyring::sandbox_bus_socket_dir(&self.cfg),
+            &apse::keyring::sandbox_bus_socket_dir_in_daemon(&self.cfg),
             &self.keyring_dir,
         )
         .context("building the keyring daemon capability set")?;
@@ -449,6 +452,24 @@ impl DaemonHost {
         std::fs::create_dir(&runtime_dir).context("creating the daemon runtime dir")?;
         std::fs::set_permissions(&runtime_dir, std::fs::Permissions::from_mode(0o700))
             .context("setting the mode of the daemon runtime dir")?;
+        // Relabel the `/run` mount root like `/tmp` (step 5): the fresh
+        // tmpfs is born `tmpfs_t`, and the keyring daemon *creates* its
+        // control socket under `/run/apse-keyringd/keyring/` — the
+        // 2026-12-16 field run's `tmpfs_t` sock_file create denial.
+        // `/run` + `/tmp` use `apse_tmp_t` (the 2026-12-16 decision);
+        // the rootfs root, `/dev` and `/sys` stay `tmpfs_t` (search-only).
+        //
+        // **Both** the mount root *and* the runtime dir are relabeled:
+        // `setxattr` on the `/run` root changes only the root's inode —
+        // an already-existing child (`/run/apse-keyringd`, created above)
+        // keeps its `tmpfs_t` label, and the control socket born under it
+        // inherits *that*. The 2026-12-17 field run proved it: the root
+        // was `apse_tmp_t` but `/run/apse-keyringd` was `tmpfs_t`, so the
+        // socket's `create`/`add_name` landed on `tmpfs_t`. Relabel the
+        // dir itself so the whole subtree the daemon writes inherits
+        // `apse_tmp_t`.
+        relabel_tmp_root(&format!("{root}/run"));
+        relabel_tmp_root(&runtime_dir);
 
         // 7) `/etc/machine-id`: a **derived** per-instance id (the same
         //    key the app's rootfs uses — decision #59). Never the
@@ -469,7 +490,8 @@ impl DaemonHost {
         //     the host's session conf is never read and no desktop
         //     service is activated. The `<listen>` is the sandbox-side
         //     socket path the app's env resolves through.
-        let bus_socket = apse::keyring::sandbox_bus_socket_path(&self.cfg);
+        let bus_socket =
+            apse::keyring::sandbox_bus_socket_path_in_daemon(&self.cfg);
         std::fs::write(format!("{root}{BUS_CONF}"), bus_conf_text(&bus_socket))
             .with_context(|| format!("writing the private bus conf {BUS_CONF}"))?;
 
@@ -518,7 +540,10 @@ impl DaemonHost {
         // sandbox paths only resolve after step 9's swap (the same
         // bug class as the daemon runtime dir, step 6). The *sources*
         // are host-side and need no prefix.
-        let bus_target = format!("{root}{}", apse::keyring::sandbox_bus_socket_dir(&self.cfg));
+        let bus_target = format!(
+            "{root}{}",
+            apse::keyring::sandbox_bus_socket_dir_in_daemon(&self.cfg)
+        );
         // Create the whole chain in one shot: `create_dir_all` walks
         // every intermediate segment and creates the final one. (The
         // previous loop broke one segment *before* the target, so the
@@ -597,7 +622,7 @@ impl DaemonHost {
         // dbus child must bind the sandbox-side one — the field run's
         // "connection is closed" was the daemon binding the host path,
         // which does not resolve inside the rootfs.
-        let socket = apse::keyring::sandbox_bus_socket_path(&self.cfg);
+        let socket = apse::keyring::sandbox_bus_socket_path_in_daemon(&self.cfg);
         // `bus_argv` carries the bare `--config-file=[`BUS_CONF`]` (no
         // `--session`): the minimal conf written into the rootfs, whose
         // `<listen>` is the socket path and which has **no**
@@ -841,6 +866,23 @@ struct DaemonChildSpec<'a> {
 /// the returned message (the caller exits 126 with it on its stderr);
 /// the child never returns on success.
 fn daemon_child_pre_exec(spec: &DaemonChildSpec<'_>) -> Result<(), String> {
+    // 0) Detach from the session's controlling terminal: the fork
+    //    inherits the sidecar's ctty, and glib/dbus open `/dev/tty` at
+    //    startup (the 2026-12-17 field run's `user_devpts_t chr_file
+    //    read write` on `/dev/pts/0` — the daemons reaching the *user's*
+    //    terminal through the inherited ctty, independent of the fd
+    //    1/2 redirect below). `setsid()` drops the ctty (a new session
+    //    has none) so a `/dev/tty` open fails ENXIO and the daemons
+    //    fall back to no terminal — the right posture for a service.
+    //    Best-effort: a failure (already a group leader) is not fatal.
+    // SAFETY: setsid(2) takes no arguments; the child is not yet a
+    // process-group leader at this point (the fork keeps the parent's
+    // pgid), so the call cannot fail with EPERM here. The return is
+    // checked and ignored either way.
+    unsafe {
+        libc::setsid();
+    }
+
     // 1) The exec context: this child's own pending SID, written while
     //    `/proc` is still writable (B never floors itself — it stays
     //    the supervisor). The same EINVAL trap as everywhere else: the
@@ -857,6 +899,41 @@ fn daemon_child_pre_exec(spec: &DaemonChildSpec<'_>) -> Result<(), String> {
     //    blocked could still be killed.
     nix::sys::signal::sigprocmask(SigmaskHow::SIG_SETMASK, Some(&SigSet::empty()), None)
         .map_err(|e| format!("the signal-mask reset failed: {e}"))?;
+
+    // 4) Detach from the sidecar's terminal: the inherited fds 1/2 are
+    //    the controlling PTY (the 2026-12-17 field run's
+    //    `user_devpts_t chr_file read write` + `unconfined_t fd use`
+    //    pair — the daemons were trying to log to the *user's*
+    //    terminal through them). Redirect both to `/dev/null`; the
+    //    `eprintln!`s above still run under the old fds (a failure
+    //    here is reported before the redirect). A failed redirect
+    //    degrades to the old fd — the exec goes on either way; the
+    //    terminal leak is the lesser evil against a daemon that
+    //    cannot start. The bus's stdout (fd 1) is the address pipe,
+    //    dup2'd by `spawn` *after* this runs, so it is untouched.
+    // SAFETY: the fds are this child's own (inherited by the fork);
+    // `dup2` replaces the PTY fds and the `close` after releases the
+    // originals. The `/dev/null` open is plain libc.
+    unsafe {
+        let null = libc::open(
+            c"/dev/null".as_ptr(),
+            libc::O_WRONLY | libc::O_NOCTTY,
+            0,
+        );
+        if null >= 0 {
+            // Both dup2s BEFORE the close: closing `null` after the
+            // first dup2 would leave the second one reading a closed
+            // fd (the 2026-12-17 field run's fd-2-still-the-log bug).
+            for target in [libc::STDOUT_FILENO, libc::STDERR_FILENO] {
+                if libc::dup2(null, target) < 0 {
+                    // keep going: a failed redirect degrades, not aborts
+                }
+            }
+            if null != libc::STDOUT_FILENO && null != libc::STDERR_FILENO {
+                let _ = libc::close(null);
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1340,10 +1417,20 @@ mod tests {
     #[test]
     fn bus_socket_and_keyring_dir_bind_at_identical_paths() {
         let cfg = Config::new("firefox".into(), "1".into());
-        // The app's env resolves through the sandbox `<inst>/bus` dir;
-        // that is the string the daemon binds the socket dir at
-        // (dbus-daemon creates the socket inside it — the single-file
-        // bind is gone).
+        // The daemon micro-sandbox binds the socket dir at the
+        // host-shaped `<inst>/bus` path (`sandbox_bus_socket_dir_in_daemon`
+        // — the same string the bus conf's `<listen>` and the keyring
+        // daemon's `DBUS_SESSION_BUS_ADDRESS` resolve through), *not*
+        // the app-facing sandbox path (which lives under the relabeled
+        // `/run` and would resolve the bind source inside the fresh
+        // `/run` — the 2026-12-17 ENOENT). Both end in `/apse/<inst>/bus`.
+        let daemon_dir = apse::keyring::sandbox_bus_socket_dir_in_daemon(&cfg);
+        assert!(
+            daemon_dir.ends_with("/apse/firefox-1/bus"),
+            "{daemon_dir}"
+        );
+        // The app-facing path is the same suffix (the app's env still
+        // resolves through it in the app's own sandbox).
         let sandbox_dir = apse::keyring::sandbox_bus_socket_dir(&cfg);
         assert!(
             sandbox_dir.ends_with("/apse/firefox-1/bus"),
