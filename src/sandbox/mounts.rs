@@ -652,13 +652,9 @@ pub(crate) fn host_resolv_conf_is_symlink() -> bool {
 /// resolv.conf is absent or a plain file (a real file rides the
 /// `/etc` tree bind as-is and needs no target).
 ///
-/// The predicate reads the **symlink**, which the `/etc` tree bind
-/// carries verbatim into the new root — so S (host root) and B
-/// (new root) compute the same string from the same link, and the
-/// build and the grant cannot disagree. The target is normalized
-/// lexically (`..`/`.` components folded — no host stat: the
-/// target need not exist host-side for the string to be
-/// well-formed).
+/// The target is normalized lexically (`..`/`.` components folded —
+/// no host stat: the target need not exist host-side for the string
+/// to be well-formed).
 pub(crate) fn sandbox_resolv_target() -> Option<String> {
     let link = std::fs::read_link("/etc/resolv.conf").ok()?;
     let joined = if link.is_absolute() {
@@ -810,16 +806,8 @@ pub(crate) fn build_rootfs(cfg: &SandboxConfig, app_dir: Option<&str>) -> Result
     //    when a derived id was generated (the `Host` mode leaves
     //    the host's file in place).
     bind_etc(&root, &scratch, machine_id.is_some())?;
-    // Decision #60: the user-fonts overlay — the host's
-    // `~/.local/share/fonts` (+ `~/.fonts`) as a **write-immune
-    // overlay** at `/run/host/user-fonts` (+ `-legacy`): the
-    // lowerdir is the host's dir (resolved host-side, before the
-    // swap — the overlay keeps serving its inodes after), the
-    // upperdir/workdir live in the scratch (carried in step 1,
-    // discarded at teardown), so every write the app makes is
-    // captured there and never reaches the host's fonts dir. The
-    // app's fontconfig cache is *not* shared (it lands in the
-    // private `$XDG_CACHE_HOME` automatically).
+    // Decision #60: the user-fonts write-immune overlay
+    // (see `bind_user_fonts`).
     if cfg.profile.fonts {
         bind_user_fonts(&root, &scratch, &home)?;
     }
@@ -1181,17 +1169,12 @@ fn rebuild_dev(root: &str, scratch: &str, gpu: bool) -> Result<()> {
 
 fn rebuild_sys(root: &str, scratch: &str) -> Result<()> {
     // 4b) /sys: a fresh tmpfs with binds of the subpaths. The sysfs
-    //     mount root itself cannot be bound unprivileged (decision
-    //     #18), and `devices/` + `class/` + `dev/` are what the app
-    //     needs (PCI/DRM discovery). `dev/` matters for the GPU path:
-    //     libdrm's device matching (the `drmParseDeviceName`/
-    //     `st_rdev` correlation a Vulkan ICD runs over `/dev/dri/*`)
-    //     probes `/sys/dev/char/<major>:<minor>/device/drm` to map a
-    //     device node back to its DRM device and read the driver
-    //     name — without it the node is never correlated and the
-    //     driver reports "no physical devices" (the RADV/llvmpipe
-    //     fallback, decision #56's field finding). The binds are not
-    //     ro (decision #21). `/sys/fs` is left empty: on 7.2 the
+    //     mount root cannot be bound unprivileged (decision #18);
+    //     `dev/` is the carry bind the GPU path needs (decision
+    //     #56's field finding — libdrm correlates `/dev/dri/*` nodes
+    //     back to their DRM device through it; without it a Vulkan
+    //     ICD never finds a physical device). The binds are not ro
+    //     (decision #21). `/sys/fs` is left empty: on 7.2 the
     //     cgroup2 filesystem is not re-rooted by the cgroup ns
     //     (decision #12), so there is no clean view to mount.
     mount("none", &format!("{root}/sys"), "tmpfs", 0, "mode=755")?;
@@ -1248,28 +1231,13 @@ fn rebuild_run(root: &str, scratch: &str, uid: u32, inst_name: &str, keyring: bo
         libc::MS_BIND,
         "",
     )?;
-    // Task 6.6 (keyring): the bus socket's **stable dir** — the
-    // sidecar's `<instance dir>/bus`, the same dir the keyring
-    // daemon sandbox binds at the identical path. The app's
-    // `DBUS_SESSION_BUS_ADDRESS` resolves through it, so the app
-    // needs the same dentry the daemon creates the socket in: a
-    // *directory* bind (the socket's unlink+rebind churn — a daemon
-    // crash/restart — is invisible to it; a single-file bind would
-    // pin an inode that dies with the daemon).
-    //
-    // The source is the **carry** (`{scratch}/runtime/bus`), NOT
-    // the host path: step 1's carry bound the whole instance dir
-    // *before* the fresh `/run` tmpfs was mounted (this function's
-    // first lines) — after that mount the host's `{host_runtime}`
-    // resolves to the fresh tmpfs's empty stand-in dir under the
-    // default XDG, the very trap the carry documents. The carry is
-    // a plain bind of the host dir, so `{scratch}/runtime/bus` is
-    // the same dentry as the host's `bus/` — and binding *it* over
-    // the carried instance dir shares the socket's dentry, so the
-    // daemon's unlink+rebind churn stays visible. If the sidecar
-    // never created the dir (no `apse keyring` run for this
-    // instance), there is nothing to bind — the app's env is left
-    // unset by the caller.
+    // Task 6.6 (keyring): the bus socket's **stable dir**, a
+    // *directory* bind (the socket's unlink+rebind churn is
+    // invisible to it; a single-file bind would pin an inode that
+    // dies with the daemon). The source is the **carry**, not the
+    // host path — after the fresh `/run` tmpfs mount the host path
+    // resolves to the tmpfs's empty stand-in (the carry's reason
+    // for existing). No sidecar dir → nothing to bind.
     if keyring {
         let src = format!("{scratch}/runtime/bus");
         let tgt = format!("{inst_dir}/bus");
@@ -1284,21 +1252,8 @@ fn rebuild_run(root: &str, scratch: &str, uid: u32, inst_name: &str, keyring: bo
 
 fn rebuild_tmp(root: &str, prof: &crate::profile::Profile) -> Result<()> {
     // 4d) /tmp: a fresh tmpfs sized by the profile, then relabelled
-    // to the module's `apse_tmp_t` (confined mode only — the
-    // dedicated-type half of the /tmp fix): a plain tmpfs mount
-    // carries the unlabeled-mount default `tmpfs_t`, the same
-    // generic label as every other tmpfs on the box, so the app's
-    // TMPDIR workflow (Chromium's scoped dirs and SingletonSocket,
-    // Firefox's `.parentlock`) hit the read-side-only `tmpfs_t`
-    // grant set. The relabel gives the tree *our* label, so the
-    // module grants the app the full lifecycle on `apse_tmp_t`
-    // alone (no allows to base types) and the per-instance `cN`
-    // level isolates it from every other instance's `/tmp`.
-    // Everything the app creates beneath inherits the label (the
-    // no-rule default is the parent's own type). Best-effort: a
-    // failed relabel degrades to the `tmpfs_t` baseline (the app
-    // keeps whatever the `tmpfs_t` grants allow), never fails the
-    // run — the same posture as the state-tree relabel walk.
+    // to `apse_tmp_t` (confined mode only; best-effort — see
+    // `relabel_tmp_root`).
     let data = if prof.tmp_size_mib == 0 {
         "mode=1777".to_string()
     } else {
@@ -1333,27 +1288,11 @@ fn relabel_tmp_root(tmp: &str) {
 }
 
 fn bind_home_xdg(root: &str, scratch: &str, home: &str) -> Result<()> {
-    // 5) The app's home and XDG dirs (decision #43): the
-    //    per-app state tree (carried into the scratch in step 1) is
-    //    bound over the standard locations — the app's `$HOME` is
-    //    its own private dir, persistent across runs and
-    //    disconnected from the real home and the host desktop.
-    //    The home bind goes first; a XDG target under the home is
-    //    resolved *through* that bind, so its content lands in the
-    //    private tree.
-    //
-    //    The targets are the env-derived strings as **new-root
-    //    paths** — never canonicalized (they are not host paths;
-    //    resolving them here would be a no-op at best and wrong at
-    //    worst, e.g. a custom XDG outside every carried tree).
-    //    Each target is created at bind time — after every tree
-    //    bind: under the home it lands in the private state tree
-    //    (where S pre-created the subpath), outside it a fresh
-    //    new-root dir (a custom XDG the host has; the bind is then
-    //    a *real* bind into the whitelist, never a host-side
-    //    self-bind). A plain `MS_BIND` into the fresh tmpfs root
-    //    is writable — no `MS_REMOUNT` step (that is EPERM for
-    //    mounts we do not own, and unnecessary).
+    // 5) The app's home and XDG dirs (decision #43): the per-app
+    //    state tree, bound over the standard locations. The targets
+    //    are env-derived **new-root paths** — never canonicalized.
+    //    A plain `MS_BIND` into the fresh tmpfs root is writable —
+    //    no `MS_REMOUNT` step (EPERM for mounts we do not own).
     for b in home_xdg_targets(home) {
         let src = format!("{scratch}/state/{}", b.sub);
         let tgt = format!("{root}{}", b.target);
@@ -1374,24 +1313,14 @@ fn bind_home_xdg(root: &str, scratch: &str, home: &str) -> Result<()> {
 
 fn bind_etc(root: &str, scratch: &str, machine_id: bool) -> Result<()> {
     // 6a) The per-instance /etc files (task 8.10): the generated
-    // `hosts`/`hostname` (written to the runtime dir in step 1,
-    // carried into the scratch) are bound over the `/etc` tree of
-    // the new root (in place from step 3). Plain single-file
-    // `MS_BIND`s; the targets must exist in the new root's /etc
-    // (a missing one is a hard error — the user-owned build
-    // cannot create files in the host-owned /etc). The inodes
-    // are the runtime dir's: a single-file bind is not *beneath*
-    // /etc in the dentry tree, so the /etc grants do not reach
-    // them — the app's access is mediated by the file-level
-    // Landlock grants (policy.rs) and, in confined mode, the
-    // module's `apse_etc_t` rule (selinux/).
+    // `hosts`/`hostname` bound over the new root's /etc tree. A
+    // single-file bind is not *beneath* /etc in the dentry tree,
+    // so the /etc grants do not reach the inodes — the file-level
+    // Landlock grants (policy.rs) mediate access.
     //
-    // Both bind ends are canonicalized: a bind's source and
-    // target are resolved with `LOOKUP_FOLLOW` by the kernel, so
-    // a layout that symlinks `/etc` (or an individual file into
-    // `/usr/etc`) stays link-independent — canonicalizing a
-    // new-root path through the /etc bind lands on the same
-    // inode the host resolution does.
+    // Both bind ends are canonicalized: the kernel resolves a
+    // bind's source/target with `LOOKUP_FOLLOW`, so canonicalizing
+    // keeps a symlinked /etc layout link-independent.
     let canon = |p: &str| -> String {
         std::fs::canonicalize(p)
             .unwrap_or_else(|_| Path::new(p).to_path_buf())
@@ -1425,27 +1354,12 @@ fn bind_etc(root: &str, scratch: &str, machine_id: bool) -> Result<()> {
             .with_context(|| format!("binding {tgt}"))?;
     }
     // DNS (decision #61): satisfy the systemd-resolved symlink's
-    // target instead of touching `/etc`. On a systemd-resolved host
-    // `/etc/resolv.conf` is a **relative** symlink into
-    // `/run/systemd/resolve/` — the `/etc` tree bind carries it in,
-    // but the fresh `/run` has no target for it, so `getaddrinfo`
-    // fails. The `/etc` surface is untouchable from here (the new
-    // root's `/etc` is a bind of the host's root-owned tree:
-    // unlinking/`mount(2)` over the link both fail), so the fix
-    // goes the other way: create the symlink's *target* (read from
-    // the link itself — `sandbox_resolv_target`, the same string the
-    // Landlock grant in policy.rs keys on) inside the fresh `/run`
-    // tmpfs and bind the materialized file there.
-    //
-    // The source is the **staged** file in the runtime dir's `etc/`
-    // (written host-side by `write_etc_files`, carried by step 1's
-    // runtime bind) — the same carry-and-bind path the proven
-    // hosts/hostname/machine-id binds use, so this bind has no
-    // failure mode of its own.
-    //
-    // Only the **symlink** layout needs this: a plain-file host's
-    // `resolv.conf` already rides the `/etc` tree bind. A host
-    // without a `resolv.conf` is skipped (nothing to copy).
+    // target instead of touching `/etc` (the new root's `/etc` is a
+    // bind of the host's root-owned tree — unlinking/mounting over
+    // the link both fail): create the symlink's *target*
+    // (`sandbox_resolv_target`, the same string policy.rs's grant
+    // keys on) inside the fresh `/run` and bind the staged
+    // resolv.conf there. A plain-file host needs none of this.
     if host_resolv_conf_is_symlink()
         && let Some(target) = sandbox_resolv_target()
     {
@@ -1466,12 +1380,8 @@ fn bind_etc(root: &str, scratch: &str, machine_id: bool) -> Result<()> {
             std::fs::create_dir_all(dir)
                 .with_context(|| format!("creating {dir:?} (the DNS symlink's target dir)"))?;
         }
-        // `mount(2)` requires an existing target dentry — the same
-        // rule the /dev node binds follow (DEV_NODES: "create_dir_all
-        // made the dirs but not the files"). The target is a FRESH
-        // path in the new /run tmpfs, so the file must be created
-        // before the bind; without it the kernel's target resolution
-        // answers ENOENT.
+        // `mount(2)` needs an existing target dentry — create the
+        // file first.
         std::fs::File::create(&tgt)
             .with_context(|| format!("creating the DNS bind target {tgt}"))?;
         // Same shape as the /etc single-file binds above: both ends
@@ -1482,18 +1392,6 @@ fn bind_etc(root: &str, scratch: &str, machine_id: bool) -> Result<()> {
     Ok(())
 }
 
-/// The profile's explicit binds (step 6b): `ro_binds` and
-/// `rw_binds` become entries of the new root. The source is the
-/// host path, canonicalized (a bind's *source* is resolved with
-/// `LOOKUP_FOLLOW`, so a layout that links the path stays
-/// link-independent); the target is the same string as a
-/// **new-root** path, created at bind time — after every tree
-/// bind. The host is never written to: the created dirs live on
-/// the new root's tmpfs, not in the host tree.
-///
-/// A missing path is skipped here (a plain bind source does not
-/// need to exist); the capability set (policy.rs) makes it a
-/// hard error for the grant, as before.
 /// Whether the user-fonts overlay target (`/run/host/user-fonts`)
 /// exists **in the current view** — the guard the `capability_set`
 /// fonts grant keys on (policy.rs).
@@ -1563,17 +1461,11 @@ fn bind_user_fonts(root: &str, scratch: &str, home: &str) -> Result<()> {
 /// Open the 000-mode dirs the overlayfs workdir leaves behind so the
 /// scratch teardown's `remove_dir_all` can walk into them.
 ///
-/// The kernel creates the overlay's internal `work/work` marker dir
-/// with mode `S_IFDIR | 0` (`ovl_workdir_create`, `ia_mode =
-/// S_IFDIR | 0`) — an unopenable 000 dir. `remove_dir_all` recurses
-/// by opening each subdir, so it hits EACCES on that marker and the
-/// whole scratch teardown fails (the 2026-12-17 field finding: every
-/// fonts-enabled run left its scratch behind with a
-/// "cleaning up the rootfs scratch … Permission denied" warning).
-/// The dir is the run's own scratch content and is discarded anyway,
-/// so chmod'ing it back to a walkable mode before the removal is
-/// safe and the honest fix. Best-effort: a dir that cannot be opened
-/// or chmod'd is left alone (the removal then degrades as before).
+/// The kernel creates the overlay's `work/work` marker dir with mode
+/// 0 (`ovl_workdir_create`), so `remove_dir_all` hits EACCES there
+/// and the scratch leaks (LESSONS #125). chmod it back to a walkable
+/// mode first; best-effort — a dir that cannot be opened or chmod'd
+/// is left alone.
 pub(crate) fn make_scratch_removable(scratch: &std::path::Path) {
     let mut stack = vec![scratch.to_path_buf()];
     while let Some(dir) = stack.pop() {
@@ -1598,6 +1490,18 @@ pub(crate) fn make_scratch_removable(scratch: &std::path::Path) {
     }
 }
 
+/// The profile's explicit binds (step 6b): `ro_binds` and
+/// `rw_binds` become entries of the new root. The source is the
+/// host path, canonicalized (a bind's *source* is resolved with
+/// `LOOKUP_FOLLOW`, so a layout that links the path stays
+/// link-independent); the target is the same string as a
+/// **new-root** path, created at bind time — after every tree
+/// bind. The host is never written to: the created dirs live on
+/// the new root's tmpfs, not in the host tree.
+///
+/// A missing path is skipped here (a plain bind source does not
+/// need to exist); the capability set (policy.rs) makes it a
+/// hard error for the grant, as before.
 fn bind_profile(root: &str, prof: &crate::profile::Profile) -> Result<()> {
     let canon = |p: &str| -> String {
         std::fs::canonicalize(p)
@@ -1645,26 +1549,15 @@ pub(crate) fn app_dir_mount_point_exists(app_id: &str) -> bool {
     Path::new(&app_dir_mount_point(app_id)).is_dir()
 }
 
-/// Bind the run's `app_dir` (a standalone app the user downloaded and
-/// extracted, not installed — decision #63/#64) read-only at the
-/// conventional `/opt/apse/<app-id>` path. This is the **rename** bind
-/// the plain `ro_binds`/`rw_binds` never do: the host source and the
-/// in-sandbox target differ, so the app finds its binary at a fixed
-/// conventional path instead of wherever it was extracted.
-///
-/// The target sits under `/opt`. [host_trees] **skips** the host's
-/// `/opt` bind when the run has an app dir, so the skeleton `/opt`
-/// stays a plain writable tmpfs dir the target can be created in — a
-/// root-owned host `/opt` bind could never host it (EACCES). The
-/// trade-off: the host's `/opt` content is then invisible to the app.
-/// `src` is the **resolved** source (decision #63/#64: the profile's
-/// explicit `app_dir`, or the first discovery tier that contains the
-/// app-id — `profile::resolve_app_dir`); `None` = no app dir, no
-/// bind. A missing source dir is a hard error (the profile named a
-/// path that does not exist — the same stance as a bad `ro_binds`
-/// entry; a *discovered* dir always exists by construction, so this
-/// only fires for an explicit one). Read-only: an app dir is the
-/// app's *code*, never its data.
+/// Bind the run's `app_dir` (a standalone app, decision #63/#64)
+/// read-only at the conventional `/opt/apse/<app-id>` path — the
+/// **rename** bind (source ≠ target), so the app finds its code at a
+/// fixed path. [host_trees] skips the host's `/opt` bind when there
+/// is an app dir, so the skeleton `/opt` stays writable (a
+/// root-owned bind could never host the target; the trade-off: the
+/// host's `/opt` is then invisible to the app). A missing source dir
+/// is a hard error. Read-only: an app dir is the app's *code*, never
+/// its data.
 fn bind_app_dir(root: &str, app_id: &str, src: Option<&str>) -> Result<()> {
     let Some(src) = src else {
         return Ok(());
@@ -1807,9 +1700,6 @@ mod tests {
 
     /// The fstype of the host mount **containing** the path: the
     /// longest `/proc/mounts` mount point that is a prefix of it.
-    /// (The exact-match variant answered only for mount roots — on
-    /// a single-root box every tree lives on the root mount, and
-    /// that is the one a subpath bind carries across.)
     fn host_fstype_of(path: &str) -> String {
         let mut best: Option<(usize, String)> = None;
         for l in std::fs::read_to_string("/proc/mounts")
@@ -1897,10 +1787,9 @@ mod tests {
     /// fresh tmpfs carrying only the explicit binds; the host
     /// trees come across as their mirror (the lstat rule of
     /// [super::host_trees]); the uncarried trees are **absent**
-    /// (the isolation the masks used to provide — stronger than
-    /// the old empty tmpfs: nothing there at all); the `/dev`
-    /// nodes open, the host Wayland socket is gone, and the
-    /// namespaced views (pid 1, own cgroup, real uid) are right.
+    /// (the isolation); the `/dev` nodes open, the host Wayland
+    /// socket is gone, and the namespaced views (pid 1, own
+    /// cgroup, real uid) are right.
     #[test]
     fn the_rootfs_is_a_whitelist() {
         // The expectations are computed here, from the host's
@@ -2077,9 +1966,8 @@ mod tests {
             "lib,run",
             "/var must hold only run and lib:\n{out}"
         );
-        // The uncarried trees are **absent** (the isolation the
-        // masks used to provide): a tree never mounted is simply
-        // gone, whether or not it exists on the host.
+        // The uncarried trees are **absent**: a tree never mounted is
+        // simply gone, whether or not it exists on the host.
         for n in ["root", "srv", "media", "mnt", "boot"] {
             assert_eq!(
                 get(&format!("ABSENT {n}")),
@@ -2157,14 +2045,9 @@ mod tests {
             1,
             "the generated fontconfig hook must be readable in the app's config dir:\n{out}"
         );
-        // DNS (decision #61, satisfy-target form): the /etc tree bind
-        // carries /etc/resolv.conf verbatim — on a systemd-resolved
-        // host that is the RELATIVE symlink into /run/systemd/resolve/,
-        // and the build binds the host's materialized config onto the
-        // link's target under the fresh /run. So the sandbox's
-        // resolv.conf keeps whatever shape the host had, and the link
-        // must now RESOLVE: read-through (`head`) must return the
-        // host's config. A dangling link here is the old bug.
+        // DNS (decision #61): the symlink layout must RESOLVE after
+        // the build satisfies its target — a dangling link is the
+        // regression this guards.
         if Path::new("/etc/resolv.conf").exists() {
             assert_eq!(
                 get("RESOLV_DANGLING"),
