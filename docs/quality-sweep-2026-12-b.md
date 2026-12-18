@@ -2,11 +2,8 @@
 
 **Status: open — trivial items fixed, the security-relevant and
 correctness findings remain.** Fixed so far (2026-12-18/19): #2, #21,
-#22, #23, #25 (the Vulkan skip and the example-profile parse), #26
-(the single-thread test default and the MSRV-in-CI check; the
-`release.yml`-tests and `check_doc_refs.py`-scope bits remain), #28,
-and the whole Nits section except `protocol::read_line`'s length cap
-and the keyringd teardown sleeps. A second sweep, run the evening of
+#22, #23, #25 (the Vulkan skip and the example-profile parse), #26,
+#28, and the whole Nits section except the keyringd teardown sleeps. A second sweep, run the evening of
 2026-12-18 after the morning sweep (`docs/quality-sweep-2026-12.md`)
 and the 6.5.9 work landed. Same shape: four parallel read-only review
 passes (`src/proxy/`+`src/wayland/`; `src/sandbox/`+`src/profile/`;
@@ -193,12 +190,14 @@ verify before fixing.
     never reaped). *(The Vulkan-skip and example-profile bits fixed in
     `4c1c351`/`57c9470`; the arm-EOF and forked-helper bits remain.)*
 26. **CI and gates:** `release.yml` publishes on a tag without tests or
-    clippy; nothing makes a local `cargo test` single-threaded (add
+    clippy *(fixed in `93e6615` — CI triggers on tags and a
+    release-gate job calls release.yml after the checks pass)*; nothing
+    makes a local `cargo test` single-threaded (add
     `[env] RUST_TEST_THREADS = "1"` in `.cargo/config.toml`) *(fixed in
     `785cfae`)*;
     `check_doc_refs.py` scans only `*.md`, so hash cites in `.yml`/`.rs`
-    go unchecked. *(The MSRV-in-CI nit fixed in `ad8d686`; the
-    release.yml-tests and checker-scope bits remain.)*
+    go unchecked *(fixed in `93e6615` — the hash check now covers the
+    code/workflow files)*. *(The MSRV-in-CI nit fixed in `ad8d686`.)*
 27. **`scripts/diag_gpu_ioctl.sh:56-57`** — the (now correctly numbered)
     `AMDGPU_INFO` probe passes a zeroed struct, which the driver likely
     rejects with `EINVAL` (unverified against kernel source): a healthy
@@ -207,8 +206,8 @@ verify before fixing.
     `Type=notify`, so the broker's `READY=1` is ignored. *(fixed in
     `506cd0c`.)*
 
-## Nits (comments that contradict code) — *(fixed in `adb2bd1`, except
-the last two bullets)*
+## Nits (comments that contradict code) — *(fixed in `adb2bd1` and
+`1d61bb9`, except the keyringd teardown-sleep bullet)*
 
 - "fall through to the pidfd branch" where the code `continue`s:
   `dbus_proxy.rs` ~:334, `xwayland.rs` ~:479, `keyringd.rs:682`.
@@ -229,7 +228,8 @@ the last two bullets)*
   `ci.yml:75-77` (actionlint config declares `ubuntu-26.04`).
 - `docs/repo-layout.md` lacks `tests/chain_sandboxed.rs`,
   `scripts/diag_vulkan.sh`, `scripts/diag_gpu_ioctl.sh`.
-- `protocol::read_line` has no length cap (trusted local peers; low risk).
+- `protocol::read_line` has no length cap (trusted local peers; low risk)
+  *(fixed in `1d61bb9` — a 64 KiB `MAX_LINE`, `InvalidData` past it.)*
 - `keyringd.rs:972-979` teardown always sleeps 2 s per child (~4 s);
   wait on the pidfd instead.
 
