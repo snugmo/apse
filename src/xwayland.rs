@@ -351,8 +351,11 @@ pub fn run(cfg: Config) -> Result<()> {
     // *remove* CLOEXEC — `execve(2)` closes CLOEXEC descriptors, so
     // both must be unmarked to reach Xwayland.
     // SAFETY: pre_exec runs in the forked child before exec; the
-    // closure only calls dup2/fcntl (async-signal-safe) and returns
-    // an Err on failure, which aborts the child without exec.
+    // closure calls dup2/fcntl (async-signal-safe) plus the
+    // pdeathsig and MCS exec-context writes, which allocate — sound
+    // only because the satellite is single-threaded at spawn (nothing
+    // else can race the child's heap). An Err aborts the child
+    // without exec.
     unsafe {
         cmd.pre_exec(move || {
             // The satellite runs with its full mask blocked; the
@@ -477,8 +480,8 @@ pub fn run(cfg: Config) -> Result<()> {
             // can be gone by the time we read (a concurrent read on
             // the same fd, or the kernel's poll/read race): a
             // nonblocking signalfd read then returns EAGAIN → `None`.
-            // That is "nothing to act on", not a failure — fall
-            // through to the pidfd branch and re-poll.
+            // That is "nothing to act on", not a failure — just
+            // re-poll.
             let Some(siginfo) = sigfd
                 .read_signal()
                 .map_err(|e| anyhow::anyhow!("reading the signalfd: {e}"))?

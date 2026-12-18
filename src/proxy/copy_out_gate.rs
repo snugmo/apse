@@ -6,7 +6,7 @@
 //! leaves the sandbox. One pending write is kept per selection (a new
 //! copy replaces the pending one); the hold is released by an
 //! `apse arm --out` on the relay's per-instance arm socket (the event
-//! loop pokes `release_write` and reads `signal` back), and expires —
+//! loop pokes `release_write` and reads the reply back on `signal`), and expires —
 //! never auto-released — when the app destroys its source or the TTL
 //! elapses (audit `gate=expired` + a re-notification). A `start_drag`
 //! is out of scope: it stays pass-through.

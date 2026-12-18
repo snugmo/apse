@@ -194,8 +194,10 @@ pub fn run(cfg: Config) -> Result<()> {
     // descriptors, so the fd must be unmarked to reach the proxy
     // (adding the flag here would silently kill the mechanism).
     // SAFETY: pre_exec runs in the forked child before exec; the
-    // closure only calls dup2/fcntl (async-signal-safe) and returns
-    // an Err on failure, which aborts the child without exec.
+    // closure calls dup2/fcntl (async-signal-safe) plus the MCS
+    // exec-context write, which allocates — sound only because the
+    // sidecar is single-threaded at spawn (nothing else can race the
+    // child's heap). An Err aborts the child without exec.
     // SAFETY: fd 3 exists (just dup'd in the same closure); F_GETFD/
     // F_SETFD are non-failing.
     unsafe {
@@ -332,8 +334,8 @@ pub(crate) fn supervise_fds(
             // can be gone by the time we read (a concurrent read on
             // the same fd, or the kernel's poll/read race): a
             // nonblocking signalfd read then returns EAGAIN → `None`.
-            // That is "nothing to act on", not a failure — fall
-            // through to the pidfd branch and re-poll.
+            // That is "nothing to act on", not a failure — just
+            // re-poll.
             let Some(siginfo) = sigfd
                 .read_signal()
                 .map_err(|e| anyhow::anyhow!("reading the signalfd: {e}"))?

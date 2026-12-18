@@ -283,8 +283,9 @@ mod tests {
     #[cfg(target_os = "linux")]
     fn handle_signal_maps_a_delivered_blocked_signal() {
         let sigfd = crate::fds::setup_signalfd().unwrap();
-        // SIGUSR1 is in the blocked mask (routed to the signalfd) and
-        // ignores its default disposition, so the delivery is harmless.
+        // SIGUSR1 is in the blocked mask (routed to the signalfd),
+        // so the delivery is harmless — its default disposition
+        // (terminate) never runs.
         nix::sys::signal::raise(SIGUSR1).unwrap();
         assert_eq!(handle_signal(&sigfd).unwrap(), Some(SignalAction::Continue));
     }

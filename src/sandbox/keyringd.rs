@@ -679,7 +679,7 @@ fn supervise_fds(
             // can be gone by the time we read (the kernel's poll/read
             // race): a nonblocking signalfd read then returns EAGAIN →
             // `None`. That is "nothing to act on", not a failure —
-            // fall through to the pidfd branches and re-poll.
+            // just re-poll.
             let siginfo = match read_signalfd_record(sigfd.as_raw_fd()) {
                 Ok(Some(s)) => s,
                 Ok(None) => continue,
@@ -735,14 +735,16 @@ fn supervise_fds(
 /// only be constructed from an `OwnedFd` it created itself, and the
 /// seam above takes a raw fd — so the one `libc::read` of a
 /// `signalfd_siginfo` is repeated here rather than thread the owned
-/// handle through. `Ok(None)` means the fd is closed (mirrors
+/// handle through. `Ok(None)` means "no record right now" — an
+/// EAGAIN/EINTR from the non-blocking read (the poll/read race), or
+/// a short read the kernel should never produce (mirrors
 /// `SignalFd::read_signal`'s non-blocking `Ok(None)`).
 fn read_signalfd_record(fd: RawFd) -> io::Result<Option<libc::signalfd_siginfo>> {
     // SAFETY: `fd` is a valid signalfd for the caller's lifetime
-    // (the seam's contract); the read is into a fully-initialised
-    // stack buffer of exactly `size_of::<signalfd_siginfo>()` bytes —
-    // the kernel either fills all of it, fails, or (closed fd)
-    // returns -1/EBADF, never a partial record.
+    // (the seam's contract); the read is into a `MaybeUninit` stack
+    // buffer of exactly `size_of::<signalfd_siginfo>()` bytes — the
+    // kernel either fills all of it, fails, or (closed fd) returns
+    // -1/EBADF, never a partial record.
     let mut buf = std::mem::MaybeUninit::<libc::signalfd_siginfo>::uninit();
     let n = unsafe {
         libc::read(

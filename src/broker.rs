@@ -612,8 +612,8 @@ fn handle_decider(mut stream: UnixStream, core: &BrokerCore) {
 /// arrival order holds regardless of thread scheduling (LESSONS
 /// #17).
 pub fn handle_connection(mut stream: UnixStream, args: &BrokerArgs, core: &BrokerCore, seq: u32) {
-    // Fail closed: a failed set would leave the read unbounded and
-    // hang the single-threaded loop.
+    // Fail closed: a failed set would leave this connection's read
+    // unbounded and hang its thread (each connection is one).
     if let Err(e) = stream.set_read_timeout(Some(args.timeout)) {
         warn!("broker: the request socket lost its read bound: {e}; dropping the connection");
         return;

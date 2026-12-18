@@ -127,8 +127,8 @@ const READ_SIZE: usize = 4096;
 ///
 /// The proxy belongs to neither protocol side, so it cannot use
 /// wayland-backend's client or server `Socket`; this mirrors the calls
-/// wayland-backend's `rs/socket.rs` makes (`rustix` there, `nix` here)
-/// on top of the standalone codec in [`crate::proxy::wire`].
+/// wayland-backend's `rs/socket.rs` makes (rustix on both sides) on
+/// top of the standalone codec in [`crate::proxy::wire`].
 struct ProxySocket {
     fd: OwnedFd,
 }
@@ -1610,10 +1610,7 @@ fn handle_arm_request(mut stream: UnixStream, release_map: Option<&ReleaseMap>) 
             ));
         }
         None => {
-            let m = release_map
-                .as_ref()
-                .map(|m| lock_release_map(m))
-                .expect("checked by the caller");
+            let m = lock_release_map(release_map.as_ref().expect("the gate is on"));
             if m.get("clipboard").is_some() {
                 "clipboard"
             } else if m.get("primary").is_some() {

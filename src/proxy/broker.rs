@@ -140,10 +140,10 @@ impl BrokerConfig {
             // WouldBlock: the user (or the broker) did not answer in
             // time.
             io::ErrorKind::WouldBlock => format!(
-                "the broker did not answer within {} (fail closed)",
+                "the broker did not answer within {} ms (fail closed)",
                 self.timeout.as_millis()
             ),
-            other => format!("reading the broker's answer: {other}"),
+            other => format!("reading the broker's answer: {other:?} ({other})"),
         })?;
         let decision: Decision = decode_decision(&line)?;
         match decision {
