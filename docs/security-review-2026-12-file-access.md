@@ -1,6 +1,6 @@
 # Security review — reaching the user's files from inside the sandbox
 
-**Status: open — findings only, nothing fixed.** Started 2026-12-18 as a
+**Status: open — S12 fixed (`6bd9ca0`), the rest remain.** Started 2026-12-18 as a
 static review (the container it ran in has no compositor, no session bus
 and a read-only cgroupfs, so `apse run` cannot start there). Continues in a
 VM with a full sway session, where every "live" item below gets probed.
@@ -220,7 +220,7 @@ resolve into the **private** tree — it overlays the app's own fonts, not
 the host's, contrary to its doc comment and README item 10a. Not a leak;
 probably a feature bug. **Live:** compare `fc-list` inside and outside.
 
-### S12 — App id `.` / `..` aliases the state root — ✔ code
+### S12 — App id `.` / `..` aliases the state root — ✔ code — **fixed**
 `src/sidecar.rs:54` `validate_id` accepts `.` and `..`;
 `app_state_dir` (`src/sandbox/mounts.rs:107-111`) then yields the apse
 state root (`.`) or its parent (`..`): every app's private home,
@@ -228,6 +228,9 @@ read-write. This removes the mount-ns *and* Landlock layers at once
 (both derive from the app id), and SELinux does not separate apps (S19).
 Needs the user (or a profile/launcher) to pass such an id, so it's a
 footgun, not an in-sandbox attack. **Fix:** reject `.`, `..`, leading `.`.
+*(Fixed in `6bd9ca0`: `validate_id` rejects `.`, `..` and leading `.`,
+in `src/sidecar.rs` and the `src/sandbox/namespaces.rs` copy; tests
+assert it.)*
 
 ## Medium
 
