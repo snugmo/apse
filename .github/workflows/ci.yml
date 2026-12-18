@@ -7,7 +7,7 @@
 # manual, full-clone tool.
 #
 # Two environment quirks the steps below handle:
-# - Ubuntu 24.04+ enables kernel.apparmor_restrict_unprivileged_userns
+# - Ubuntu 24.04+ runners enable kernel.apparmor_restrict_unprivileged_userns
 #   =1, which denies the sandbox's uid/gid map; the step enables it
 #   hard so the suite can't silently skip.
 # - The test step runs single-threaded: several tests mutate the

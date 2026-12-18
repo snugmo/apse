@@ -71,6 +71,7 @@ TOP_DIRS = (
     ".github/",
     "protocols/",
     "assets/",
+    "examples/",
 )
 PATH_RE = re.compile(
     r"`([A-Za-z0-9_@./-]+/"  # must start with a top-level dir

@@ -120,7 +120,10 @@ def find_extracted_source(crate: str) -> Path:
     if override:
         p = Path(override)
         if not p.is_dir():
-            sys.exit(f"{override} (from APSE_{crate.upper()}_SRC) is not a directory")
+            sys.exit(
+                f"{override} (from APSE_{crate.upper().replace('-', '_')}_SRC) "
+                "is not a directory"
+            )
         return p
 
     cargo_home = os.environ.get("CARGO_HOME", str(Path.home() / ".cargo"))

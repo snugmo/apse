@@ -1,5 +1,6 @@
-//! Checks that the relay's protocol tables match the protocol XML in
-//! `protocols/`: the generated `wayland-client` `__interfaces` statics
+//! Checks that the relay's protocol tables are self-consistent,
+//! against the same `wayland-client` protocol definitions the XML in
+//! `protocols/` generates from: the `wayland-client` `__interfaces` statics
 //! (A1) carry the name, version, per-message `signature`, and
 //! `child_interface` the XML describes, and `wl_registry.bind`'s
 //! untyped `new_id` (A2) expands on the wire to (interface, version,
