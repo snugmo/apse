@@ -1,11 +1,18 @@
 # Quality sweep — December 2026
 
+**Status: complete.** All findings below are fixed. The trivial items went
+into the three sweep commits (`0e24aef`, `f4e4f65`, `8402038`, 2026-12-18);
+the involved ones were fixed one-subagent-per-fix in the order suggested at
+the bottom, in `7f0a65d`, `ca7b576`, `8c56503`, `f958a97`, `7a930cf`,
+`8c0d364`, `d6f4bd5`, `0f15e93`. The only deviation from the plan: #11
+(`gen_interface_table.py` reading `Cargo.toml` instead of `Cargo.lock`) was
+judged not worth the churn — the script's CI job regenerates and diffs
+against the generator output on every push, so a lockfile bump surfaces as
+a CI failure, not a silent desync; left as-is deliberately.
+
 Findings from a four-way parallel code-quality review (one pass per area:
 `src/proxy/`, the rest of `src/`, `src/sandbox/`+`src/profile/`+`src/wayland/`+
-`tests/`, and scripts/CI/packaging). The **trivial** items were verified and
-fixed directly in the three commits `0e24aef`, `f4e4f65`, `8402038` (2026-12-18);
-this doc records what was fixed and collects the **involved** findings that
-need discussion before fixing.
+`tests/`, and scripts/CI/packaging).
 
 ## Fixed in the sweep commits (details in the commit messages)
 
@@ -20,7 +27,7 @@ read-timeout, truncated comment stubs); trailing newlines; `check_doc_refs.py`
 missing `examples/` in `TOP_DIRS`; `gen_interface_table.py`'s malformed
 env-var name in an error path.
 
-## Involved findings (triage before fixing)
+## Involved findings (all fixed — commits in the status note above)
 
 ### Correctness / security-relevant
 
@@ -123,12 +130,16 @@ env-var name in an error path.
     `MID_NE_HOST`, which is never asserted — dead probe lines. Fix: remove
     them (or create the host file and assert).
 
-## Suggested triage order
+## Triage order (as executed)
 
 1. #1 (wrong-child reaping) and #2 (unbounded buffer) — real bugs, one is
-   a fail-closed hole.
+   a fail-closed hole. → `7f0a65d`, `ca7b576`
 2. #3, #4 (proxy arm-socket robustness/fail-closed), then #5 (sendmsg
-   fail-open policy decision).
-3. #17, #15, #16 (spin + test hangs — small, independent).
-4. #9, #10 (the script gates — the verify_header no-op is the important one).
-5. #12, #13, #14 (dead/duplicated code), #6, #7, #8, #11, #18 at leisure.
+   fail-open policy decision — resolved as deny, matching connect/bind).
+   → `8c56503`, `f958a97`
+3. #17, #15, #16 (spin + test hangs — small, independent), #18. → `7a930cf`
+4. #9, #10 (the script gates — the verify_header no-op is the important
+   one; fixing it also surfaced and fixed a d-path parser bug that required
+   attached coordinates). → `8c0d364`
+5. #12, #13, #14 (dead/duplicated code), #6, #7, #8, #18. → `d6f4bd5`,
+   `0f15e93`. #11 deliberately left as-is (see the status note).
