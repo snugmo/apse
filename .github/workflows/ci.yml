@@ -45,10 +45,20 @@ jobs:
       - name: Rust toolchain (pinned by rust-toolchain.toml)
         # Explicit install, not auto-install (which rustup is
         # deprecating). The pin keeps rustfmt/clippy identical
-        # everywhere (LESSONS #102).
+        # everywhere (LESSONS #102). The MSRV floor is checked here
+        # too (quality-sweep-2026-12-b.md #26: until now only the
+        # release job enforced it, so a PR could land code that the
+        # floor rejects and only the release would fail).
         run: |
+          set -euo pipefail
           rustup toolchain install
           rustup --version && rustc --version && cargo --version
+          rustc_ver="$(rustc --version | awk '{print $2}')"
+          msrv="$(awk -F'"' '/^rust-version = /{print $2}' Cargo.toml)"
+          if [ "$(printf '%s\n%s\n' "$msrv" "$rustc_ver" | sort -V | head -n1)" != "$msrv" ]; then
+            echo "the runner's Rust $rustc_ver is older than rust-version $msrv in Cargo.toml" >&2
+            exit 1
+          fi
 
       - name: Compile (extracts the registry sources the generator reads; builds the wlr tables)
         run: cargo check --all-targets --locked
