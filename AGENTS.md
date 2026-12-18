@@ -656,8 +656,11 @@ pending canonicalization; when editing one, update the other.)*
   `protocol.rs`, the `proxy/mod.rs` split; decision #55), 11 (instance
   discoverability — `apse ps` + the collision-error pointer; decision
   #58), 8.12 (the per-instance derived `/etc/machine-id` —
-  `run --machine-id derived|per-app|host`; decision #59 — pending the
-  dev-VM enforcing verification), and the
+  `run --machine-id derived|per-app|host`; decision #59 — dev-VM
+  enforcing verification **done** 2026-12-18, zero AVCs; the run
+  surfaced and fixed two SELinux gaps: the scratch teardown's
+  `chr_file` unlink of the overlay workdir's kernel-made char-device
+  node, and `--machine-id host`'s app-side `machineid_t` read), and the
   0.2.0/0.2.1 release round (the SBOM + attestation loop, the
   version-metadata fix — LESSONS #104), and 6.6's private-bus half
   (the segregated Secret Service — `src/keyring.rs`, the
