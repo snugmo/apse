@@ -62,6 +62,14 @@ jobs:
       - name: Fail if the checked-in table has drifted
         run: git diff --exit-code -- src/proxy/interfaces.rs
 
+      - name: Script-gate self-tests (winding check, doc-ref path logic)
+        # Seconds, no fonts/RSVG: the gates' own tests (docs/test-coverage-plan.md
+        # task 3). check_doc_refs' full mode stays out of CI (shallow clone),
+        # but its --self-test is in-memory.
+        run: |
+          python3 scripts/verify_header.py --self-test
+          python3 scripts/check_doc_refs.py --self-test
+
       - name: Format
         run: cargo fmt --check
 

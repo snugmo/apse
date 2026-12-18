@@ -27,19 +27,36 @@ Two checks per file (assets/apse-header.svg, assets/apse-header-tagline.svg):
     python3 scripts/verify_header.py
 
 Requires fontTools, Pillow, and ImageMagick with the RSVG delegate
-(`magick -list format | grep -i svg`). Exits non-zero on failure.
+(`magick -list format | grep -i svg`) for the raster half only. Exits
+non-zero on failure.
+
+    python3 scripts/verify_header.py --self-test
+
+--self-test exercises the winding check itself on synthetic paths (a
+reversed counter must fire, an opposing one must pass) — no fonts, no
+RSVG, a few milliseconds. It also runs standalone when the raster
+dependencies are absent, so CI can gate it.
 """
 
+import argparse
 import itertools
 import os
 import re
 import subprocess
 import sys
 import tempfile
-from PIL import Image, ImageDraw, ImageFont
-from fontTools.ttLib import TTFont
 
-import bake_header as bk
+# The raster half's dependencies. Importing them is optional so the
+# self-test (and the winding check) run on machines without fonts/RSVG;
+# the normal mode refuses to start without them.
+try:
+    from PIL import Image, ImageDraw, ImageFont
+    from fontTools.ttLib import TTFont
+
+    import bake_header as bk
+    HAVE_RASTER = True
+except ImportError:
+    HAVE_RASTER = False
 
 DIFF_TOL = 0.03   # max fraction of canvas pixels that may differ
 IOU_TOL = 0.65    # min ink IoU (see docstring for the calibration)
@@ -128,7 +145,57 @@ def winding_check(paths):
     return bad
 
 
+# Synthetic glyph contours for --self-test (raw `d` strings, y-down like
+# the baked paths; no font involved). OUTER winds one way, HOLE_SAME the
+# same way (the reversed-counter bug: must fire), HOLE_OPPOSITE the other
+# way (a correct counter: must pass), DOT is disjoint from everything (an
+# i's dot — never checked, any winding).
+SYN_OUTER = "M0 0L0 10L10 10L10 0L0 0Z"
+SYN_HOLE_SAME = "M2 2L2 8L8 8L8 2L2 2Z"
+SYN_HOLE_OPPOSITE = "M2 2L8 2L8 8L2 8L2 2Z"
+SYN_DOT = "M20 0L26 0L26 6L20 6L20 0Z"
+
+
+def self_test():
+    """Exercise winding_check itself: reversed counter fires, correct passes.
+
+    The winding check has been a silent no-op before (a regex that matched
+    nothing checked nothing) — the parse tripwires below catch that class:
+    an empty parse would 'pass' the fire case only by not seeing contours.
+    """
+    ok = True
+
+    def case(name, good, cond):
+        nonlocal ok
+        print(f"  {'PASS' if cond else 'FAIL'}: {name}")
+        ok = ok and cond
+
+    # parse tripwires: the regexes must actually see the synthetic contours
+    case("parse: each synthetic path has the expected contour count",
+         True,
+         len(glyph_contours(SYN_OUTER + SYN_HOLE_SAME)) == 2
+         and len(glyph_contours(SYN_OUTER + SYN_DOT)) == 2)
+
+    bad = winding_check([("wavef", SYN_OUTER + SYN_HOLE_SAME)])
+    case("reversed counter (same winding, nested) fires",
+         True, len(bad) == 1 and bad[0][0] == "wavef")
+
+    case("correct counter (opposite winding) passes",
+         True, winding_check([("wavef", SYN_OUTER + SYN_HOLE_OPPOSITE)]) == [])
+
+    case("disjoint contour (the i's dot) is never checked",
+         True, winding_check([("wavef", SYN_OUTER + SYN_DOT)]) == [])
+
+    print("SELF-TEST:", "OK" if ok else "FAIL")
+    return 0 if ok else 1
+
+
 def main():
+    if not HAVE_RASTER:
+        print("normal mode needs fontTools, Pillow, and ImageMagick "
+              "with the RSVG delegate (see the module docstring); "
+              "--self-test runs without them", file=sys.stderr)
+        return 2
     ok = True
 
     files = [
@@ -168,7 +235,7 @@ def main():
                   f"diff={100*d:.2f}% IoU={100*iou:.1f}%  {status}")
 
     print("RESULT:", "OK" if ok else "FAIL")
-    sys.exit(0 if ok else 1)
+    return 0 if ok else 1
 
 
 def raster_check_one(file, font_path, group, width):
@@ -218,4 +285,11 @@ def raster_check_one(file, font_path, group, width):
 
 
 if __name__ == "__main__":
-    main()
+    ap = argparse.ArgumentParser(
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--self-test", action="store_true",
+                    help="run the winding check's own self-test on "
+                         "synthetic glyphs (no fonts/RSVG needed) and exit")
+    args = ap.parse_args()
+    sys.exit(self_test() if args.self_test else main())

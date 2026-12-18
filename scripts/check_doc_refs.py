@@ -11,9 +11,10 @@ file (top-level + docs/ + selinux/):
    repositories go in EXTERNAL; hex-like false positives go in IGNORE.
 2. **Repo paths** — every backticked token that starts with a known
    top-level directory and ends in a checked extension must exist on
-   disk. Trailing `:NNN` line numbers are stripped; globs/placeholders
-   (containing `*`, `{`, `<`) are skipped. Historical mentions of
-   deleted paths go in IGNORE with a justification.
+   disk, with or without a trailing `:NNN[:MMM]` line/column anchor
+   (the anchor is stripped before the existence check). Globs and
+   placeholders (containing `*`, `{`, `<`) are skipped. Historical
+   mentions of deleted paths go in IGNORE with a justification.
 3. **LESSONS numbers** — every `LESSONS #N` / `LESSON #N` reference
    (incl. `#N-#M`, `#N/#M` ranges and `LESSONS.md #N` spellings) must
    resolve to a numbered entry in LESSONS.md.
@@ -23,10 +24,17 @@ Run: `python3 scripts/check_doc_refs.py` — a manual, full-clone tool,
 deliberately not a CI step: actions/checkout shallow-clones by default
 (fetch-depth 1), so the commit hashes cited in the docs don't exist in
 the clone and check 1 can't run. Run it by hand after docs edits.
+
+    python3 scripts/check_doc_refs.py --self-test
+
+--self-test exercises check 2's path logic (the `:NNN` anchor strip, the
+TOP_DIRS tier gate) on synthetic lines — in-memory, no repo reads, and
+CI-runnable (it needs none of the full-clone machinery checks 1/3 use).
 """
 
 from __future__ import annotations
 
+import argparse
 import pathlib
 import re
 import subprocess
@@ -73,10 +81,20 @@ TOP_DIRS = (
     "assets/",
     "examples/",
 )
+PATH_EXTS = ("rs", "py", "toml", "cil", "yml", "yaml", "md", "socket",
+             "service", "sh", "svg", "json", "lock")
 PATH_RE = re.compile(
     r"`([A-Za-z0-9_@./-]+/"  # must start with a top-level dir
     r"[A-Za-z0-9_@./-]*)"  # the rest of the path
-    r"\.(rs|py|toml|cil|yml|yaml|md|socket|service|sh|svg|json|lock)`"
+    r"\.(" + "|".join(PATH_EXTS) + ")`"
+)
+# `path.ext:NNN` (optionally `:NNN:MMM`) — the anchor sits inside the
+# backticks, after the extension, so PATH_RE (which needs the closing
+# backtick right after the extension) cannot see it. Anchored paths are
+# checked like the bare ones; the anchor itself is stripped.
+ANCHORED_PATH_RE = re.compile(
+    r"`([A-Za-z0-9_@./-]+/[A-Za-z0-9_@./-]*)"
+    r"\.(" + "|".join(PATH_EXTS) + r"):\d+(?::\d+)?`"
 )
 
 # Path references that are historical (the file was deleted/renamed
@@ -93,6 +111,56 @@ LESSONS_REF_RE = re.compile(
     r"LESSONS?(?:\.md)? #(\d+)(?:\s*[-–/]\s*#?(\d+))?", re.IGNORECASE
 )
 LESSONS_ENTRY_RE = re.compile(r"^(\d+)\.\s", re.MULTILINE)
+
+
+def path_candidates_for(text: str) -> list[str]:
+    """The repo-path references one piece of markdown text carries: check
+    2's collection logic (bare + anchored PATH_RE matches, the `:NNN`
+    anchor strip, the TOP_DIRS gate, the glob skip), extracted so
+    --self-test can exercise it in memory."""
+    out: list[str] = []
+    for m in PATH_RE.finditer(text):
+        out.append(f"{m.group(1)}.{m.group(2)}")
+    for m in ANCHORED_PATH_RE.finditer(text):
+        out.append(f"{m.group(1)}.{m.group(2)}")
+    kept = []
+    for p in out:
+        # strip a trailing :NNN (line[:column]) anchor
+        p = re.sub(r":\d+(:\d+)?$", "", p)
+        if not p.startswith(TOP_DIRS):
+            continue
+        if any(c in p for c in "*<>{}"):
+            continue  # glob / placeholder
+        kept.append(p)
+    return kept
+
+
+def self_test() -> int:
+    """Exercise check 2's path logic on synthetic lines: the `:NNN` anchor
+    strip and the TOP_DIRS tier gate (the fragile spots the 2026-12 sweep
+    found — the missing examples/ tier let paths slip unchecked)."""
+    ok = True
+
+    def case(name: str, cond: bool) -> None:
+        nonlocal ok
+        print(f"  {'PASS' if cond else 'FAIL'}: {name}")
+        ok = ok and cond
+
+    case("examples/ is a checked tier (TOP_DIRS regression: the sweep's miss)",
+         path_candidates_for("`examples/apps/firefox.toml`")
+         == ["examples/apps/firefox.toml"])
+    case("a trailing :NNN line anchor is stripped",
+         path_candidates_for("see `docs/test-coverage-plan.md:35` for the plan")
+         == ["docs/test-coverage-plan.md"])
+    case("a :NNN:NNN line:column anchor is stripped",
+         path_candidates_for("(`src/fds.rs:42:7`)") == ["src/fds.rs"])
+    case("paths under a non-top-level dir are not collected",
+         path_candidates_for("(`foo.rs:144`)") == [])
+    case("glob/placeholder paths are skipped",
+         path_candidates_for("`src/proxy/*.rs`") == [])
+
+    print("SELF-TEST:", "OK" if ok else "FAIL")
+    return 0 if ok else 1
 
 
 def git_existing(hashes: set[str]) -> set[str]:
@@ -138,14 +206,7 @@ def main() -> int:
             for m in HASH_RE.finditer(line):
                 h = m.group(1).lower()
                 hash_candidates.setdefault(h, []).append(f"{rel}:{lineno}")
-            for m in PATH_RE.finditer(line):
-                p = f"{m.group(1)}.{m.group(2)}"
-                # strip a trailing :NNN line/column anchor
-                p = re.sub(r":\d+$", "", p)
-                if not p.startswith(TOP_DIRS):
-                    continue
-                if any(c in p for c in "*<>{}"):
-                    continue  # glob / placeholder
+            for p in path_candidates_for(line):
                 path_candidates.setdefault(p, []).append(f"{rel}:{lineno}")
             for m in LESSONS_REF_RE.finditer(line):
                 for n in filter(None, (m.group(1), m.group(2))):
@@ -196,4 +257,11 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    ap = argparse.ArgumentParser(
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--self-test", action="store_true",
+                    help="run check 2's path logic against synthetic "
+                         "lines and exit (no repo reads)")
+    args = ap.parse_args()
+    sys.exit(self_test() if args.self_test else main())
