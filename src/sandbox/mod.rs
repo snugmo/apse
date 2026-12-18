@@ -251,7 +251,8 @@ fn build_run_state<'a>(command: &'a [OsString], config: &'a SandboxConfig) -> Re
     );
 
     // The GPU precheck runs here (host-side properties: `/dev/dri`
-    // exists, the user is in the `render` group) so a bad
+    // exists, a render node is openable r/w by the current user —
+    // group, ACL, or mode bits, since bb4cab6) so a bad
     // configuration fails before any namespace is entered.
     if config.gpu {
         mounts::precheck_gpu()?;

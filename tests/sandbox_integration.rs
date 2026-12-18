@@ -444,23 +444,46 @@ fn expect_ok(r: Option<ProbeRun>, what: &str) -> ProbeRun {
     run
 }
 
-/// Whether the current process is in the `render` group (primary
-/// or supplementary) — the same test the `apse run --gpu` precheck
-/// makes before the fork.
-fn user_in_render_group() -> bool {
+/// The first `/dev/dri/renderD*` node this process can open r/w
+/// (sorted by major/minor), or `None` — the same probe the `apse run
+/// --gpu` precheck makes before the fork (`mounts::precheck_gpu` →
+/// `first_openable_render_node`).
+fn first_openable_render_node() -> Option<PathBuf> {
     use std::ffi::CString;
-    let name = CString::new("render").unwrap();
-    // SAFETY: a valid NUL-terminated name; `getgrnam` returns a
-    // static, libc-owned group entry (or NULL).
-    let grp = unsafe { libc::getgrnam(name.as_ptr().cast()) };
-    if grp.is_null() {
-        return false;
+    let entries = std::fs::read_dir("/dev/dri").ok()?;
+    let mut nodes: Vec<(u64, u64, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(rest) = name.to_str().and_then(|s| s.strip_prefix("renderD")) else {
+            continue;
+        };
+        if rest.is_empty() || !rest.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        let path = entry.path();
+        match std::fs::metadata(&path) {
+            Ok(md) => {
+                use std::os::unix::fs::MetadataExt as _;
+                nodes.push((md.rdev() >> 8, md.rdev() & 0xff, path));
+            }
+            Err(_) => continue, // vanished or unreachable
+        }
     }
-    let gid = unsafe { (*grp).gr_gid }; // SAFETY: non-null from getgrnam
-    nix::unistd::getgid().as_raw() == gid
-        || nix::unistd::getgroups()
-            .map(|gs| gs.iter().any(|g| g.as_raw() == gid))
-            .unwrap_or(false)
+    nodes.sort();
+    nodes.into_iter().map(|(_, _, path)| path).find(|path| {
+        let Some(s) = path.to_str() else { return false };
+        // SAFETY: `s` is converted to a NUL-terminated C string
+        // that outlives the `open` call; the fd returned is
+        // closed right away (a pure probe, like the precheck's).
+        let Ok(c) = CString::new(s) else { return false };
+        let fd = unsafe { libc::open(c.as_ptr().cast(), libc::O_RDWR, 0) };
+        if fd < 0 {
+            return false;
+        }
+        // SAFETY: `fd` is the fd `open` just returned (>= 0).
+        unsafe { libc::close(fd) };
+        true
+    })
 }
 
 /// A `KEY=VALUE` line of a probe's output.
@@ -1287,11 +1310,13 @@ fn vulkan_wiring_is_explicit_and_home_cannot_inject() {
         eprintln!("skipping (the host ICD dir holds no JSON)");
         return;
     }
-    // The probe runs with --gpu: skip on a host where the user is
-    // not in the `render` group (the run precheck fails before the
-    // fork there — no /dev/dri to render through anyway).
-    if !user_in_render_group() {
-        eprintln!("skipping (the user is not in the `render` group)");
+    // The probe runs with --gpu: skip on a host where no
+    // /dev/dri/renderD* node is openable r/w (the run precheck
+    // fails before the fork there — same test `precheck_gpu` makes,
+    // which since bb4cab6 probes node access, not `render`-group
+    // membership).
+    if !first_openable_render_node().is_some() {
+        eprintln!("skipping (no /dev/dri/renderD* node is openable r/w)");
         return;
     }
     let expected = host_icds.join(":");
