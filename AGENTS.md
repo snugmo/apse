@@ -20,13 +20,14 @@ alongside, not this file.
 
 ## Working rules
 
-- **Run the test suite single-threaded: `cargo test --locked --
-  --test-threads=1`** (CI already does this). Several tests mutate the
-  process environment and the sandbox tests `fork(2)`; both are unsafe
-  with other test threads running — env mutation is UB against any
-  concurrent `getenv`, and a multi-thread tokio runtime across a fork
-  deadlocks on `std`'s global `thread_info` lock (a hung whole suite).
-  See LESSONS.md #15/#16.
+- **Run the test suite single-threaded: `cargo test --locked`**
+  (`.cargo/config.toml` sets `RUST_TEST_THREADS=1`, so a bare
+  `cargo test` is single-threaded too; CI passes `--test-threads=1`
+  explicitly). Several tests mutate the process environment and the
+  sandbox tests `fork(2)`; both are unsafe with other test threads
+  running — env mutation is UB against any concurrent `getenv`, and a
+  multi-thread tokio runtime across a fork deadlocks on `std`'s global
+  `thread_info` lock (a hung whole suite). See LESSONS.md #15/#16.
 - Gates before committing: `cargo fmt --check`, `cargo clippy
   --locked --all-targets` warning-free (CI denies warnings), and
   `python3 scripts/check_doc_refs.py` when docs changed (it checks

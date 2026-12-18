@@ -1,0 +1,8 @@
+# Several tests mutate the process environment (undefined behaviour
+# against any concurrent `getenv`) and several fork across a threaded
+# runtime (deadlocks on std's global `thread_info` lock) — the suite
+# must run single-threaded (AGENTS.md, LESSONS #15/#16). CI passes
+# `--test-threads=1` explicitly; this makes a bare local `cargo test`
+# do the same, so the two can't diverge.
+[env]
+RUST_TEST_THREADS = "1"
