@@ -245,13 +245,17 @@ pub fn run(cfg: Config) -> Result<()> {
     // startup. Consuming it proves the exec succeeded and the proxy
     // reached its main loop; a peer that died before writing gives
     // EOF (0 bytes) and we bail.
+    const SYNC_BYTE: u8 = b'x';
     let mut sync = [0u8; 1];
     // SAFETY: our own fd; a one-byte read into a valid buffer.
     let n = unsafe { libc::read(side_end.as_fd().as_raw_fd(), sync.as_mut_ptr().cast(), 1) };
     match n {
         0 => anyhow::bail!("the D-Bus proxy exited before its sync handshake"),
-        1 if sync[0] == b'x' => {}
-        n if n > 0 => anyhow::bail!("unexpected sync payload from the proxy ({n} bytes)"),
+        1 if sync[0] == SYNC_BYTE => {}
+        1 => anyhow::bail!(
+            "unexpected sync byte from the proxy ({:#04x}, expected {SYNC_BYTE:#04x})",
+            sync[0]
+        ),
         _ => {
             return Err(anyhow::anyhow!(
                 "reading the proxy's sync byte: {}",

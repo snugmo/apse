@@ -262,8 +262,7 @@ fn build_run_state<'a>(command: &'a [OsString], config: &'a SandboxConfig) -> Re
         if !config.gpu {
             bail!("--vulkan implies --gpu: the GPU is off (pass --gpu, or --no-vulkan)");
         }
-        vulkan::precheck_vulkan()?;
-        vulkan::collect_icds()?
+        vulkan::precheck_vulkan()?
     } else {
         Vec::new()
     };

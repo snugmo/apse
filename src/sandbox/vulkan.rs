@@ -139,8 +139,9 @@ fn inside_usr(path: &Path, manifest_dir: &Path) -> bool {
 /// node for the loader's enumeration, or a render node for
 /// compute. The node probe is a *warning*-level check, not a hard
 /// gate: a headless machine legitimately has no card nodes, and
-/// render-node compute still works there.
-pub(crate) fn precheck_vulkan() -> Result<()> {
+/// render-node compute still works there. Returns the collected ICD
+/// list (the caller carries it into the app's env — no second scan).
+pub(crate) fn precheck_vulkan() -> Result<Vec<String>> {
     let icds = collect_icds()?;
     debug!("vulkan: {} curated ICD(s)", icds.len());
     if !any_dri_node_openable() {
@@ -150,7 +151,7 @@ pub(crate) fn precheck_vulkan() -> Result<()> {
              render-node-only compute may still work)"
         );
     }
-    Ok(())
+    Ok(icds)
 }
 
 /// Whether any `/dev/dri` node (card or render) opens rw by the

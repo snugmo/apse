@@ -1,9 +1,12 @@
 //! The per-instance private session bus + Secret Service (task 6.6):
-//! a host-side supervisor that owns a `dbus-daemon` **private bus** in
-//! the per-instance runtime dir and a `gnome-keyring-daemon` on it, so
+//! the host-side configuration (paths, argv, provisioning, the
+//! passphrase) for a `dbus-daemon` **private bus** in the per-instance
+//! runtime dir and a `gnome-keyring-daemon` on it, so
 //! a sandboxed app that hard-requires `org.freedesktop.secrets` gets
 //! its **own** keyring — the desktop's keyring is never on this bus,
-//! and the passphrase that unlocks it never enters the sandbox.
+//! and the passphrase that unlocks it never enters the sandbox. The
+//! daemons themselves are forked and supervised by
+//! [`crate::sandbox::keyringd`].
 //!
 //! The shape (PLAN.md task 6.6):
 //!
@@ -34,30 +37,29 @@
 //!   **use** the unlocked keyring for the run's lifetime; it cannot
 //!   extract the passphrase (the pipe's write end lives here, and the
 //!   keyring file is in a tree bound nowhere and granted nowhere).
-//! - **Lifetime**: the `dbus-proxy` sidecar's shape — block the signal
+//! - **Lifetime**: supervised by
+//!   [`crate::sandbox::keyringd`], which forks the two daemons inside
+//!   the micro-sandbox and runs the poll loop there (block the signal
 //!   mask, spawn, `poll(signalfd, pidfd)`; TERM/INT/HUP stop both
-//!   children (TERM, then KILL after 2 s). No lifetime fd (neither
-//!   daemon can hold one), so the backstop is a plain
-//!   `PR_SET_PDEATHSIG` armed in each child's `pre_exec` — and no
-//!   `LD_PRELOAD` shim: a parent death signal is delivered at *exec*
-//!   time, before the child's own constructor would run, and the
-//!   backstop only matters for the exec it is armed by (the shim's
-//!   re-arm is for SID changes *after* exec — not our case).
+//!   children). No lifetime fd (neither daemon can hold one), so the
+//!   backstop is a plain `PR_SET_PDEATHSIG` armed in each daemon's
+//!   fork — and no `LD_PRELOAD` shim: a parent death signal is
+//!   delivered at *exec* time, before the child's own constructor
+//!   would run, and the backstop only matters for the exec it is
+//!   armed by (the shim's re-arm is for SID changes *after* exec —
+//!   not our case).
 //!
 //! In unconfined mode the children run as-is; in confined mode the
 //! bus socket and the daemon's files need the module's treatment (the
 //! denial-driven loop names the grants — PLAN.md 6.6 item 5).
 
-use std::io::{self, Write as _};
+use std::io;
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::process::CommandExt as _;
 use std::path::Path;
 use std::process;
 
 use anyhow::{Context, Result, bail};
-use log::{debug, info, warn};
-use nix::sys::signal::{SigSet, SigmaskHow, Signal};
-use rustix::event::{PollFd, PollFlags, poll};
+use log::info;
 use rustix::fs::OpenOptionsExt as _;
 
 /// The private bus socket's file name in the instance runtime dir
@@ -223,8 +225,8 @@ pub fn keyring_root(cfg: &Config) -> Result<String> {
 /// `<root>/keyrings` — the keyring file's dir. The name is **not**
 /// arbitrary: the daemon's secret store module always uses
 /// `$XDG_DATA_HOME/keyrings` (plural — `gkm_util_locate_keyrings_directory`),
-/// and [`spawn_keyring`] points `XDG_DATA_HOME` at the keyring root,
-/// so this is exactly where the app's keyring file lands.
+/// and the keyringd sidecar points `XDG_DATA_HOME` at the keyring
+/// root, so this is exactly where the app's keyring file lands.
 pub fn keyring_file(cfg: &Config) -> Result<String> {
     Ok(format!("{}/keyrings", keyring_root(cfg)?))
 }
@@ -544,14 +546,14 @@ pub fn bus_argv(cfg: &Config) -> Vec<String> {
 
 /// The `gnome-keyring-daemon` command line: the `secrets` component,
 /// unlocked from stdin. The bus it serves is set by the
-/// `DBUS_SESSION_BUS_ADDRESS` env in [`spawn_keyring`], not on the
-/// command line.
+/// `DBUS_SESSION_BUS_ADDRESS` env the keyringd sidecar passes, not
+/// on the command line.
 ///
 /// **No `--dir`**: the daemon has no such option (it exits on an
 /// unknown one). The keyring *file* location is not a daemon option
 /// either — the secret store module defaults to
 /// `$XDG_DATA_HOME/keyrings` (`gkm_util_locate_keyrings_directory`),
-/// so [`spawn_keyring`] points `XDG_DATA_HOME` at the keyring root
+/// so the sidecar points `XDG_DATA_HOME` at the keyring root
 /// to keep the app's keyring out of the desktop's
 /// `~/.local/share/keyrings`. `--replace` is dropped: it replaces a
 /// daemon found via `GNOME_KEYRING_CONTROL`, which on a private bus
@@ -575,138 +577,12 @@ pub fn keyring_argv(cfg: &Config) -> Vec<String> {
     ]
 }
 
-/// Spawn the private bus and read its address. Returns
-/// `(child, address)`.
-fn spawn_bus(cfg: &Config) -> Result<(process::Child, String)> {
-    let argv = bus_argv(cfg);
-    let mut cmd = process::Command::new(&argv[0]);
-    cmd.args(&argv[1..])
-        .stdin(process::Stdio::null())
-        // `--print-address=1` writes the address to fd 1; capture it.
-        .stdout(process::Stdio::piped())
-        .stderr(process::Stdio::inherit());
-    // SAFETY: pre_exec runs in the forked child before exec; the
-    // closure only calls sigprocmask/prctl/setexecfilecon
-    // (async-signal-safe) and returns an Err on failure, which
-    // aborts the child without exec.
-    unsafe {
-        cmd.pre_exec(|| {
-            // The sidecar runs with its full mask blocked; the child
-            // must not inherit that: a daemon orphaned with every
-            // signal blocked could only be killed with SIGKILL.
-            // Reset to the default disposition.
-            nix::sys::signal::sigprocmask(SigmaskHow::SIG_SETMASK, Some(&SigSet::empty()), None)
-                .map_err(io::Error::other)?;
-            // Lifetime backstop: a SIGKILL'd sidecar leaves the bus
-            // holding the instance socket; the parent-death signal
-            // reaches the daemon when we die and it shuts down. No
-            // shim is needed: a parent death signal fires at *exec*
-            // time, before any constructor could re-arm it, and the
-            // backstop only covers the exec it is armed by.
-            if !crate::pdeathsig::set(libc::SIGTERM) {
-                return Err(io::Error::last_os_error());
-            }
-            // Phase 8.2 (MCS): carry the instance's category into the
-            // child's exec, so the bus socket the daemon creates in
-            // the instance dir carries it. A write failure just drops
-            // the range (noted on stderr; the child's stderr is
-            // inherited); the exec goes on. The dedicated type
-            // (`apse_keyringd_t`, docs/keyring-sandbox-plan.md §3)
-            // replaces the former `unconfined_dbusd_t` carry-over —
-            // the project rule is "no allow rules to types we do not
-            // define".
-            if let Err(e) = crate::mcs::set_exec_context("apse_keyringd_t") {
-                let _ = writeln!(io::stderr(), "apse: {e}");
-            }
-            Ok(())
-        });
-    }
-    let mut child = cmd
-        .spawn()
-        .with_context(|| format!("spawning the private bus {}", argv[0]))?;
-
-    // `--print-address=1` writes one line then the daemon keeps the
-    // pipe open (it is `--nofork` — the child *is* the daemon), so
-    // read exactly one line, not to EOF (that would block forever).
-    let mut addr = String::new();
-    if let Some(mut out) = child.stdout.take() {
-        use std::io::BufRead as _;
-        let mut lines = std::io::BufReader::new(&mut out);
-        lines
-            .read_line(&mut addr)
-            .context("reading the private bus address")?;
-    }
-    let addr = addr.trim().to_string();
-    if addr.is_empty() {
-        bail!("the private bus printed no address");
-    }
-    Ok((child, addr))
-}
-
-/// Spawn the keyring daemon on the private bus, feeding it the
-/// passphrase on stdin. Returns the child.
-fn spawn_keyring(cfg: &Config, bus_address: &str, passphrase: &str) -> Result<process::Child> {
-    let argv = keyring_argv(cfg);
-    let mut cmd = process::Command::new(&argv[0]);
-    // `XDG_DATA_HOME` at the keyring root: the secret store module
-    // defaults its keyring *file* dir to `$XDG_DATA_HOME/keyrings`
-    // (gnome-keyring's `gkm_util_locate_keyrings_directory`), so this
-    // is what puts the app's keyring in the keyring root — outside
-    // every tree the sandbox sees, and out of the desktop's
-    // `~/.local/share/keyrings`. The daemon has no `--dir` option.
-    cmd.args(&argv[1..])
-        .env("DBUS_SESSION_BUS_ADDRESS", bus_address)
-        .env("XDG_DATA_HOME", keyring_root(cfg)?)
-        .stdin(process::Stdio::piped())
-        .stdout(process::Stdio::inherit())
-        .stderr(process::Stdio::inherit());
-    // SAFETY: pre_exec runs in the forked child before exec; the
-    // closure only calls sigprocmask/prctl/setexecfilecon
-    // (async-signal-safe) and returns an Err on failure, which
-    // aborts the child without exec.
-    unsafe {
-        cmd.pre_exec(|| {
-            // The sidecar runs with its full mask blocked; the child
-            // must not inherit that: a daemon orphaned with every
-            // signal blocked could only be killed with SIGKILL.
-            // Reset to the default disposition.
-            nix::sys::signal::sigprocmask(SigmaskHow::SIG_SETMASK, Some(&SigSet::empty()), None)
-                .map_err(io::Error::other)?;
-            // Lifetime backstop, as in `spawn_bus`.
-            if !crate::pdeathsig::set(libc::SIGTERM) {
-                return Err(io::Error::last_os_error());
-            }
-            // Phase 8.2 (MCS): carry the instance's category into the
-            // child's exec; a failure just drops the range (noted on
-            // stderr). The dedicated type (`apse_keyringd_t`,
-            // docs/keyring-sandbox-plan.md §3).
-            if let Err(e) = crate::mcs::set_exec_context("apse_keyringd_t") {
-                let _ = writeln!(io::stderr(), "apse: {e}");
-            }
-            Ok(())
-        });
-    }
-    let mut child = cmd
-        .spawn()
-        .with_context(|| format!("spawning the keyring daemon {}", argv[0]))?;
-
-    // Feed the passphrase on stdin (the pam_gnome_keyring channel):
-    // the password line, then a newline, then close so the daemon
-    // sees EOF and proceeds.
-    if let Some(mut stdin) = child.stdin.take() {
-        writeln!(stdin, "{passphrase}").context("writing the passphrase to the keyring daemon")?;
-    }
-    Ok(child)
-}
-
-/// The host-side preparation the sidecar does **before** spawning the
 /// two daemons: id validation, the MCS narrowing, the instance +
 /// keyring dirs, the keyring-tree migration walk, the bus socket bind
 /// (decision #40's probe), and the passphrase resolution. Returns the
-/// bus socket's host path and the passphrase.
-///
-/// Extracted from [`run`] so the micro-sandbox path
-/// ([`crate::sandbox::keyringd`], binary-side) can reuse it: the
+/// bus socket's host path and the passphrase. The micro-sandbox path
+/// ([`crate::sandbox::keyringd`], binary-side) runs it before its own
+/// work: the
 /// sandbox forks *after* this, so the socket file exists host-side and
 /// is single-file-bound into the daemon's rootfs (the §4 decision —
 /// docs/keyring-sandbox-plan.md). The umask is left as found: the
@@ -778,98 +654,6 @@ pub fn provision(cfg: &Config) -> Result<(String, String)> {
 
     let passphrase = read_passphrase(cfg).context("resolving the keyring passphrase")?;
     Ok((socket, passphrase))
-}
-
-/// Run the private bus + keyring sidecar **host-side** (the plain
-/// path — the micro-sandbox path is
-/// [`crate::sandbox::keyringd`]). Blocks until a stop signal or a child
-/// dies; tears both children down on the way out.
-pub fn run(cfg: Config) -> Result<()> {
-    let (socket, passphrase) = provision(&cfg)?;
-    let sigfd = crate::fds::setup_signalfd().context("creating the signalfd")?;
-
-    // 1) The private bus.
-    let (mut bus, bus_addr) = spawn_bus(&cfg)?;
-    info!("keyring: private bus up at {bus_addr}");
-
-    // 2) The keyring daemon on that bus.
-    let mut keyring = spawn_keyring(&cfg, &bus_addr, &passphrase)?;
-    info!("keyring: gnome-keyring-daemon spawned on the private bus");
-
-    let _ = std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600));
-
-    let bus_pidfd = crate::fds::pidfd_open(bus.id() as i32, true)
-        .with_context(|| format!("opening a pidfd for the bus (pid {})", bus.id()))?;
-    let kr_pidfd = crate::fds::pidfd_open(keyring.id() as i32, true)
-        .with_context(|| format!("opening a pidfd for the keyring (pid {})", keyring.id()))?;
-
-    if cfg.print_address {
-        // A *machine-readable* flag, not a log line: the default
-        // RUST_LOG=warn would filter an info! away.
-        println!("{}", bus_address(&cfg));
-    }
-
-    // The poll loop: two pidfds (the bus and the keyring) and the
-    // signalfd. A dead child tears the whole sidecar down (the
-    // keyring dying means the app's Secret Service is gone).
-    loop {
-        let mut polls = [
-            PollFd::new(&sigfd, PollFlags::IN),
-            PollFd::new(&bus_pidfd, PollFlags::IN),
-            PollFd::new(&kr_pidfd, PollFlags::IN),
-        ];
-        match poll(&mut polls, None) {
-            Ok(_) => {}
-            Err(rustix::io::Errno::INTR) => continue,
-            Err(e) => return Err(anyhow::anyhow!("poll(2) in the keyring loop: {e}")),
-        }
-
-        if polls[0].revents().intersects(PollFlags::IN) {
-            let siginfo = sigfd
-                .read_signal()
-                .map_err(|e| anyhow::anyhow!("reading the signalfd: {e}"))?
-                .ok_or_else(|| anyhow::anyhow!("signalfd closed"))?;
-            let action = match Signal::try_from(siginfo.ssi_signo as i32) {
-                Ok(signal) => crate::sidecar::action(signal),
-                Err(_) => {
-                    debug!(
-                        "ignoring signal number {} (real-time range)",
-                        siginfo.ssi_signo
-                    );
-                    "continue"
-                }
-            };
-            if action == "stop" {
-                info!("keyring: stop signal; tearing down the bus and keyring");
-                crate::sidecar::terminate_child(&mut keyring);
-                crate::sidecar::terminate_child(&mut bus);
-                return Ok(());
-            }
-        }
-
-        if polls[1].revents().intersects(PollFlags::IN) {
-            // `None` = killed by a signal; a non-zero sentinel so
-            // the crash is not reported as a clean exit.
-            let code = bus.wait().map(|s| s.code().unwrap_or(1)).unwrap_or(1);
-            warn!("keyring: the private bus exited ({code}); tearing down");
-            crate::sidecar::terminate_child(&mut keyring);
-            let _ = std::fs::remove_file(&socket);
-            return Err(anyhow::anyhow!("the private bus exited with {code}"));
-        }
-
-        if polls[2].revents().intersects(PollFlags::IN) {
-            // `None` = killed by a signal; a non-zero sentinel so
-            // the crash is not reported as a clean exit.
-            let code = keyring.wait().map(|s| s.code().unwrap_or(1)).unwrap_or(1);
-            warn!("keyring: the keyring daemon exited ({code}); tearing down");
-            crate::sidecar::terminate_child(&mut bus);
-            let _ = std::fs::remove_file(&socket);
-            if code != 0 {
-                return Err(anyhow::anyhow!("the keyring daemon exited with {code}"));
-            }
-            return Ok(());
-        }
-    }
 }
 
 #[cfg(test)]

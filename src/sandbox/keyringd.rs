@@ -574,8 +574,7 @@ impl DaemonHost {
     }
 
     /// The teardown loop: poll the signalfd + the two pidfds; a stop
-    /// signal or a dead child tears both down (the same shape the
-    /// host-side sidecar ran — `apse::keyring::run`'s loop). Returns
+    /// signal or a dead child tears both down. Returns
     /// the exit code.
     ///
     /// The children are **raw forks**, not `process::Child`s, so the
