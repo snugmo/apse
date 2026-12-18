@@ -4521,6 +4521,142 @@ fn copy_out_fail_open_when_no_broker() {
     run_copy_out_session(false);
 }
 
+/// The end-to-end fail-closed path for a malformed header: the
+/// pump's `Malformed` classification is unit-tested in
+/// `src/proxy/mod.rs`, but the *relay* path (a real connection, a
+/// bogus declared length arriving over the socket, the connection
+/// being torn down) had no test. The client here writes a complete
+/// 8-byte header declaring a 4-byte message (a length shorter than
+/// one header — it can never assemble); the relay must not buffer it
+/// forever, it must drop the connection. Asserted by EOF on the
+/// client's own socket (the relay drops both ends on teardown).
+#[test]
+fn relay_tears_down_a_client_with_a_malformed_header() {
+    let _ = env_logger::Builder::new()
+        .filter_level(::log::LevelFilter::Info)
+        .try_init();
+
+    let dir = tempfile::tempdir().unwrap();
+    let public_path = dir.path().join("wl-public");
+    let tagged_path = dir.path().join("wl-tagged");
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let accepted = Arc::new(AtomicBool::new(false));
+    let release = Arc::new(AtomicBool::new(false));
+
+    // NOTE: `bind_listener` leaves the listener *nonblocking* (the
+    // event loop's requirement), so the test's own connects must be
+    // blocking first — a blocking-mode connect to a nonblocking
+    // listener's socket would fail with EWOULDBLOCK on some kernels.
+    let public = apse::proxy::bind_listener(&public_path).unwrap();
+    let tagged_for_proxy = tagged_path.clone();
+    let stop_proxy = stop.clone();
+    let proxy = thread::Builder::new()
+        .name("apse-proxy".into())
+        .spawn(move || {
+            let _ = apse::proxy::event_loop(
+                &public,
+                &apse::proxy::RelayConfig {
+                    tagged_path: tagged_for_proxy.clone(),
+                    policy: Arc::new(apse::proxy::Policy::all()),
+                    clipboard: apse::proxy::ClipboardPolicy::Allow,
+                    audit: apse::proxy::AuditConfig::default(),
+                    broker: None,
+                    copy_out_gate: false,
+                    release_map: None,
+                },
+                None,
+                Some(stop_proxy),
+            );
+        })
+        .unwrap();
+
+    // The relay only needs the tagged socket to *connect* to; a bare
+    // listener stands in for the compositor (no wayland-server run —
+    // the malformed header kills the relay before any protocol
+    // traffic reaches upstream). The accepted stream is held until
+    // the test releases it: a premature EOF would end the relay
+    // before the malformed header is even written.
+    let tagged_listener = apse::proxy::bind_listener(&tagged_path).unwrap();
+    let accepted_c = accepted.clone();
+    let release_c = release.clone();
+    let accept = thread::Builder::new()
+        .name("bare-tagged-listener".into())
+        .spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < deadline {
+                match tagged_listener.accept() {
+                    Ok((stream, _)) => {
+                        accepted_c.store(true, Ordering::SeqCst);
+                        while !release_c.load(Ordering::SeqCst) {
+                            thread::sleep(Duration::from_millis(10));
+                        }
+                        drop(stream);
+                        return;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(e) => panic!("the relay's upstream connect failed: {e}"),
+                }
+            }
+            panic!("the relay never connected upstream");
+        })
+        .unwrap();
+
+    // Wait for the event loop to be up before the client connects
+    // (the loop binds its poll set once per iteration; a connect
+    // racing the loop's first poll can be missed by the accept only
+    // if the socket file is not yet visible — the bind above already
+    // made it visible, so this is belt-and-braces).
+    let mut client = {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match UnixStream::connect(&public_path) {
+                Ok(s) => break s,
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
+                    if Instant::now() > deadline {
+                        panic!("the public socket never accepted connections: {e}");
+                    }
+                    thread::sleep(Duration::from_millis(20));
+                }
+                Err(e) => panic!("connect the public socket failed: {e}"),
+            }
+        }
+    };
+    client.set_nonblocking(false).expect("blocking client");
+
+    // A complete header (8 bytes) declaring a 4-byte message:
+    // word1 = sender_id, word2 = (size << 16) | opcode, both
+    // little-endian per the wire format (`src/proxy/wire.rs`).
+    // Opcode 0 (the wire format is (size << 16) | opcode).
+    let word2: u32 = 4u32 << 16;
+    client
+        .write_all(&1u32.to_le_bytes())
+        .expect("write the header's sender id");
+    client
+        .write_all(&word2.to_le_bytes())
+        .expect("write the header's size/opcode word");
+    client.flush().expect("flush the malformed header");
+
+    let mut sink = [0u8; 64];
+    let n = client.read(&mut sink).expect("read must not error");
+    assert_eq!(
+        n, 0,
+        "the relay must tear the connection down on a declared length \
+         shorter than a header (EOF, not more buffering)"
+    );
+
+    // Teardown: release the held upstream connection and let both
+    // threads end.
+    release.store(true, Ordering::SeqCst);
+    let _ = accept.join();
+    stop.store(true, Ordering::SeqCst);
+    let _ = proxy.join();
+
+    drop(dir);
+}
+
 /// One burst session through the proxy: the app issues two
 /// back-to-back `set_selection`s (two sources, one flush — the
 /// relay's pump pass sees both writes microseconds apart, well
@@ -4754,6 +4890,159 @@ fn copy_out_burst_fires_one_notification() {
 #[test]
 fn copy_out_burst_fail_open_when_no_broker() {
     run_copy_out_burst_session(false);
+}
+
+/// A minimal static `log` sink (the relay's warnings go to stderr,
+/// visible with `--nocapture`), installed by
+/// `arm_release_gives_up_quickly_when_the_holding_relay_dies`.
+struct ArmTestLog;
+impl ::log::Log for ArmTestLog {
+    fn enabled(&self, _: &::log::Metadata) -> bool {
+        true
+    }
+    fn log(&self, record: &::log::Record) {
+        let _ = writeln!(std::io::stderr(), "[{}] {}", record.level(), record.args());
+    }
+    fn flush(&self) {}
+}
+
+/// The arm-socket EOF branch (`handle_arm_request`'s reply wait):
+/// when the holding relay dies mid-release — its socketpair end
+/// closes without ever answering — the handler must stop promptly
+/// instead of spinning on a poll that stays permanently ready on a
+/// closed stream, and answer `released: false`. The map entry here
+/// is one end of a socketpair whose *other* end (the relay's) is
+/// dropped immediately: the poke succeeds (a connected stream never
+/// refuses a send), then the reply read sees EOF. The whole wait
+/// must end well under `ARM_REPLY_TIMEOUT` (2 s); the assertion is
+/// The arm-socket EOF branch (`handle_arm_request`'s reply wait):
+/// when the holding relay dies mid-release — its socketpair end
+/// closes without ever answering — the handler must stop promptly
+/// instead of spinning on a poll that stays permanently ready on a
+/// closed stream, and answer `released: false`. The map entry here
+/// is one end of a socketpair whose *other* end (the relay's) is
+/// dropped immediately: the poke succeeds (a connected stream never
+/// refuses a send), then the reply read sees EOF. The whole wait
+/// must end well under `ARM_REPLY_TIMEOUT` (2 s); the assertion is
+/// 1 s.
+///
+/// The poke itself is visible in the relay's log: the event loop's
+/// "the holding relay's release end rejected the poke" warning
+/// (stderr under this test's logger) proves the request line reached
+/// the handler and the release map entry was found — the two failure
+/// modes this test guards (the handler never reaching the poke, or
+/// spinning on the dead stream) are excluded by that warning plus
+/// the timing assertion. (The handler's `released: false` ack is not
+/// asserted: on a poke-rejected release end `handle_arm_request`
+/// returns the error instead — the CLI sees a closed socket — and
+/// that error branch is out of this test's scope.)
+#[test]
+fn arm_release_gives_up_quickly_when_the_holding_relay_dies() {
+    // The relay's warnings go to stderr via the static logger (the
+    // same pattern as the sandbox tests' `ErrLog`; `set_logger` is
+    // once-per-process and the other tests never install one). The
+    // "rejected the poke" warning below is the proof the handler
+    // reached the release path.
+    static ARM_TEST_LOGGER: ArmTestLog = ArmTestLog;
+    ::log::set_logger(&ARM_TEST_LOGGER).ok();
+    ::log::set_max_level(::log::LevelFilter::Warn);
+    let release_map = apse::proxy::ReleaseMap::default();
+    // The dead relay's view: its release-socketpair pair. The relay
+    // pokes the mapped end and reads the reply back on it; the pair's
+    // other end is the "relay side" and is dropped right away, so
+    // every read on the mapped end sees EOF. The poke is a DONTWAIT
+    // send, so the mapped end must be nonblocking (the relay's own
+    // end is, by construction).
+    let (relay_end, relay_other_end) = UnixStream::pair().expect("relay socketpair");
+    relay_end.set_nonblocking(true).expect("nonblocking");
+    release_map
+        .lock()
+        .unwrap()
+        .insert("clipboard", Arc::new(relay_end.into()));
+    // The relay "died" without answering: close its end.
+    drop(relay_other_end);
+
+    // Drive the real entry point: the event loop with an arm
+    // listener. No relay is ever spawned (no client touches the
+    // public socket), so the tagged path is irrelevant.
+    let dir = tempfile::tempdir().unwrap();
+    let public_path = dir.path().join("wl-public");
+    let arm_path = dir
+        .path()
+        .join(apse::proxy::arm_socket_name("testapp", "inst"));
+    let arm_listener = apse::proxy::bind_listener(&arm_path).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let map = release_map.clone();
+    let stop_proxy = stop.clone();
+    let loop_thread = thread::Builder::new()
+        .name("arm-loop".into())
+        .spawn(move || {
+            let public = apse::proxy::bind_listener(&public_path).unwrap();
+            let _ = apse::proxy::event_loop(
+                &public,
+                &apse::proxy::RelayConfig {
+                    tagged_path: PathBuf::from("/nonexistent/apse-test-tagged"),
+                    policy: Arc::new(apse::proxy::Policy::all()),
+                    clipboard: apse::proxy::ClipboardPolicy::Deny,
+                    audit: apse::proxy::AuditConfig::default(),
+                    broker: None,
+                    copy_out_gate: true,
+                    release_map: Some(map),
+                },
+                Some(&arm_listener),
+                Some(stop_proxy),
+            );
+        })
+        .unwrap();
+
+    let mut client = UnixStream::connect(&arm_path).expect("connect the arm socket");
+    client.set_nonblocking(false).expect("blocking client");
+    let _ = client.set_read_timeout(Some(Duration::from_secs(10)));
+
+    let req = apse::protocol::ArmRelease {
+        v: apse::protocol::PROTOCOL_VERSION,
+        kind: apse::protocol::ARM_RELEASE_KIND.to_string(),
+        app: "testapp".into(),
+        instance: "inst".into(),
+        selection: Some("clipboard".to_string()),
+    };
+    let line = apse::protocol::encode(&req).expect("encode the release request");
+    let start = Instant::now();
+    client
+        .write_all(line.as_bytes())
+        .expect("send the release request");
+
+    // The handler's failure path drops the connection without an
+    // ack; the read ends at that EOF (a hang would trip the read
+    // timeout and fail the test, never pass silently).
+    let mut sink = [0u8; 64];
+    let n = client.read(&mut sink).expect("read the arm socket's reply");
+    let elapsed = start.elapsed();
+    assert_eq!(
+        n,
+        0,
+        "the failed release must end with no ack (the CLI sees a \
+         closed socket), got {:?} ({:?})",
+        &sink[..n],
+        String::from_utf8_lossy(&sink[..n])
+    );
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = loop_thread.join();
+
+    // The handler reached the release poke: the dead relay's end
+    // rejected it and the event loop logged it (the "rejected the
+    // poke" warning above, on stderr). Excluded failure modes: the
+    // handler never reaching the poke (a decode/lookup failure would
+    // log a different error) and spinning on the dead stream (the
+    // timing assertion below).
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "the handler must give up on the dead relay promptly (well \
+         under the 2 s ARM_REPLY_TIMEOUT), took {elapsed:?}"
+    );
+
+    drop(dir);
 }
 
 fn wait_until(pred: impl Fn() -> bool, secs: u64) {

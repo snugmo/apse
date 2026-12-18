@@ -9,7 +9,10 @@
 # Two environment quirks the steps below handle:
 # - Ubuntu 24.04+ runners enable kernel.apparmor_restrict_unprivileged_userns
 #   =1, which denies the sandbox's uid/gid map; the step enables it
-#   hard so the suite can't silently skip.
+#   hard so the suite can't silently skip. The seccomp `sendmsg` deny
+#   test (`supervise.rs`'s msghdr tests, f958a97) is conditional on
+#   this knob too: where the environment refuses seccomp/userns it
+#   skips, so a green suite alone does not prove it ran.
 # - The test step runs single-threaded: several tests mutate the
 #   process environment and fork (LESSONS #15/#16).
 #
