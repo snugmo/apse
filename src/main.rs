@@ -672,7 +672,7 @@ fn run_arm(args: &ArmArgs) -> Result<()> {
         let uid = nix::unistd::getuid().as_raw();
         crate::focus::resolve_focus(&xdg, uid).with_context(|| {
             "resolving the keyboard-focused window to an apse instance failed; \
-             name the instance directly with --app/--instance"
+             name the instance directly with --app-id/--instance-id"
         })?
     } else {
         (

@@ -161,9 +161,27 @@ impl Cli {
                 }
                 if a.focus == (a.app_id.is_some() && a.instance_id.is_some()) {
                     bail!(
-                        "exactly one of --focus or --app <app> --instance <inst> \
+                        "exactly one of --focus or --app-id <app> --instance-id <inst> \
                          is required: --focus targets the keyboard-focused window, \
                          the explicit pair names an instance directly"
+                    );
+                }
+                // A half pair (only one of the two) would silently
+                // target nothing — reject it instead of ignoring it.
+                if a.app_id.is_some() != a.instance_id.is_some() {
+                    bail!(
+                        "--app-id and --instance-id come as a pair: \
+                         --app-id needs --instance-id and vice versa"
+                    );
+                }
+                // `--out` releases the held copy-out directly on the
+                // target's relay; --mime/--ttl-millis only mean
+                // something to the broker's read-direction arm.
+                if a.arm_out && (a.mime.is_some() || a.ttl_millis.is_some()) {
+                    bail!(
+                        "--mime and --ttl-millis are only used with --in (the \
+                         broker's read-direction arm); --out releases the held \
+                         copy-out directly and takes neither"
                     );
                 }
                 if let Some(s) = &a.selection {
@@ -1583,6 +1601,45 @@ mod tests {
             assert!(!args.focus);
             assert!(!args.arm_in);
             assert!(!args.arm_out);
+        });
+    }
+
+    #[test]
+    fn arm_out_rejects_the_read_arm_only_flags() {
+        without_apse_env(|| {
+            // --mime/--ttl-millis mean something to the broker's
+            // read-direction arm, not to the direct --out release.
+            for flag in ["--mime", "--ttl-millis"] {
+                let argv = [
+                    "apse",
+                    "arm",
+                    "--focus",
+                    "--out",
+                    flag,
+                    if flag == "--mime" {
+                        "text/plain"
+                    } else {
+                        "1000"
+                    },
+                ];
+                let cli = Cli::try_parse_from(argv).expect("parses at parse time");
+                let err = cli
+                    .validate()
+                    .expect_err("--out with a read-arm-only flag must be rejected");
+                assert!(err.to_string().contains("--out"), "{err}");
+            }
+            // The same flags are fine with the default --in direction.
+            let cli = Cli::try_parse_from([
+                "apse",
+                "arm",
+                "--focus",
+                "--mime",
+                "text/plain",
+                "--ttl-millis",
+                "1000",
+            ])
+            .expect("parses");
+            cli.validate().expect("valid with --in");
         });
     }
 

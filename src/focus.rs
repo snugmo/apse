@@ -151,7 +151,7 @@ pub(super) fn get_tree(xdg: &path::Path, uid: u32) -> Result<Value> {
         Some(e) => Err(e),
         None => bail!(
             "no i3-IPC socket in {xdg:?} (sway-ipc.* or sway-ipc-*): \
-             is the compositor running? Use --app/--instance to name the \
+             is the compositor running? Use --app-id/--instance-id to name the \
              instance directly"
         ),
     }
@@ -221,7 +221,7 @@ pub(super) fn focused_node_pid(value: &Value) -> Result<u32> {
         .ok_or_else(|| {
             anyhow!(
                 "the focused node has no usable pid (it is not a normal application window); \
-                 use --app/--instance instead"
+                 use --app-id/--instance-id instead"
             )
         })
 }
@@ -431,7 +431,7 @@ pub(super) fn resolve_pid_to_instance(
     }
     bail!(
         "the instance dir name(s) {:?} are ambiguous and no apse process \
-         names the exact pair: refusing to guess (use --app/--instance)",
+         names the exact pair: refusing to guess (use --app-id/--instance-id)",
         names
     )
 }
