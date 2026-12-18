@@ -2268,6 +2268,97 @@ fn gate_two_instances_isolated() {
     );
 }
 
+/// An arm request naming an unknown selection fails closed: the
+/// relay must not silently release a *different* selection's hold
+/// (the old `Some(_) => "clipboard"` mapping). The relay drops the
+/// connection instead of answering, so a release request after the
+/// rejected one still works — proof the hold was never poked.
+#[test]
+fn gate_unknown_selection_is_rejected() {
+    let _ = env_logger::Builder::new()
+        .filter_level(::log::LevelFilter::Info)
+        .try_init();
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let audit = apse::proxy::AuditConfig::with_sink(
+        "testapp".into(),
+        "inst".into(),
+        Arc::new(CaptureSink {
+            lines: lines.clone(),
+        }),
+    );
+    let world = spawn_gate_session(audit);
+    let mut session = GateSession::new(&world.public_path, 1, false);
+
+    wait_until(
+        || {
+            lines
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|l| l.contains("gate=held"))
+        },
+        10,
+    );
+    // The relay serves the held source only while its client is
+    // pumped (the release's `send` lands on a `dispatch`).
+    session.eq.roundtrip(&mut session.app).expect("pump");
+
+    // A typo'd selection name (e.g. `CLIPBOARD`): the request must
+    // be rejected — no ack, and the hold survives.
+    let mut stream = UnixStream::connect(&world.arm_path).expect("connect the arm socket");
+    let _ = stream.set_read_timeout(Some(apse::protocol::DECIDER_READ_TIMEOUT));
+    let bad = apse::protocol::ArmRelease {
+        v: apse::protocol::PROTOCOL_VERSION,
+        kind: apse::protocol::ARM_RELEASE_KIND.to_string(),
+        app: "testapp".into(),
+        instance: "inst".into(),
+        selection: Some("CLIPBOARD".into()),
+    };
+    let line = apse::protocol::encode(&bad).expect("encode the bad request");
+    stream
+        .write_all(line.as_bytes())
+        .expect("send the bad request");
+    let mut reply = String::new();
+    apse::protocol::read_line(&mut stream, &mut reply).expect("read the arm socket's reply");
+    assert!(
+        reply.is_empty(),
+        "an unknown selection must get no ack, got {reply:?}"
+    );
+
+    // The hold was never touched: a correct request still releases
+    // it, and the audit shows no poke from the rejection.
+    let ack = arm_release_after(&world.arm_path, &lines, 1, Some("clipboard"));
+    assert!(
+        ack.released,
+        "the (untouched) hold must still release for a valid request"
+    );
+    // Keep pumping so the relay's `send` to the source completes and
+    // its `released` audit lands.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !lines
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|l| l.contains("gate=released"))
+    {
+        session.eq.roundtrip(&mut session.app).expect("pump");
+        if Instant::now() > deadline {
+            panic!("the release never reached the source");
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(
+        *lines.lock().unwrap(),
+        vec![
+            "app=testapp instance=inst selection=clipboard action=set origin=own gate=held",
+            "app=testapp instance=inst selection=clipboard action=set origin=own gate=released",
+        ],
+        "the rejected request left no audit trace; the valid one released"
+    );
+    drop(session);
+    wait_until(|| world.live.load(Ordering::SeqCst) == 0, 10);
+}
+
 // ------------------------------------------------------------------------
 // The drag: serve records on the active drag source are labeled `drag`
 // ------------------------------------------------------------------------

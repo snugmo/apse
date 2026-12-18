@@ -1553,6 +1553,10 @@ pub fn arm_socket_name(app: &str, instance: &str) -> String {
 /// Bounded by [`ARM_READ_TIMEOUT`] on the request read and
 /// [`ARM_REPLY_TIMEOUT`] on the reply (a stale entry — its relay died
 /// — can never answer; the wait ends in a `released: false` ack).
+///
+/// An invalid request (a bad line, an unknown selection name) drops
+/// the connection with the reason in the error — fail closed, never
+/// releasing a hold the caller didn't actually name.
 const ARM_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const ARM_REPLY_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -1568,24 +1572,32 @@ fn handle_arm_request(mut stream: UnixStream, release_map: Option<&ReleaseMap>) 
             "setting the arm request read/write bound failed: {e}"
         )));
     }
-    let mut raw = [0u8; 1024];
-    use std::io::{Read, Write};
-    let n = stream.read(&mut raw)?;
-    let line = String::from_utf8(raw[..n].to_vec()).map_err(|e| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("the arm request is not UTF-8: {e}"),
-        )
-    })?;
+    use std::io::Write;
+    // One `\n`-terminated line, read in chunks: a single `read()`
+    // would fail to decode a request split across reads (the same
+    // manual reader `BrokerConfig::ask` uses).
+    let mut line = String::new();
+    crate::protocol::read_line(&mut stream, &mut line)?;
     let request = crate::protocol::decode_arm_release(line.trim())
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("bad arm request: {e}")))?;
     // Which held selection to poke: the named one, or — unnamed — the
     // first pending one, clipboard preferred (the release map's keys
     // name the held selections, so the choice needs no peek into any
-    // relay).
+    // relay). Fail closed on an unknown name: a typo (or a future
+    // selection the relay has never heard of) must not silently
+    // release a *different* selection's hold.
     let key: &'static str = match request.selection.as_deref() {
+        Some("clipboard") => "clipboard",
         Some("primary") => "primary",
-        Some(_) => "clipboard",
+        Some(other) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "unknown selection {other:?} (the arm socket releases only \
+                     `clipboard` or `primary`)"
+                ),
+            ));
+        }
         None => {
             let m = release_map
                 .as_ref()
@@ -1647,6 +1659,10 @@ fn handle_arm_request(mut stream: UnixStream, release_map: Option<&ReleaseMap>) 
                         Err(e) => return Err(e.into()),
                     }
                     match rustix::net::recv(&write, &mut frame[..2 - got], RecvFlags::DONTWAIT) {
+                        // EOF (the holding relay died): the answer
+                        // never comes; poll would stay ready on a
+                        // closed stream and spin, so give up now.
+                        Ok((_, 0)) => break,
                         Ok((_, n)) => got += n,
                         Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock) => continue,
                         Err(e) => return Err(e.into()),
