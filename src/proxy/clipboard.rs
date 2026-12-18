@@ -554,7 +554,7 @@ impl ClipboardGate {
         // the last argument of the request in every version of the
         // interface; find it rather than assume a position.
         let Some(fd) = first_fd_arg(msg) else {
-            return Err("wl_data_offer.receive without an fd argument".into());
+            return Err("a selection receive without an fd argument".into());
         };
         let fd_kind = fd_kind(fd)?;
         let origin = Self::read_origin(self, msg.sender_id, primary);

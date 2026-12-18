@@ -367,7 +367,7 @@ pub fn run(cfg: Config) -> Result<()> {
             // this, a SIGKILL'd satellite would leave an idle X
             // server holding the instance socket (Xwayland has no
             // lifetime fd of its own).
-            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
+            if !crate::pdeathsig::set(libc::SIGTERM) {
                 return Err(io::Error::last_os_error());
             }
             // Phase 8.2 (MCS): carry the instance's category into the
@@ -500,7 +500,9 @@ pub fn run(cfg: Config) -> Result<()> {
         if polls[1].revents().intersects(PollFlags::IN) {
             match child.wait() {
                 Ok(status) => {
-                    let code = status.code().unwrap_or(0);
+                    // `None` = killed by a signal (exit 0 would
+                    // read as a clean exit and hide the crash).
+                    let code = status.code().unwrap_or(1);
                     info!("xwayland: child exited with {code}; exiting");
                     if code != 0 {
                         std::process::exit(code);

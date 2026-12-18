@@ -43,7 +43,7 @@ use std::fs;
 use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 /// The instance dir name that carries a `run`/`--proxy` relay's
 /// tagged socket (the default `--listen` name; a custom
@@ -148,10 +148,9 @@ fn probe(path: &Path) -> Liveness {
     }
     match UnixStream::connect(path) {
         Ok(s) => {
-            // Bound the handshake so a wedged peer cannot hang `ps`
-            // (a live listener accepts instantly; the timeouts only
-            // matter for the close path).
-            let _ = s.set_read_timeout(Some(Duration::from_millis(250)));
+            // No read happens — an accepted connect against a live
+            // listener is the liveness signal; the socket is dropped
+            // and closed immediately.
             drop(s);
             Liveness::Live
         }
@@ -507,7 +506,7 @@ mod tests {
 
     #[test]
     fn format_utc_renders_a_known_instant() {
-        let t = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let t = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
         // 2023-11-14 22:13:20 UTC.
         assert_eq!(format_utc(t), "2023-11-14 22:13:20");
     }

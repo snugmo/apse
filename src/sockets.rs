@@ -81,15 +81,8 @@ pub fn prepare_bind_path<P: AsRef<Path>>(path: P) -> io::Result<()> {
 pub fn bind_listener<P: AsRef<Path>>(path: P) -> io::Result<UnixListener> {
     let path = path.as_ref();
     prepare_bind_path(path)?;
-    let listener = UnixListener::bind(path).map_err(|e| {
-        io::Error::new(
-            e.kind(),
-            format!(
-                "binding {path:?} failed (a stale socket could not be \
-                 removed, or the path is not writable)"
-            ),
-        )
-    })?;
+    let listener = UnixListener::bind(path)
+        .map_err(|e| io::Error::new(e.kind(), format!("binding {path:?} failed: {e}")))?;
     fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|e| {
         io::Error::new(
             io::ErrorKind::PermissionDenied,

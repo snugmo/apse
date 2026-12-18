@@ -465,7 +465,7 @@ fn handle_open(
     // allows. Translate the scratch-root prefix away before the
     // coverage check; the translation can only narrow what is
     // allowed (see `strip_scratch_root`).
-    let checked = strip_scratch_root(&resolved, scratch_root).unwrap_or(resolved.clone());
+    let checked = strip_scratch_root(&resolved, scratch_root).unwrap_or_else(|| resolved.clone());
 
     let access = if notif.data.nr == SYS_OPENAT2 {
         let size = notif.data.args[3] as usize;

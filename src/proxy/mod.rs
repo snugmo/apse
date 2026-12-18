@@ -150,8 +150,9 @@ impl ProxySocket {
     /// Returns the number of bytes written; the caller must treat
     /// `n < bytes.len()` as fatal: a partial send cannot be retried
     /// (its fds were already handed to the kernel, and re-sending
-    /// would deliver them twice). In practice it cannot occur: one
-    /// message is at most 4 KiB.
+    /// would deliver them twice). In practice it only occurs on a
+    /// full send buffer — the release path can carry an arbitrary
+    /// held payload, so a partial write is a real possibility.
     fn send(&self, bytes: &[u8], fds: &[OwnedFd]) -> io::Result<usize> {
         let flags = SendFlags::DONTWAIT | SendFlags::NOSIGNAL;
         if fds.is_empty() {
@@ -678,8 +679,8 @@ impl Relay {
     }
 
     /// Drain the release socketpair and, for each poke byte (the
-    /// selection `'c'`/`'p'`, or `'a'` for "the first pending"),
-    /// release the matching held write and write the reply frame
+    /// selection `'c'`/`'p'`, or any other byte meaning "any
+    /// pending"), release the matching held write and write the reply frame
     /// (`b'1'` + the selection's letter, or `b'0'` when nothing was
     /// pending), updating the release map and the clipboard gate's
     /// attribution.
@@ -1060,7 +1061,6 @@ impl<'a> RelayContext<'a> {
                             fd_kind: None,
                             payload_bytes: None,
                         });
-                        fire_copy_out_notification(self.clipboard, self.broker, selection);
                         held = true;
                     }
                     if !held {
@@ -1073,8 +1073,8 @@ impl<'a> RelayContext<'a> {
                             fd_kind: None,
                             payload_bytes: None,
                         });
-                        fire_copy_out_notification(self.clipboard, self.broker, selection);
                     }
+                    fire_copy_out_notification(self.clipboard, self.broker, selection);
                     if held {
                         // The held write is not forwarded, so undo
                         // the pending attribution `observe` set:

@@ -175,7 +175,7 @@ pub fn write_message(
     fn write_buf(u: u32, payload: &mut [u8]) -> Result<&mut [u8], Error> {
         if payload.len() >= 4 {
             let (head, tail) = payload.split_at_mut(4);
-            head.copy_from_slice(&u.to_ne_bytes());
+            head.copy_from_slice(&u.to_le_bytes());
             Ok(tail)
         } else {
             Err(Error::Malformed("write buffer too small".into()))
@@ -226,9 +226,9 @@ pub fn write_message(
     }
 
     let wrote_size = orig_payload_len - payload.len();
-    header[..4].copy_from_slice(&msg.sender_id.to_ne_bytes());
+    header[..4].copy_from_slice(&msg.sender_id.to_le_bytes());
     header[4..]
-        .copy_from_slice(&(((wrote_size as u32) << 16) | u32::from(msg.opcode)).to_ne_bytes());
+        .copy_from_slice(&(((wrote_size as u32) << 16) | u32::from(msg.opcode)).to_le_bytes());
     Ok(wrote_size)
 }
 

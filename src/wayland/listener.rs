@@ -44,10 +44,10 @@ pub fn obtain_listener(args: &WaylandArgs) -> Result<(String, String, UnixListen
                      unit and try again"
                 ),
             },
-            Err(_) => bail!(
+            Err(e) => bail!(
                 "no socket was received via systemd socket activation (LISTEN_FDS is not \
-                 set or empty, or LISTEN_FDNAMES does not match LISTEN_FDS); run apse \
-                 through a socket unit or use --listen instead"
+                 set or empty, or LISTEN_FDNAMES does not match LISTEN_FDS: {e}); run \
+                 apse through a socket unit or use --listen instead"
             ),
         }
     } else {

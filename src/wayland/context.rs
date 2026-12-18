@@ -103,7 +103,9 @@ pub fn create_security_context(
     let security_context =
         security_context_manager.create_listener(listener.as_fd(), reader.as_fd(), qh, ());
     security_context_manager.destroy();
-    info!("Create security context mapping for {sandbox_engine} app: {app_id} ({instance_id})");
+    info!(
+        "Creating the security context mapping for the {sandbox_engine} app {app_id} (instance {instance_id})"
+    );
     security_context.set_sandbox_engine(sandbox_engine.to_string());
     security_context.set_app_id(app_id.to_string());
     security_context.set_instance_id(instance_id.to_string());

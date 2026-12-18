@@ -132,7 +132,6 @@ impl Config {
     }
 }
 
-/// The private bus socket's host path.
 /// The bus socket's **directory** on the host: `<instance dir>/bus`.
 /// A stable dir created by [`provision`], NOT the daemon's scratch —
 /// the daemon restarts independently of the app (and of itself), and
@@ -459,13 +458,13 @@ pub fn read_passphrase(cfg: &Config) -> Result<String> {
     }
 }
 
-/// The `dbus-daemon` private-bus command line. `--session` makes it a
-/// session bus; `--address=unix:path=<sock>` is the listen address (the
-/// option is `--address`, **not** `--listen` — dbus-daemon has no
-/// `--listen` flag); `--print-address=1` prints the address to stdout
-/// (fd 1) so the sidecar can read it; `--nofork` keeps it as our child
-/// (the sidecar tracks it by pidfd — a daemonising `--fork` would exit
-/// 0 instantly and fire the pidfd before the loop can supervise it).
+/// The `dbus-daemon` private-bus command line. `--print-address=1`
+/// prints the address to stdout (fd 1) so the sidecar can read it;
+/// `--nofork` keeps it as our child (the sidecar tracks it by pidfd —
+/// a daemonising `--fork` would exit 0 instantly and fire the pidfd
+/// before the loop can supervise it). The listen address and the
+/// session-bus registration live in the minimal `--config-file` conf,
+/// not in CLI flags — see [`bus_argv`].
 /// The private bus's **minimal** dbus-daemon config (sandbox-side path).
 ///
 /// The default session bus (`dbus-daemon --session`) reads
@@ -514,7 +513,7 @@ pub fn bus_conf_text(socket: &str) -> String {
     )
 }
 
-pub fn bus_argv(cfg: &Config, socket: &str) -> Vec<String> {
+pub fn bus_argv(cfg: &Config) -> Vec<String> {
     // The **minimal** config file path (sandbox-side). The bus is run
     // with a bare `--config-file` — **no `--session`** — because
     // `--session` pre-registers the host's `/usr/share/dbus-1/session.conf`
@@ -523,10 +522,10 @@ pub fn bus_argv(cfg: &Config, socket: &str) -> Vec<String> {
     // The minimal conf carries `<type>session</type>` + a single `<listen>`
     // and **no** `<standard_session_servicedirs>`/`<includedir>`/
     // `<servicedir>`, so the host's session conf is never read and no
-    // desktop service is activated. `socket` is the sandbox-side socket
-    // path the conf's `<listen>` and the app's
-    // `DBUS_SESSION_BUS_ADDRESS` both resolve through.
-    let _ = socket; // the listen address lives in the conf, not the CLI
+    // desktop service is activated. The conf's `<listen>` and the
+    // app's `DBUS_SESSION_BUS_ADDRESS` resolve through the same
+    // sandbox-side socket path; the listen address lives in the
+    // conf, not the CLI.
     vec![
         cfg.bus_bin.clone(),
         format!("--config-file={BUS_CONF}"),
@@ -578,8 +577,8 @@ pub fn keyring_argv(cfg: &Config) -> Vec<String> {
 
 /// Spawn the private bus and read its address. Returns
 /// `(child, address)`.
-fn spawn_bus(cfg: &Config, socket: &str) -> Result<(process::Child, String)> {
-    let argv = bus_argv(cfg, socket);
+fn spawn_bus(cfg: &Config) -> Result<(process::Child, String)> {
+    let argv = bus_argv(cfg);
     let mut cmd = process::Command::new(&argv[0]);
     cmd.args(&argv[1..])
         .stdin(process::Stdio::null())
@@ -790,7 +789,7 @@ pub fn run(cfg: Config) -> Result<()> {
     let sigfd = crate::fds::setup_signalfd().context("creating the signalfd")?;
 
     // 1) The private bus.
-    let (mut bus, bus_addr) = spawn_bus(&cfg, &socket)?;
+    let (mut bus, bus_addr) = spawn_bus(&cfg)?;
     info!("keyring: private bus up at {bus_addr}");
 
     // 2) The keyring daemon on that bus.
@@ -850,7 +849,9 @@ pub fn run(cfg: Config) -> Result<()> {
         }
 
         if polls[1].revents().intersects(PollFlags::IN) {
-            let code = bus.wait().map(|s| s.code().unwrap_or(0)).unwrap_or(0);
+            // `None` = killed by a signal; a non-zero sentinel so
+            // the crash is not reported as a clean exit.
+            let code = bus.wait().map(|s| s.code().unwrap_or(1)).unwrap_or(1);
             warn!("keyring: the private bus exited ({code}); tearing down");
             crate::sidecar::terminate_child(&mut keyring);
             let _ = std::fs::remove_file(&socket);
@@ -858,7 +859,9 @@ pub fn run(cfg: Config) -> Result<()> {
         }
 
         if polls[2].revents().intersects(PollFlags::IN) {
-            let code = keyring.wait().map(|s| s.code().unwrap_or(0)).unwrap_or(0);
+            // `None` = killed by a signal; a non-zero sentinel so
+            // the crash is not reported as a clean exit.
+            let code = keyring.wait().map(|s| s.code().unwrap_or(1)).unwrap_or(1);
             warn!("keyring: the keyring daemon exited ({code}); tearing down");
             crate::sidecar::terminate_child(&mut bus);
             let _ = std::fs::remove_file(&socket);
@@ -971,7 +974,7 @@ mod tests {
     #[test]
     fn bus_argv_is_a_private_session_bus() {
         let cfg = Config::new("firefox".into(), "1".into());
-        let argv = bus_argv(&cfg, "/run/user/1000/apse/firefox-1/bus/bus-priv.sock");
+        let argv = bus_argv(&cfg);
         assert_eq!(argv[0], "dbus-daemon");
         // The bare `--config-file` pointing at the minimal conf — and
         // **no `--session`**: `--session` pre-registers the host's

@@ -86,14 +86,13 @@ const DAEMON_RUNTIME_DIR: &str = "/run/apse-keyringd";
 /// by [`apse::keyring::provision`] *before* this is called; the socket
 /// file exists host-side and is dir-bound into the sandbox (§4).
 pub(crate) fn run(cfg: &Config, passphrase: &str) -> Result<i32> {
-    let cfg = cfg.clone();
     let passphrase = passphrase.to_string();
     // Fork A. A enters the namespaces and forks B; A only reaps.
     // SAFETY: fork(2) from a single-threaded point; the child only
     // enters namespaces, forks B and waits — it never returns.
     match unsafe { fork() }.context("forking the keyring-daemon host")? {
         ForkResult::Child => {
-            let code = match DaemonHost::new(&cfg).and_then(|mut host| host.run(&passphrase)) {
+            let code = match DaemonHost::new(cfg).and_then(|mut host| host.run(&passphrase)) {
                 Ok(code) => code,
                 Err(e) => {
                     // The host-side sidecar already provisioned
@@ -490,13 +489,11 @@ impl DaemonHost {
     /// holds one end of (dbus-daemon writes the line before serving, so
     /// the read returns without waiting for the daemon to exit).
     fn spawn_bus(&self, caps: &nono::capability::CapabilitySet) -> Result<(DaemonChild, String)> {
-        // The socket's path *inside the sandbox* (§4 — the identical
-        // string the app's env uses); `bus_socket` is the host path.
-        let socket = apse::keyring::sandbox_bus_socket_path_in_daemon(&self.cfg);
         // `bus_argv` carries the bare `--config-file=[`BUS_CONF`]` (no
         // `--session`) — the minimal conf, never the host's session
-        // conf (step 7a).
-        let argv = bus_argv(&self.cfg, &socket);
+        // conf (step 7a). The conf's `<listen>` is the sandbox-side
+        // socket path (§4), not a CLI argument.
+        let argv = bus_argv(&self.cfg);
         // The address pipe: the child dups the write end onto fd 1
         // (dbus's `--print-address=1`) and execs; the parent holds the
         // read end and reads one line. `--nofork`: the child *is* the
@@ -709,8 +706,9 @@ struct DaemonChildSpec<'a> {
     exec_sid: &'a str,
     /// The child's **own** Landlock capability set.
     caps: &'a nono::capability::CapabilitySet,
-    /// The write end of the child's stdin pipe, if any (CLOEXEC — the
-    /// child must `dup2` it onto fd 0 itself).
+    /// The **read** end of the child's stdin pipe, if any (CLOEXEC —
+    /// the child must `dup2` it onto fd 0 itself; the parent keeps
+    /// the write end).
     stdin: Option<std::fs::File>,
     /// The fd the child dups onto stdout, if any (the bus address
     /// pipe's write end).
@@ -999,7 +997,8 @@ fn relabel_tmp_root(tmp: &str) {
 /// derivation the app's rootfs uses — `namespaces::derive_machine_id`
 /// keyed by the host's machine-id and the (app-id, instance-id) key).
 /// The host's file is never read into the sandbox; a missing host id
-/// falls back to a random one (the daemon only needs *a* stable id).
+/// falls back to a random one — or, if even `getrandom` fails, to a
+/// fixed all-zeros sentinel (the daemon only needs *a* stable id).
 fn write_machine_id(path: &str, cfg: &Config) -> Result<()> {
     let host_id = namespaces::host_machine_id().unwrap_or_else(|| {
         let mut b = [0u8; 16];

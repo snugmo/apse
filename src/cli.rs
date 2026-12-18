@@ -1,5 +1,5 @@
 //! The clap subcommand tree (`run`, `wayland`, `broker`, `decide`,
-//! `arm`, `dbus-proxy`, `xwayland`, `keyring`) and the cross-field validation
+//! `arm`, `dbus-proxy`, `xwayland`, `keyring`, `ps`) and the cross-field validation
 //! clap cannot express ([`Cli::validate`]).
 //!
 //! The flag reference lives in `README.md` (The `apse` binary) and

@@ -185,22 +185,16 @@ impl ObjectTables {
     ) -> Result<(), BookkeepingError> {
         let limit = self.server_limit();
 
-        // `wl_display.delete_id`: the server's confirmation that it has
+        // `wl_display.delete_id` and the destroy/destructor/new-id
+        // checks live in the `apply_*` helpers.
         if dir == Dir::ServerToClient && sender.name == "wl_display" && desc.name == "delete_id" {
             self.apply_delete_id(msg, limit)?;
             return Ok(());
         }
 
-        // A request on an object the client has already destroyed: both
         self.apply_destroyed_request(dir, msg, desc, limit)?;
-
-        // A destructor request: the client half of the object's
         self.apply_destructor_request(dir, msg, desc, limit)?;
-
-        // A destructor event: the object is one-shot — the server has
         self.apply_destructor_event(dir, msg, desc, limit)?;
-
-        // NewId argument(s): create the object. Protocol rule: a request
         self.apply_new_ids(dir, msg, desc, limit)?;
         Ok(())
     }
@@ -464,15 +458,6 @@ impl ObjectTables {
             );
         }
         Ok(())
-    }
-
-    /// Number of live entries (both tables); for tests and logging.
-    pub fn len(&self) -> usize {
-        self.client.len() + self.server.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
     }
 
     /// The connection's implicit `wl_display` object ID (0 for C peers,

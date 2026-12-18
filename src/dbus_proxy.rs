@@ -314,7 +314,9 @@ pub fn run(cfg: Config) -> Result<()> {
         if polls[1].revents().intersects(PollFlags::IN) {
             match child.wait() {
                 Ok(status) => {
-                    let code = status.code().unwrap_or(0);
+                    // `None` = killed by a signal (exit 0 would
+                    // read as a clean exit and hide the crash).
+                    let code = status.code().unwrap_or(1);
                     info!("D-Bus proxy: child exited with {code}; exiting");
                     if code != 0 {
                         std::process::exit(code);
