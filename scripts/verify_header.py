@@ -30,6 +30,7 @@ Requires fontTools, Pillow, and ImageMagick with the RSVG delegate
 (`magick -list format | grep -i svg`). Exits non-zero on failure.
 """
 
+import itertools
 import os
 import re
 import subprocess
@@ -46,13 +47,19 @@ IOU_TOL = 0.65    # min ink IoU (see docstring for the calibration)
 
 def parse_d(d):
     out = []
-    pat = (r"([MLC])(-?\d+\.?\d+\s+-?\d+\.?\d+"
-           r"(?:\s+-?\d+\.?\d+\s+-?\d+\.?\d+\s+-?\d+\.?\d+\s+-?\d+\.?\d+)?)\s*|Z")
+    # Note the \s* after the command letter: the baked paths use both
+    # "M12.3 4.5" and "M 12.3 4.5" forms; without it the spaced form
+    # silently matches nothing and the whole path parses as empty.
+    pat = (r"([MLC])\s*(-?\d+\.?\d*(?:\s+-?\d+\.?\d*){1,5})\s*|Z")
     for m in re.finditer(pat, d):
         if m.group(1):
-            nums = [float(x) for x in re.findall(r"-?\d+\.?\d+", m.group(2))]
+            nums = [float(x) for x in
+                    re.findall(r"-?\d+\.?\d*", m.group(2)) if x not in ("", "-")]
+            # an odd trailing number would be malformed; drop it rather
+            # than IndexError (defensive — the baker emits well-formed paths)
             out.append((m.group(1),
-                        [(nums[i], nums[i+1]) for i in range(0, len(nums), 2)]))
+                        [(nums[i], nums[i+1])
+                         for i in range(0, len(nums) - 1, 2)]))
         else:
             out.append(("Z", None))
     return out
@@ -112,9 +119,7 @@ def winding_check(paths):
         pts = [sampled_pts(c) for c in cs]
         areas = [contour_area(p) for p in pts]
         bbs = [contour_bbox(p) for p in pts]
-        for i, j in enumerate(range(len(cs))):
-            if i == j:
-                continue
+        for i, j in itertools.combinations(range(len(cs)), 2):
             if enclosed(bbs[i], bbs[j]) and enclosed(bbs[j], bbs[i]):
                 continue  # coincident (should not happen)
             if (enclosed(bbs[i], bbs[j]) or enclosed(bbs[j], bbs[i])) \
