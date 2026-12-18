@@ -647,10 +647,16 @@
 ; `rename`/`link`: the GLib/GIO atomic-write pattern (`g_file_set_contents`
 ; / `secret-tool`'s passphrase staging) writes a `#NNNNNN` temp next to
 ; the target and `rename`s it into place — the field dump's `#11db6e`
-; rename/unlink pair. (The `chr_file unlink` in the same dump is a
-; mis-parsed sibling of the same atomic-write teardown; the `file`
-; rename/unlink above covers the real op.)
+; rename/unlink pair.
 (allow apse_t tmp_t (file (append create getattr map open read write unlink rename link mounton)))
+; The scratch teardown's `chr_file` denials are **real**, not a
+; mis-parse: the user-fonts overlay's workdir marker (`work/work`,
+; mode 000 — LESSONS #125) gets a `#NNNNNN` **char device** node
+; (0,0) from the kernel's `ovl_workdir_create`, and S's
+; `remove_dir_all` of the scratch needs `getattr` + `unlink` on it.
+; Without these two grants the scratch leaks (EACCES, field-verified
+; 2026-12-18 on the enforcing dev VM).
+(allow apse_t tmp_t (chr_file (getattr unlink)))
 ; task 8.10: A generates the per-instance /etc files (the
 ; `create` of the O_CREAT open and the `write` of the O_WRONLY|
 ; O_TRUNC one — truncation is checked as `write`, the kernel
@@ -885,6 +891,13 @@
 ; sandbox, only hashed/derived from; field-verified denial on the
 ; enforcing box, 2026-12-16).
 (allow apse_t machineid_t (file (getattr mounton open read)))
+; …and the app-side read for `--machine-id host` (decision #59's
+; escape hatch): in Host mode the host's `/etc/machine-id` is bound
+; through **unchanged**, so the inode keeps its `machineid_t` label —
+; the derived mode's filetrans to `apse_etc_t` never fires, and the
+; app's read was denied (field-verified AVC 2026-12-18). Read-only,
+; same stance as the task-8.10 /etc files.
+(allow apse_app_t machineid_t (file (getattr open read)))
 (allow apse_t usr_t (dir (getattr open read search)))
 (allow apse_t bin_t (dir (getattr search)))
 ; `execute_no_trans`: the on-demand shim compile (decision #42) pins

@@ -136,8 +136,18 @@ table alone (the filetrans is invisible to them); without one, a
   id derived from the host's machine-id (the host's id never reaches the
   sandbox), bound over the host's `/etc/machine-id` (the build's
   target-exists check stats it, so the same `getattr`/`mounton` pair is
-  needed on its label — the denial-driven loop names it; on Fedora it is
-  a dedicated `*etc_t` member, not `etc_t`).
+  needed on its label — the denial-driven loop names it; on Fedora the
+  label is the dedicated `machineid_t` (confirmed with `ls -laZ` on the
+  enforcing box, 2026-12-16 — *not* an `*etc_t`-family type; the first
+  cut's `machine_id_etc_t` guess did not resolve). Two app-side pieces
+  the dev-VM verification run (2026-12-18) added: `apse_app_t` read on
+  `machineid_t` — `--machine-id host` binds the host's file through
+  **unchanged**, so its inode keeps `machineid_t` and the derived mode's
+  filetrans to `apse_etc_t` never fires in that mode; and `apse_t`
+  `getattr`+`unlink` on `tmp_t` **chr_file** — the scratch teardown's
+  `remove_dir_all` must unlink the kernel-made `#NNNNNN` char-device
+  node inside the overlay workdir marker (LESSONS #125's addendum), or
+  the scratch leaks. Both field-verified at zero AVCs.
 - `apse_xsocket_t` — the `x/` subdir of the per-instance runtime dir
   (decision #47): the home of the X socket and the MIT auth file the
   `xwayland` satellite places there (`$XDG_RUNTIME_DIR/apse/<inst>/x/`, a
