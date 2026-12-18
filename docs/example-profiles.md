@@ -317,7 +317,9 @@ Notes:
   fit.
 - Discord/BitWarden are Electron/Chromium: `--no-sandbox` inside apse
   (the setuid-helper problem — the standard Chromium-in-a-sandbox
-  workaround), full GPU stack, big `/tmp`.
+  workaround), full GPU stack, big `/tmp`. The same applies to a
+  downloaded Chrome build (`examples/apps/chrome.toml` — field-verified
+  2026-12-18: headless render, a live sway GUI window, zero AVCs).
 - The private home means a **fresh config per instance** by default.
   For a persistent login, bind the real config dir — a deliberate
   exposure (it holds session data):

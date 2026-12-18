@@ -1,0 +1,36 @@
+# Example apse profile: Chrome — a standalone binary build downloaded
+# from Google (the chrome-linux tarball), discovered at the user tier
+# (decision #64). Same shape as discord.toml: the profile carries NO
+# path; apse finds ~/.local/share/apse/apps/chrome and binds it
+# read-only at /opt/apse/chrome.
+#
+# Setup:
+#   mkdir -p ~/.local/share/apse/apps/chrome
+#   # ... unpack the chrome-linux tarball into
+#   #     ~/.local/share/apse/apps/chrome ...
+#   apse run --app-id chrome --instance-id 1 --gpu --wayland -- \
+#     /opt/apse/chrome/chrome --no-sandbox
+#
+# Chrome is Chromium (field-verified 2026-12-18, kernel 7.3.9,
+# enforcing, zero AVCs — headless render, a live sway GUI window, and
+# the ro bind's write-immunity):
+#
+# - It needs --no-sandbox inside apse — the same Chromium-in-a-sandbox
+#   setuid-helper workaround as Discord/Goose. Without it Chrome's own
+#   sandbox tries to start and fails on the namespaces/seccomp apse
+#   already owns.
+# - Launch from the IN-SANDBOX path (/opt/apse/chrome/chrome), never
+#   the host extraction path — after the chroot swap the host path no
+#   longer exists.
+# - GPU on: Chrome's Wayland + GL path wants the DRI nodes (--gpu).
+# - The session bus is NOT in the sandbox (by design), so Chrome logs
+#   "Failed to connect to the bus" noise on stderr — harmless; the
+#   glibc/D-Bus fallbacks cover it. --keyring gives it a private bus
+#   if you want org.freedesktop.secrets.
+
+gpu = true
+tmp_size_mib = 2048
+
+# Optional: an output dir you can write into from the sandbox (the
+# sandbox's /tmp is private and discarded at teardown).
+# rw_binds = ["/home/you/apse-test-out"]
