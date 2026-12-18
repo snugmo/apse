@@ -956,8 +956,6 @@ for video calls, a microphone — per-app, per-device *conditional* access:
   route (`org.freedesktop.portal.Access`/the screen-share/camera
   portals) is the desktop-standard conditional-access mechanism — again
   the bridge's territory.
-- The `/dev` half is 
-
 - The `/dev` half is the same bind shape as the security keys
   (`/dev/video*`, `/dev/snd/*`), and the *conditional* part (which app,
   which device, with consent) wants the same per-profile opt-in + broker
@@ -967,6 +965,51 @@ for video calls, a microphone — per-app, per-device *conditional* access:
   *expose* devices per profile and let the app's own portal/policy layer
   (Chromium's own camera permission UI) do the consent? The former is a
   new seccomp/landlock mediation point; the latter is mostly plumbing.
+
+**The hot-plug problem (raised 2026-12-18, after the idea was parked):**
+a bind made at *build* time carries only the devices present then — a
+security key plugged in after the app started has no node in the sandbox.
+This is the question that decides the architecture, and the options are:
+
+1. **Bind the parent directory instead of individual nodes.** Bind
+   `/dev/bus/usb` (devtmpfs) rather than enumerating `/dev/hidraw*` —
+   new devices appear as new nodes *inside the already-bound directory*,
+   no apse involvement. This is how most container runtimes do USB.
+   Cost: the app sees *every* USB device on the host, not just the
+   opted-in token — which breaks the per-profile opt-in stance unless
+   paired with device filtering. (Also: `/dev/hidraw*` nodes live in
+   devtmpfs proper and there is no `/dev/hidraw` *directory* to bind,
+   so this really only works for the `/dev/bus/usb` subtree — Chromium's
+   WebAuthn can use either hidraw or libusb.)
+2. **A host-side watch + live rebind (the apse-shaped answer).** apse
+   already owns a signalfd/pidfd `poll(2)` loop in every sidecar and a
+   supervisor process per run — add a **netlink udev monitor** (or
+   inotify on `/dev`) to the supervisor: when a matching device appears
+   (by VID/PID or a profile-declared rule), bind its node into B's
+   mount namespace *live* (`setns(B's mntns) + mount()` — apse has
+   B's pidfd already). True per-device opt-in (only the declared token
+   class is ever bound), hot-plug works, and the policy stays where
+   apse's policy lives. Cost: a new live-mutation path in the
+   supervisor — the first thing apse does *after* the build that changes
+   the sandbox, so it needs its own threat review (what if the device
+   disappears mid-use? unbind on removal).
+3. **Delegate the whole question to a broker/portal.** The token never
+   enters `/dev` at all: a host-side daemon (the shape of the 6.6
+   keyring sidecar, or the future bus bridge) owns the physical token
+   and exposes it over a private bus/portal as a FIDO2 relay —
+   Chromium's WebAuthn speaks to it through the portal interface.
+   Hot-plug is the daemon's problem (it watches udev on the host,
+   which it is allowed to do). Cost: the most machinery, but it is the
+   only option that also solves platform authenticators and keeps the
+   token *completely* out of the app's reach except through the consent
+   path.
+
+**Leaning (not a decision):** option 2 as the baseline (per-profile
+device rules, supervisor watches, live bind/unbind — consistent with
+the "nodes are bound, never mknod'd" precedent and the opt-in stance),
+with option 3 as the long-term shape once the bridge exists, since it
+subsumes hot-plug, platform authenticators, and consent in one place.
+Option 1 is the cheap fallback if live rebind proves too invasive.
 
 **Dependencies this phase would land on:** the 6.6 bus bridge (portal/
 D-Bus-mediated authenticators and audio), the broker's prompt machinery
