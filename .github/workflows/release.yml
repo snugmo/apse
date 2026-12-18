@@ -1,10 +1,8 @@
 # Release — build the apse binary on a `v*` tag push and publish it as
-# a GitHub Release (binary + SHA256SUMS + sigstore bundles + SBOM;
-# the release body is the annotated tag's message). Rationale for the
-# runner/toolchain pinning, the SHA-pinned actions, the SBOM/attest/
-# cosign trust chain, and the arch matrix: AGENTS.md (release.yml
-# layout note) and docs/verifying.md (the consumer-side verification
-# recipes for the assets this workflow produces).
+# a GitHub Release (binary + SHA256SUMS + sigstore bundles + SBOM; the
+# release body is the annotated tag's message). Rationale for the
+# pinning and the trust chain: AGENTS.md; consumer-side verification
+# recipes: docs/verifying.md.
 
 name: Release
 
@@ -55,9 +53,7 @@ jobs:
           tag="${GITHUB_REF_NAME#v}"
           echo "tag=${tag}" >> "${GITHUB_OUTPUT}"
       - name: Rust toolchain (pinned by rust-toolchain.toml)
-        # The runner image ships rustup; explicit install (not
-        # auto-install, which rustup is deprecating). The toolchain
-        # versions go in the log so each release is auditable.
+        # The versions go in the log so each release is auditable.
         run: |
           set -euo pipefail
           rustup toolchain install
@@ -78,8 +74,6 @@ jobs:
           tag="${GITHUB_REF_NAME#v}"
           mkdir -p dist
           cp target/release/apse "dist/apse_${tag}_linux_${{ matrix.arch }}"
-          # Strip like flue's -ldflags="-s -w": the release artifact
-          # carries no debug symbols.
           strip "dist/apse_${tag}_linux_${{ matrix.arch }}"
       - name: Smoke test (this runner is native for the binary's arch)
         run: |
@@ -87,14 +81,9 @@ jobs:
           tag="${GITHUB_REF_NAME#v}"
           bin="dist/apse_${tag}_linux_${{ matrix.arch }}"
           file --brief "$bin"
-          # The runner is native for the binary's arch, so it runs
-          # here: the CLI parses, and the ELF arch it declares is the
-          # one that just executed.
           "$bin" --help >/dev/null
-      # SLSA v1 provenance for the exact artifact bytes, generated from
-      # the workflow's OIDC claims (no predicate input). Stored in
-      # GitHub's attestation store (`gh attestation`), deliberately not
-      # a release asset.
+      # Stored in GitHub's attestation store (`gh attestation`),
+      # deliberately not a release asset.
       - name: Attest the release binary (SLSA provenance)
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
@@ -105,10 +94,8 @@ jobs:
           name: apse_${{ steps.refs.outputs.tag }}_linux_${{ matrix.arch }}
           path: dist/apse_${{ steps.refs.outputs.tag }}_linux_${{ matrix.arch }}
     outputs:
-      # The release job attests the SBOM against this binary and names
-      # its assets; the tag (sans the leading v) is what the asset
-      # names are built from, so it is passed down rather than
-      # re-derived.
+      # Passed down rather than re-derived: the release job's asset
+      # names and attestation subject need the same string.
       tag: ${{ steps.refs.outputs.tag }}
 
   release:
@@ -116,20 +103,13 @@ jobs:
     runs-on: ubuntu-26.04
     timeout-minutes: 30
     permissions:
-      # Download the build artifacts the release is made from.
       actions: read
-      # Publish the release and upload the assets.
       contents: write
-      # Mint the OIDC token cosign's keyless (fulcio) signing needs,
-      # and the one the SBOM attestation is made under.
       id-token: write
-      # Persist the SBOM attestation in GitHub's attestation store.
       attestations: write
       # actions/attest records the attestation's build metadata too.
       artifact-metadata: write
     steps:
-      # The tag's commit — and, via the fetch in the next step, the
-      # annotated tag's message: the release body comes from the tag.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -143,8 +123,8 @@ jobs:
           # fetches only the commit).
           git fetch origin "refs/tags/${tag}:refs/tags/${tag}" --force
           if [[ "$(git cat-file -t "refs/tags/${tag}")" == "tag" ]]; then
-            # The tag object is a header (object/type/tag/tagger),
-            # one blank line, then the message: keep the message.
+            # A tag object is a header, one blank line, then the
+            # message: keep from the blank line on.
             git cat-file -p "refs/tags/${tag}" | sed -n '/^$/,$p' | tail -n +2 > release-notes.md
             echo "file=release-notes.md" >> "${GITHUB_OUTPUT}"
             echo "annotated=true" >> "${GITHUB_OUTPUT}"
@@ -154,17 +134,13 @@ jobs:
           path: artifacts
       - name: Flatten
         run: find artifacts -type f -exec mv {} . \;
-      # The build job's tag output, for the asset names below (the
-      # attestation's subject-path needs them; the tag is the same
-      # string the build job stamped its artifact with).
       - name: Release refs
         id: refs
         run: |
           set -euo pipefail
           echo "tag=${GITHUB_REF_NAME#v}" >> "${GITHUB_OUTPUT}"
-      # SPDX SBOM of the Cargo.lock dependency graph (syft's
-      # rust-cargo-lock cataloger). License fields are NOASSERTION —
-      # cargo-deny in CI is the license gate.
+      # License fields are NOASSERTION — cargo-deny in CI is the
+      # license gate.
       - name: Generate SBOM
         uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
         with:
@@ -172,26 +148,21 @@ jobs:
           format: spdx-json
           upload-release-assets: false
           upload-artifact: false
-      # Attest the SBOM under this workflow's OIDC identity (the SPDX
-      # file itself is the release asset, the attestation is not).
       - name: Attest the SBOM (bound to the release binary)
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           sbom-path: sbom.spdx.json
-          # The binary joins as a second subject: one statement then
-          # binds the SBOM to the exact artifact it describes.
+          # The binary joins as a second subject: one statement binds
+          # the SBOM to the exact artifact it describes.
           subject-path: ${{ github.workspace }}/apse_${{ needs.build.outputs.tag }}_linux_amd64
-      # The SHA is cosign-installer v4.1.4 (newest; the installer just
-      # downloads the cosign release pinned below).
       - name: Install cosign
         uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
         with:
           cosign-release: v3.1.6
-      # One sigstore bundle per signed file (signature + Fulcio
-      # certificate + Rekor entry), so consumers verify offline with
-      # `cosign verify-blob --bundle` — recipes in docs/verifying.md.
-      # The glob skips *.sigstore.json; SHA256SUMS is signed after it
-      # is generated.
+      # One sigstore bundle per signed file (consumers verify offline
+      # with `cosign verify-blob --bundle` — docs/verifying.md). The
+      # glob skips *.sigstore.json; SHA256SUMS is signed after it is
+      # generated.
       - name: Sign the release binaries (Sigstore keyless)
         run: |
           set -euo pipefail
@@ -200,15 +171,9 @@ jobs:
             [[ "$f" == *.sigstore.json ]] && continue
             cosign sign-blob --yes --bundle "${f}.sigstore.json" "$f"
           done
-      # After signing, so the sums cover the bundles as well. The
-      # sums file itself is signed right after (its own bundle ships
-      # with the release).
+      # After signing, so the sums cover the bundles as well.
       - name: Generate SHA256SUMS
-        # apse_* covers the binaries and their .sigstore.json bundles;
-        # the SBOM joins the sums as well (it ships in the release too).
         run: sha256sum apse_* sbom.spdx.json > SHA256SUMS
-      # Signing the sums makes the whole asset set verifiable as a
-      # unit — one signature over the asset list.
       - name: Sign SHA256SUMS (Sigstore keyless)
         run: |
           set -euo pipefail
@@ -237,17 +202,12 @@ jobs:
       - name: Publish release
         uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
         with:
-          # apse_* covers the built binaries (one for now), their
-          # .sigstore.json bundles, and SHA256SUMS.sigstore.json; the
-          # SBOM and the sums file join explicitly.
           files: |
             apse_*
             sbom.spdx.json
             SHA256SUMS
             SHA256SUMS.sigstore.json
-          # The body is the tag's curated notes when the tag is
-          # annotated; with a lightweight tag (no notes file written)
-          # fall back to GitHub's auto-generated notes, which
-          # softprops appends while generate_release_notes is on.
+          # Annotated tag → its curated notes; lightweight tag →
+          # GitHub's auto-generated notes.
           body_path: ${{ steps.notes.outputs.file }}
           generate_release_notes: ${{ steps.notes.outputs.annotated == 'true' && 'false' || 'true' }}

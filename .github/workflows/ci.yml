@@ -1,18 +1,16 @@
-# apse CI: compile, the two generated-table sync-checks (wlr_tables.rs
-# via cargo check, interfaces.rs via the generator + git diff), rustfmt,
-# clippy, actionlint, cargo-deny, and the test suite. Rationale for the
-# steps: AGENTS.md (ci.yml layout note) and README.md. The doc-reference
-# check (scripts/check_doc_refs.py) is deliberately NOT here: the
-# shallow clone lacks the history its commit-hash check needs — it is a
-# manual, full-clone tool.
+# apse CI: compile, the two generated-table sync-checks, rustfmt,
+# clippy, actionlint, cargo-deny, the script-gate self-tests, and the
+# test suite. Rationale for the steps: AGENTS.md and README.md.
+# `check_doc_refs.py` is deliberately NOT a step: its commit-hash check
+# needs the full clone CI's shallow clone lacks (its --self-test is).
 #
 # Two environment quirks the steps below handle:
 # - Ubuntu 24.04+ runners enable kernel.apparmor_restrict_unprivileged_userns
-#   =1, which denies the sandbox's uid/gid map; the step enables it
-#   hard so the suite can't silently skip. The seccomp `sendmsg` deny
-#   test (`supervise.rs`'s msghdr tests, f958a97) is conditional on
-#   this knob too: where the environment refuses seccomp/userns it
-#   skips, so a green suite alone does not prove it ran.
+#   =1, which denies the sandbox's uid/gid map; the sysctl step disables
+#   it hard so the suite can't silently skip. The seccomp `sendmsg` deny
+#   tests (`supervise.rs`'s msghdr tests, f958a97) are conditional on
+#   this knob too: where the environment refuses, they skip — a green
+#   suite alone does not prove they ran.
 # - The test step runs single-threaded: several tests mutate the
 #   process environment and fork (LESSONS #15/#16).
 #
@@ -45,10 +43,9 @@ jobs:
           persist-credentials: false
 
       - name: Rust toolchain (pinned by rust-toolchain.toml)
-        # The toolchain comes from rust-toolchain.toml (pinning keeps
-        # rustfmt/clippy identical everywhere — LESSONS #102). The
-        # runner image ships rustup; explicit install (not
-        # auto-install, which rustup is deprecating), versions logged.
+        # Explicit install, not auto-install (which rustup is
+        # deprecating). The pin keeps rustfmt/clippy identical
+        # everywhere (LESSONS #102).
         run: |
           rustup toolchain install
           rustup --version && rustc --version && cargo --version
@@ -63,9 +60,7 @@ jobs:
         run: git diff --exit-code -- src/proxy/interfaces.rs
 
       - name: Script-gate self-tests (winding check, doc-ref path logic)
-        # Seconds, no fonts/RSVG: the gates' own tests (docs/test-coverage-plan.md
-        # task 3). check_doc_refs' full mode stays out of CI (shallow clone),
-        # but its --self-test is in-memory.
+        # The gates' own tests: in-memory, seconds, no fonts/RSVG.
         run: |
           python3 scripts/verify_header.py --self-test
           python3 scripts/check_doc_refs.py --self-test
@@ -77,33 +72,26 @@ jobs:
         run: cargo clippy --all-targets --locked -- -D warnings
 
       - name: Actionlint (workflow lint)
-        # Version-pinned `go install` (no third-party action; the
-        # module proxy verifies via the checksum DB). The config
-        # (.github/actionlint.yaml) is auto-detected — it declares the
-        # ubuntu-latest label this release's table predates.
+        # Version-pinned `go install` (no third-party action). The
+        # config (.github/actionlint.yaml) declares the ubuntu-latest
+        # label this actionlint release's built-in table predates.
         run: |
           go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
           "$(go env GOPATH)/bin/actionlint"
 
       - name: Dependency policy (cargo-deny)
-        # deny.toml: license allow-list, RUSTSEC advisories, version
-        # bans, sources. Version-pinned `cargo install --locked`:
-        # no third-party action.
+        # The policy is deny.toml. Version-pinned `cargo install
+        # --locked` (no third-party action).
         run: |
           cargo install cargo-deny --locked --version 0.22.3
           cargo deny check
 
       - name: Enable unprivileged user namespaces for the sandbox tests
-        # Ubuntu's AppArmor restriction (on by default since 24.04)
-        # denies the setgroups write of a fresh unprivileged userns,
-        # which the sandbox's single-extent uid/gid map needs. Hard
-        # on purpose: if a future runner image ever drops this sysctl,
-        # we want a loud red build, not a silently skipped sandbox
-        # suite. (The tests themselves also probe and skip when the
+        # Hard on purpose: if a future runner image ever drops this
+        # sysctl, we want a loud red build, not a silently skipped
+        # sandbox suite. (The tests also probe and skip where the
         # environment refuses, for non-Ubuntu machines.)
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
 
       - name: Test
-        # Single-threaded on purpose: env mutation + fork in tests are
-        # UB against concurrent test threads (LESSONS #15/#16).
         run: cargo test --locked -- --test-threads=1
