@@ -167,21 +167,8 @@ struct RunState<'a> {
     aw: RawFd,
 }
 
-/// Run `command` inside the full namespace set, as our real uid
-/// (PLAN.md §3; decisions #9, #10, #12, #14). Returns the command's
-/// exit code.
-///
-/// Topology: the S → A → B triple fork (PLAN §3.2) — S stays
-/// outside every namespace (a normal, reappable child), A claims the
-/// user/mount/pid/cgroup namespaces, builds the rootfs and forks B,
-/// and B (PID 1 of the new pidns) execs the app. When B dies the
-/// kernel's pidns teardown does *not* kill A on this kernel
-/// (decision #14) — A reaps B and exits with B's status by choice.
-/// The pdeathsig cascade (decision #42, see `a_tear_down` and
-/// `apse::pdeathsig`) covers S dying without a controlled exit.
-///
-/// Setup failures inside a child are reported on stderr and exit
-/// with 126 (the shell convention for "cannot execute").
+/// Build the pre-fork state shared by S/A/B (the [`RunState`]
+/// fields, and the order they must be created in — see the struct).
 fn build_run_state<'a>(command: &'a [OsString], config: &'a SandboxConfig) -> Result<RunState<'a>> {
     if command.is_empty() {
         return Err(anyhow!("no command to run"));
@@ -308,18 +295,10 @@ fn build_run_state<'a>(command: &'a [OsString], config: &'a SandboxConfig) -> Re
     // dir is inside the real home). Never removed on exit: it is
     // the app's state.
     mounts::prepare_app_state(config)?;
-    // Decision #60: the fontconfig hook pointing at the user-fonts
-    // overlay. Written into the app's **private XDG config dir**
-    // (`$XDG_CONFIG_HOME/fontconfig/fonts.conf`) — the location the
-    // stock `conf.d/50-user.conf` includes via `prefix="xdg"` — so
-    // there is no `/etc` interaction (the previous
-    // `/etc/fonts/local.conf` bind needed a target in the host's
-    // root-owned `/etc`, which the user-uid build cannot create on
-    // stock Fedora). It lands in the private state tree's `config/`
-    // subdir, which A's step-1 carry picks up and step 5 binds over
-    // `$XDG_CONFIG_HOME` — so the file is visible to the app with
-    // no bind of its own and no file-level Landlock grant. Must run
-    // before the fork (the state tree is carried in A's step 1).
+    // Decision #60: the fontconfig hook into the app's **private XDG
+    // config dir** (no `/etc` interaction — the host's `/etc` is
+    // root-owned). Lands in the state tree's `config/` subdir, so A's
+    // carry + step 5 bind it in; must run before the fork.
     mounts::write_fontconfig_hook(config)?;
     // decision #42: the pdeathsig-restore shim (B's post-exec
     // re-arm; see `apse::pdeathsig`), built here — before any
@@ -345,17 +324,12 @@ fn build_run_state<'a>(command: &'a [OsString], config: &'a SandboxConfig) -> Re
     // and it equals the host path only for the default XDG.
     let sandbox_runtime = mounts::sandbox_instance_dir(config);
 
-    // Phase 5.1: the tagged Wayland socket is created *here*, ahead
-    // of the first fork: the rootfs build's step-1 carry (which runs
-    // in A immediately after the fork) must already see the socket
-    // file, and the tagging roundtrip must complete before A
-    // builds the new root. S keeps its listener copy and the
-    // reference pipe open until this function returns (5.2) — the
-    // compositor drops the tag when they close, which the process
-    // exit guarantees.
-    // On a tagging failure the bound file is unlinked by the
-    // preparation itself, and we remove the runtime dir (no fork
-    // happened, so nothing will clean it up).
+    // Phase 5.1: the tagged socket is created *here*, before the
+    // first fork — the rootfs build's step-1 carry must already see
+    // it, and the tagging roundtrip must complete before A builds
+    // the new root. S keeps the listener and the reference pipe
+    // open until this function returns (the compositor drops the
+    // tag when they close).
     let tagged = if let Some(spec) = &config.wayland {
         let t = match crate::wayland::prepare_tagged_socket(
             &config.app_id,
@@ -565,10 +539,6 @@ fn a_branch(state: RunState) -> ! {
             // (decision #26) while B is still pre-exec. On
             // failure we tell B to die: the Landlock floor B
             // installed still holds.
-            //
-            // Drop our copy of the verdict read end now that B
-            // has it: B becomes the pipe's only reader, and B
-            // closes it after the verdict (or at exit).
             unsafe { libc::close(state.ar) };
             // SAFETY: setting the SIGPIPE disposition to IGN is
             // safe here: B (and the app it execs) already
@@ -627,21 +597,10 @@ fn a_branch(state: RunState) -> ! {
             if !handed_off {
                 log::debug!("A: no supervisor (handoff failed; B will not exec)");
             }
-            // Reap B and exit with B's status: exit codes and
-            // 128+signal propagate reliably through this fork.
-            // The kernel does not kill us when B (the pid
-            // namespace's PID 1) dies (decision #14) — we exit
-            // by choice, so no orphans.
-            // `EINTR` is retried, never fatal (decision #41):
-            // A inherits S's narrow signal block (the three
-            // forwarded signals only), so any other signal
-            // that reaches it interrupts this wait — and a
-            // fatal `EINTR` here would orphan B (reparented to
-            // the host init, unsupervised).
-            // decision #42: if the pdeathsig was delivered
-            // while A was in one of its fast (non-blocking)
-            // operations, tear down before entering the
-            // blocking wait.
+            // Reap B and exit with B's status; `EINTR` is retried,
+            // never fatal (decision #41 — see `waitpid_retry`).
+            // decision #42: if the pdeathsig was delivered while A
+            // was in a fast operation, tear down before the wait.
             a_pdeath_check(child.as_raw());
             let code = match waitpid_retry(child, "the app child", Some(&A_S_GONE)) {
                 Ok(WaitStatus::Exited(_, code)) => code,
@@ -958,13 +917,8 @@ fn s_branch(state: RunState, child: Pid) -> Result<i32> {
         }
     };
 
-    // Reap A, which carries B's status. `EINTR` is retried,
-    // never fatal (decision #41): any signal outside the three
-    // forwarded ones — a terminal session's TSTP/TTIN/TTOU/CHLD,
-    // even a SIGSTOP→SIGCONT cycle — interrupts the blocking
-    // wait, and a fatal `EINTR` here would kill S, and with it
-    // the forwarder thread, whose TERM→KILL escalation is the
-    // only thing keeping B finite.
+    // Reap A, which carries B's status; `EINTR` retried, never
+    // fatal (decision #41 — see `waitpid_retry`).
     let code = match waitpid_retry(child, "the sandbox child", None)? {
         WaitStatus::Exited(_, code) => code,
         // 128+signal, the shell convention.
@@ -1049,6 +1003,12 @@ fn s_branch(state: RunState, child: Pid) -> Result<i32> {
     Ok(code)
 }
 
+/// Run `command` inside the full namespace set, as our real uid
+/// (PLAN.md §3; decisions #9, #10, #12, #14). Returns the command's
+/// exit code. Topology: the S → A → B triple fork (PLAN §3.2) — S
+/// stays outside every namespace, A claims the user/mount/pid/cgroup
+/// namespaces, builds the rootfs and forks B, and B (PID 1 of the new
+/// pidns) execs the app. Setup failures inside a child exit 126.
 pub(crate) fn run_sandboxed(command: &[OsString], config: &SandboxConfig) -> Result<i32> {
     let state = build_run_state(command, config)?;
 
@@ -1219,8 +1179,7 @@ fn sweep_runtime_dir(dir: &std::path::Path, own_tagged: Option<&str>, kept: &mut
                     );
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
-                    // A stale socket of a dead server: removed, as
-                    // `remove_dir_all` used to.
+                    // A stale socket of a dead server: remove it.
                     let _ = std::fs::remove_file(&path);
                 }
                 Err(e) => {
@@ -1402,15 +1361,11 @@ fn a_tear_down(b_host_pid: i32) -> ! {
 
 /// A `waitpid` that retries `EINTR` (decision #41): a reaper that
 /// must live must never die on an interrupted wait. Both reapers
-/// block only the three forwarded signals (S blocks them before
-/// spawning anyone, A inherits the block), so any *other* signal —
+/// block only the three forwarded signals, so any *other* signal —
 /// a terminal session's `SIGTSTP`/`SIGTTIN`/`SIGTTOU`/`SIGCHLD`,
-/// even a `SIGSTOP`→`SIGCONT` cycle — interrupts the blocking
-/// wait, and either death orphans B: a dead A reaps nothing, and a
-/// dead S takes the forwarder thread — and with it the 2 s KILL
-/// escalation — with it. Retrying turns the interrupt into a
-/// non-event; the [`AppKillGuard`] is the backstop for whatever
-/// still goes wrong.
+/// even a `SIGSTOP`→`SIGCONT` cycle — interrupts the wait, and
+/// either death orphans B; retrying turns the interrupt into a
+/// non-event.
 ///
 /// `interrupted` (decision #42): when `Some` and set by the time
 /// an `EINTR` arrives, the retry loop stops and reports the
@@ -1552,19 +1507,10 @@ fn app_env(
     for (k, v) in vulkan::vulkan_env(vulkan_icds) {
         env.insert(k, v);
     }
-    // Task 6.6: the per-instance private session bus. When the
-    // instance's private bus socket exists (the `keyring` sidecar
-    // bound it), point the app at it instead of the host session bus
-    // — the app's `org.freedesktop.secrets` is then its *own*
-    // keyring, never the desktop's. The socket lives in the
-    // instance's stable `bus/` dir, which both the keyring-daemon
-    // sandbox and the rootfs build bind at the identical path
-    // (plan §4, revised 2026-12-16), so the in-sandbox path is the
-    // systemd-standard one (decision #28) and the Landlock
-    // instance-dir subtree grant already covers the connect
-    // (policy.rs). Absent socket → the env is left alone (the app
-    // falls back to whatever the profile/session set, i.e. no bus —
-    // the default unreachable-session-bus stance).
+    // Task 6.6: point the app at the instance's private bus socket
+    // when the keyring sidecar bound it — its
+    // `org.freedesktop.secrets` is then its *own* keyring, never the
+    // desktop's. Absent socket → leave the env alone.
     if config.keyring {
         let cfg = apse::keyring::Config::new(config.app_id.clone(), config.instance_id.clone());
         env.insert(
@@ -1873,26 +1819,15 @@ mod tests {
         }
     }
 
-    /// End to end against the running compositor: the tagged
-    /// Wayland socket is created by S *ahead of the fork*, carried
-    /// into the sandbox by the rootfs build, and the app's
-    /// `WAYLAND_DISPLAY`/`XDG_RUNTIME_DIR` point at it, so the app
-    /// reaches only the tagged socket; the app's `connect(2)`
-    /// succeeds (the compositor holds the listener, the supervisor
-    /// mediates the allow). When the run ends, S's listener copy
-    /// and the reference pipe close with the process — the
-    /// compositor untags on the pipe's EOF — and the run's cleanup
-    /// unlinks the socket file and removes the per-instance runtime
-    /// dir (decision #40 spares only *foreign* live sockets, and
-    /// there is no sidecar in this test, so the dir goes).
+    /// End to end against the running compositor: the tagged socket
+    /// is created ahead of the fork, carried into the sandbox, and
+    /// the app reaches only it; on teardown the socket is untagged
+    /// and the runtime dir swept.
     ///
     /// Needs a running wlroots compositor providing
-    /// `wp_security_context_v1` (the target desktop, sway) for the
-    /// pre-fork tag exchange: without one the test skips (the
-    /// three-check mirror of the integration suite's
-    /// `wayland_tagged_socket_is_the_only_socket`) — CI runners are
-    /// headless; with a compositor present, a failing tagged run is
-    /// an honest failure.
+    /// `wp_security_context_v1`; otherwise it skips via the same
+    /// three checks the integration suite applies (CI runners are
+    /// headless).
     #[test]
     fn tagged_socket_is_carried_reachable_and_untagged() {
         if !crate::sandbox::userns::tests::unprivileged_userns_supported() {
