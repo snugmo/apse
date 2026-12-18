@@ -1791,3 +1791,14 @@ write-up.
     **before** the fork (`testutil::unblock_all`), never in the child's
     `pre_exec`, which races the exec (the ~40%-hang version).
     — *the Task 1 harness, 2026-12-18.*
+
+128. **A fix to a shared contract must chase *every* consumer, not just
+    the ones in the diff.** LESSONS #127's `None`-means-re-poll fix landed
+    in `fds::setup_signalfd` and the three satellite loops (`c768315`) but
+    left the two shared proxy consumers behind: `handle_signal` still mapped
+    the nonblocking read's `Ok(None)` to a fatal "signalfd closed" and
+    `run_signal_loop` read without polling first — so every `apse wayland`
+    mode died instantly in the field (`d01ce88`). When a primitive's
+    contract changes, grep for every reader of it, not just the call sites
+    the original bug report named.
+    — *the 6.5.9 field run, 2026-12-18.*

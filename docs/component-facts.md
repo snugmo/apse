@@ -170,6 +170,11 @@ pending canonicalization; when editing one, update the other.)*
   a same-uid process kill apse with `kill -34` (the builder is
   `fds::signal_mask`, shared by every loop; the contract tests live
   in `src/fds.rs` and `src/proxy/signals.rs`).
+- Every signalfd is built `SFD_NONBLOCK`, so a read that returns
+  `Ok(None)` is an `EAGAIN` race, not a closed fd — every consumer must
+  treat it as "nothing to act on, re-poll" and `poll(2)` before reading
+  (LESSONS #127/#128; the two proxy consumers `handle_signal` and
+  `run_signal_loop` were the last hold-outs, fixed in `d01ce88`).
 - **`unsafe` hygiene convention:** every `unsafe` block whose
   safety rests on something this code does — an fd/file
   ownership handoff (`from_raw_fd`/`borrow_raw`, a close whose
