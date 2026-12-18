@@ -1802,3 +1802,18 @@ write-up.
     contract changes, grep for every reader of it, not just the call sites
     the original bug report named.
     — *the 6.5.9 field run, 2026-12-18.*
+
+129. **The audit stream is `info!`-level, and the default `RUST_LOG`
+    filter is `warn` — a field run without `RUST_LOG=info` sees *no
+    audit records at all*, and the gate looks broken when it is only
+    unobserved.** The 6.5.9 field run's first leg "failed" for exactly
+    this reason: the relay held the copy (the host clipboard was
+    unchanged — the gate *was* working), but the `audit` target's
+    `gate=held`/`gate=released` lines were filtered out of the relay's
+    log, so there was nothing to read the state from. The docs say it
+    (`RUST_LOG=warn` silences the stream, `src/proxy/audit.rs`), and
+    the CLI has the same trap elsewhere (`--print-address` prints
+    instead of logging for it, `src/main.rs`). When verifying a
+    logging-backed feature in the field, set the log level first —
+    or verify through an observable that is not a log line.
+    — *the 6.5.9 field run, 2026-12-18.*
