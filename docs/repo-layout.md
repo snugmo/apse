@@ -267,6 +267,11 @@ things are**; behavior lives in README.md, decisions in PLAN.md.)*
   identity (uid map, PID 1, cgroup ns, hostname), the whitelist
   rootfs, the landlock floor, the network modes, the tagged socket,
   and the lifecycle (sd-notify, TERM→KILL escalation)
+- `tests/chain_sandboxed.rs` — the 6.5.9 full-chain integration test:
+  two sandboxed instances through gate relays and a shared fake
+  compositor — source `--out` → destination `--in` end to end, while a
+  third instance's read of the same selection still prompts (the
+  cross-instance auto-suckup stays closed)
 - `protocols/` — the protocol XMLs (source of `wlr_tables.rs` and the
   interface-table generator)
 - `scripts/gen_interface_table.py` — generates `src/proxy/interfaces.rs`
@@ -287,6 +292,11 @@ things are**; behavior lives in README.md, decisions in PLAN.md.)*
   `LESSONS #N` references resolve) — a manual tool, *not* a CI step
   (CI's shallow clone has no history for the hash check); external
   commits and justified false positives go in the script's lists.
+  `scripts/diag_vulkan.sh` / `scripts/diag_gpu_ioctl.sh` are the
+  in-sandbox GPU diagnostics (run with `apse run --gpu --vulkan
+  --debug`): the first probes RADV's device-access legs (card node,
+  DRM ioctls, /sys correlation), the second isolates whether the
+  failure is the device's ioctl path or RADV's init.
 - `.github/workflows/ci.yml` — the full CI gate, run on pushes to `main`
   (plus manual `workflow_dispatch`; single-developer repo, so `main` is
   the merge point and the gate for it): compile + the two table sync-checks (`wlr_tables.rs` is
