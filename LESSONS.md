@@ -1741,6 +1741,17 @@ write-up.
     hostile modes and fix them before the recursive removal.
     — *the confined Firefox run, 2026-12-17 (`f5e0a25`).*
 
+    **Addendum (2026-12-18, the 8.12 dev-VM run):** the chmod alone
+    is not enough under SELinux — the kernel's `ovl_workdir_create`
+    also leaves a `#NNNNNN` **char device** node (0,0) inside the
+    marker, and `remove_dir_all` needs `getattr` + `unlink` on it.
+    The `chr_file` denials in the audit log looked like a mis-parse
+    of the GLib atomic-write pair; they were real (a separate class
+    and object). The module needed `apse_t → tmp_t (chr_file
+    (getattr unlink))` or the scratch kept leaking (EACCES) even
+    with the chmod in place — field-verified: the leak persisted
+    until the grant landed, then every run tore down clean.
+
 126. **A `capability_set` grant for a sandbox-only path must key on
     the *current view's* existence — S and B disagree on purpose, and
     `allow_path` turns a missing path into a hard error.** The
