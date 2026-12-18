@@ -28,11 +28,22 @@ pub fn signal_mask() -> SigSet {
 }
 
 /// Block [`signal_mask`] on the calling thread and create the
-/// signalfd that receives it (`CLOEXEC`).
+/// signalfd that receives it (`CLOEXEC`, nonblocking).
+///
+/// `SFD_NONBLOCK` is required, not optional: every consumer reads
+/// with nix's `SignalFd::read_signal`, which is a **blocking** `read`
+/// that only returns `Ok(None)` on `EAGAIN` — on a blocking signalfd
+/// it parks until a signal arrives, so a single non-stop signal
+/// (e.g. the `SIGCHLD` a forked child raises) would hang a `poll`
+/// loop that expected `read_signal` to report "nothing" and fall
+/// through to its other fds. The sandbox's signal forwarder builds
+/// its own `SFD_NONBLOCK` signalfd for the same reason (`sandbox::
+/// mod`'s `signal_forwarder`).
 pub fn setup_signalfd() -> io::Result<SignalFd> {
     let mask = signal_mask();
     mask.thread_block().map_err(io::Error::other)?;
-    SignalFd::with_flags(&mask, SfdFlags::SFD_CLOEXEC).map_err(io::Error::other)
+    SignalFd::with_flags(&mask, SfdFlags::SFD_CLOEXEC | SfdFlags::SFD_NONBLOCK)
+        .map_err(io::Error::other)
 }
 
 /// `pidfd_open(2)` via the raw syscall (the `libc` crate exposes the

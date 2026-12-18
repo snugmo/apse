@@ -473,10 +473,18 @@ pub fn run(cfg: Config) -> Result<()> {
 
         // A signal asked us to stop?
         if polls[0].revents().intersects(PollFlags::IN) {
-            let siginfo = sigfd
+            // `poll` reported the signalfd readable, but the record
+            // can be gone by the time we read (a concurrent read on
+            // the same fd, or the kernel's poll/read race): a
+            // nonblocking signalfd read then returns EAGAIN → `None`.
+            // That is "nothing to act on", not a failure — fall
+            // through to the pidfd branch and re-poll.
+            let Some(siginfo) = sigfd
                 .read_signal()
                 .map_err(|e| anyhow::anyhow!("reading the signalfd: {e}"))?
-                .ok_or_else(|| anyhow::anyhow!("signalfd closed"))?;
+            else {
+                continue;
+            };
             let action = match Signal::try_from(siginfo.ssi_signo as i32) {
                 Ok(signal) => crate::sidecar::action(signal),
                 // A signal number outside nix's enum (the real-time
