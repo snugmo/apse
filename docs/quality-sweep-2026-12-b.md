@@ -1,14 +1,20 @@
 # Quality sweep B — December 2026
 
-**Status: open — findings only, nothing below is fixed yet.** A second
-sweep, run the evening of 2026-12-18 after the morning sweep
-(`docs/quality-sweep-2026-12.md`) and the 6.5.9 work landed. Same shape:
-four parallel read-only review passes (`src/proxy/`+`src/wayland/`;
-`src/sandbox/`+`src/profile/`; the rest of `src/`; tests, scripts, CI,
-packaging and doc drift), each told to skip the morning sweep's fixed
-items. Findings marked **✔** were re-checked against the code by hand
-after the review; the rest are the reviewers' traced findings, not yet
-independently confirmed — verify before fixing.
+**Status: open — trivial items fixed, the security-relevant and
+correctness findings remain.** Fixed so far (2026-12-18/19): #2, #21,
+#22, #23, #25 (the Vulkan skip and the example-profile parse), #26
+(the single-thread test default and the MSRV-in-CI check; the
+`release.yml`-tests and `check_doc_refs.py`-scope bits remain), #28,
+and the whole Nits section except `protocol::read_line`'s length cap
+and the keyringd teardown sleeps. A second sweep, run the evening of
+2026-12-18 after the morning sweep (`docs/quality-sweep-2026-12.md`)
+and the 6.5.9 work landed. Same shape: four parallel read-only review
+passes (`src/proxy/`+`src/wayland/`; `src/sandbox/`+`src/profile/`;
+the rest of `src/`; tests, scripts, CI, packaging and doc drift), each
+told to skip the morning sweep's fixed items. Findings marked **✔**
+were re-checked against the code by hand after the review; the rest
+are the reviewers' traced findings, not yet independently confirmed —
+verify before fixing.
 
 ## Gates at the time of the sweep
 
@@ -39,7 +45,8 @@ independently confirmed — verify before fixing.
    in a dir the sandbox cannot reach (`$XDG_RUNTIME_DIR/apse/`, as the arm
    socket already does) and never trust an existing file; add a test that
    a planted `.so` is not used.
-2. **✔ `src/sidecar.rs:54` (`validate_id`) — accepts `.` and `..`.** The
+2. **✔ `src/sidecar.rs:54` (`validate_id`) — accepts `.` and `..`.** *(fixed
+   in `6bd9ca0`; `src/sandbox/namespaces.rs`'s copy fixed too.)* The
    charset check allows them, so `app_state_dir` (`mounts.rs` ~:110)
    resolves to the apse state root (`.`) or its parent (`..`) — every
    app's private home, read-write, under one app id. `resolve_app_dir`
@@ -155,17 +162,19 @@ independently confirmed — verify before fixing.
     (half pair silently ignored); `--out` silently ignores `--mime` and
     `--ttl-millis`; messages say `--app/--instance` (`cli.rs:164`,
     `main.rs:675`, `focus.rs:154,224,434`). Use clap
-    `conflicts_with`/`requires`.
+    `conflicts_with`/`requires`. *(fixed in `6547fa3`.)*
 
 ## Tests, CI, packaging
 
 22. **`SANDBOX_LOCK` poisoning cascades** (`src/testutil.rs:30` users):
     one failing fork test turns every later one into "SANDBOX_LOCK
     poisoned", hiding the real cause. Recover with `e.into_inner()`.
+    *(fixed in `033be81`.)*
 23. **✔ `tests/phase0_interface_tables.rs:22-89` cannot fail** — every
     `check(name, &X)` compares a static with itself; nothing tests
     `proxy::interfaces::lookup`. `docs/repo-layout.md:263-264` overstates
     it. Fix: assert `lookup(name)` against the protocol XMLs.
+    *(fixed in `ce51bf5` — `a1_interfaces_rs_matches_the_vendor_xmls`.)*
 24. **Fixed-sleep synchronisation** — `tests/proxy_integration.rs`
     :1500,1539,2042,2191,2879,4309,4346 and `tests/chain_sandboxed.rs:812`
     wait 700–800 ms for probe records that need ≥500 ms
@@ -177,23 +186,29 @@ independently confirmed — verify before fixing.
     the arm "EOF branch" test (`tests/proxy_integration.rs:4940`) drops
     the peer *before* the poke, so it hits `EPIPE`, not EOF (and the
     poke/reply sends lack `MSG_NOSIGNAL`); `examples/apps/*.toml` are
-    never parsed by a test despite `deny_unknown_fields`; the forked
+    never parsed by a test despite `deny_unknown_fields` *(fixed in
+    `57c9470`)*; the forked
     helpers in `userns.rs:350` (waits before draining → hangs past 64 KiB)
     and `policy.rs:625-650` (panics unwind into a copy of libtest; child
-    never reaped).
+    never reaped). *(The Vulkan-skip and example-profile bits fixed in
+    `4c1c351`/`57c9470`; the arm-EOF and forked-helper bits remain.)*
 26. **CI and gates:** `release.yml` publishes on a tag without tests or
     clippy; nothing makes a local `cargo test` single-threaded (add
-    `[env] RUST_TEST_THREADS = "1"` in `.cargo/config.toml`);
+    `[env] RUST_TEST_THREADS = "1"` in `.cargo/config.toml`) *(fixed in
+    `785cfae`)*;
     `check_doc_refs.py` scans only `*.md`, so hash cites in `.yml`/`.rs`
-    go unchecked.
+    go unchecked. *(The MSRV-in-CI nit fixed in `ad8d686`; the
+    release.yml-tests and checker-scope bits remain.)*
 27. **`scripts/diag_gpu_ioctl.sh:56-57`** — the (now correctly numbered)
     `AMDGPU_INFO` probe passes a zeroed struct, which the driver likely
     rejects with `EINVAL` (unverified against kernel source): a healthy
     sandbox would print `FAIL`.
 28. **`systemd/user/apse-broker.service`** — `NotifyAccess=main` without
-    `Type=notify`, so the broker's `READY=1` is ignored.
+    `Type=notify`, so the broker's `READY=1` is ignored. *(fixed in
+    `506cd0c`.)*
 
-## Nits (comments that contradict code)
+## Nits (comments that contradict code) — *(fixed in `adb2bd1`, except
+the last two bullets)*
 
 - "fall through to the pidfd branch" where the code `continue`s:
   `dbus_proxy.rs` ~:334, `xwayland.rs` ~:479, `keyringd.rs:682`.
