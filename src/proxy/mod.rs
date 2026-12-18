@@ -148,12 +148,10 @@ impl ProxySocket {
     /// Send one complete Wayland message.
     ///
     /// Returns the number of bytes written; the caller must treat
-    /// `n < bytes.len()` as fatal (a partial send cannot be retried: if
-    /// the message carried fds, those were already handed to the
-    /// kernel's send buffer, and re-sending them would deliver them
-    /// twice). In practice a partial send cannot occur: one message is
-    /// at most 4 KiB, far below the (200 KiB-class) socket buffers of a
-    /// Unix stream pair whose peer is our own poll-driven loop.
+    /// `n < bytes.len()` as fatal: a partial send cannot be retried
+    /// (its fds were already handed to the kernel, and re-sending
+    /// would deliver them twice). In practice it cannot occur: one
+    /// message is at most 4 KiB.
     fn send(&self, bytes: &[u8], fds: &[OwnedFd]) -> io::Result<usize> {
         let flags = SendFlags::DONTWAIT | SendFlags::NOSIGNAL;
         if fds.is_empty() {
@@ -175,17 +173,12 @@ impl ProxySocket {
         let mut cmsg_buffer = RecvAncillaryBuffer::new(&mut cmsg_space);
         let mut iov = [IoSliceMut::new(buf)];
         let msg = recvmsg(self.fd.as_fd(), &mut iov, &mut cmsg_buffer, flags)?;
-        // A truncated ancillary message means the kernel dropped a
-        // file descriptor that the message stream expects: on a unix
-        // stream socket that is either the control buffer being too
-        // small (it is not — it is sized for 28) or a failed dup of
-        // a received fd, which is how a SELinux file-receive denial
-        // (the receiver must hold `file:read`/`file:write` on the
-        // object's type, checked in `security_file_receive`) presents
-        // itself. Both are silent data loss: the message bytes arrive
-        // intact and the missing fd surfaces one parse later as
-        // "references a fd that has not arrived". Fail at the point
-        // of loss, with the actual cause.
+        // A truncated ancillary message means the kernel dropped an fd
+        // the message stream expects — typically a SELinux
+        // file-receive denial (`security_file_receive`), which is
+        // otherwise silent data loss (the bytes arrive intact, the
+        // missing fd surfaces one parse later). Fail at the point of
+        // loss, with the actual cause.
         if msg.flags.intersects(ReturnFlags::CTRUNC) {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -302,15 +295,10 @@ fn lock_release_map(map: &ReleaseMap) -> MutexGuard<'_, HashMap<&'static str, Ar
 /// of an fd that will carry selection payload across this
 /// connection.
 ///
-/// The size is not known at the moment the fd crosses the boundary —
-/// the writer (the selection owner, for a forwarded `read`; the app
-/// itself, for a `send` on one of its sources) fills it *after* the
-/// message, out of band — so the relay keeps a duplicate and
-/// re-measures it (`fstat`, never a read: the data is the app's or
-/// the owner's, and the audit must not touch it) at each tick until
-/// it settles. A memfd reports a size; a pipe/socket does not (such
-/// a probe is resolved at once, without a size), and a writer that
-/// never writes leaves 0 (the record says so).
+/// The writer fills the fd *after* the message, out of band, so the
+/// relay re-measures it (`fstat`, never a read: the audit must not
+/// touch the data) until it settles. A pipe/socket is not measurable
+/// (the probe resolves at once); a writer that never writes leaves 0.
 struct SizeProbe {
     fd: OwnedFd,
     /// Whether the size is measurable at all (a memfd: yes).
@@ -397,12 +385,9 @@ struct Relay {
 
 /// One parsed message as the per-message helpers see it: the
 /// message-scoped data (direction, sender, descriptor, parsed args,
-/// raw bytes) gathered into a single value, so the helpers take one
-/// argument instead of 5–8 loose ones. References only, never owns:
-/// `sender`/`desc` are `&'static` (the interface tables live for the
-/// process), and `msg`/`raw` borrow the parse locals of
-/// [`RelayContext::forward`] — nothing here borrows the [`Relay`],
-/// so [`RelayContext`]'s disjoint-borrow property is unchanged.
+/// raw bytes) gathered into a single value. References only, never
+/// owns: nothing here borrows the [`Relay`], so [`RelayContext`]'s
+/// disjoint-borrow property is unchanged.
 struct ParsedMessage<'a> {
     /// Which way the message travels (app → proxy → compositor, or
     /// the reverse).
@@ -421,15 +406,12 @@ struct ParsedMessage<'a> {
     raw: &'a [u8],
 }
 
-/// The per-message view of a relay's shared state: the disjoint
-/// borrows [`Relay::pump`] hands to [`RelayContext::forward`] and its
-/// two helpers (the selection-write observer and the interceptor).
+/// The per-message view of a relay's shared state, borrowed from the
+/// owning [`Relay`].
 ///
-/// Each field borrows a *different* field of the owning [`Relay`]
-/// (one reference per field, disjoint mutability), so a method on the
-/// context may borrow any single field's referent at a time. The
-/// parsed sender/desc values are `&'static`, so no message ever
-/// holds a borrow into the relay across the helpers' calls.
+/// Each field borrows a *different* field of the [`Relay`] (disjoint
+/// mutability), so a method on the context may borrow any single
+/// field's referent at a time.
 struct RelayContext<'a> {
     /// The per-connection object bookkeeping: the parse target for
     /// each message, the `sender_interface`/`apply` state, and the
@@ -695,17 +677,12 @@ impl Relay {
         }
     }
 
-    /// Drain the release socketpair (the event loop wrote one poke
-    /// byte per pending arm request, possibly coalesced) and, for
-    /// each, release the matching held write, write the reply back
-    /// (a two-byte frame: `b'1'` + the selection's letter `'c'`/`'p'`
-    /// when a hold was released, `b'0'` alone when nothing was
-    /// pending), and update the shared state the release affects:
-    /// the release map (the entry now points at no hold) and the
-    /// clipboard gate's attribution (the forwarded write's echo must
-    /// be re-attributed own). The poke byte names the selection
-    /// (`'c'`/`'p'`) or is `'a'` for "the first pending, whichever
-    /// that is".
+    /// Drain the release socketpair and, for each poke byte (the
+    /// selection `'c'`/`'p'`, or `'a'` for "the first pending"),
+    /// release the matching held write and write the reply frame
+    /// (`b'1'` + the selection's letter, or `b'0'` when nothing was
+    /// pending), updating the release map and the clipboard gate's
+    /// attribution.
     fn release_held(ctx: &mut HeldCtx, up: &ProxySocket) -> Result<(), RelayEnd> {
         let mut buf = [0u8; 64];
         loop {
@@ -873,12 +850,9 @@ impl Relay {
     /// Serialize a synthetic `wl_display.error` event addressed to this
     /// connection's display object.
     ///
-    /// The shape follows what a real compositor posts for a display-level
-    /// failure — both `libwayland` (`wl_resource_post_error(
-    /// display_resource, WL_DISPLAY_ERROR_*, …)`) and wayland-backend
-    /// (`Client::post_display_error`) emit it from the display object,
-    /// with the `object_id` argument also naming the display:
-    /// `error(object_id, code, message)`.
+    /// The shape follows what a real compositor posts for a
+    /// display-level failure: `error(object_id, code, message)`, with
+    /// the `object_id` also naming the display.
     fn display_error(tables: &ObjectTables, code: u32, message: &str) -> Result<Vec<u8>, RelayEnd> {
         let (opcode, _) = WL_DISPLAY_INTERFACE
             .events
@@ -949,13 +923,9 @@ impl<'a> RelayContext<'a> {
 
         // The parse validates the message against the signature and
         // consumes the fds that belong to it. A datagram can carry
-        // several complete messages, each with its own fds (a
-        // client's or compositor's flush batches all buffered
-        // messages and all buffered fds into one `sendmsg`; `recv`
-        // collected them in arrival order, ahead of this loop):
-        // this message takes the next `take` fds from the *front*
-        // of the queue — the ones it sent first — and the remainder
-        // is left for the messages after it.
+        // several complete messages, each with its own fds: this
+        // message takes the next `take` fds from the *front* of the
+        // queue — the ones it sent first.
         let n_fds = desc
             .signature
             .iter()
@@ -1054,18 +1024,6 @@ impl<'a> RelayContext<'a> {
 
     // ---- Phase 6 + 9: a selection write or clear (the app's
     // `set_selection`). ----
-    // A client `set_selection` with a non-NULL source places data
-    // on that selection — the one direction that moves data *out*
-    // of the sandbox (the read-gate below covers the reverse); a
-    // NULL source clears it. Here: one audit record per event (the
-    // `set` records the *declaration*; the payload is served later
-    // as `serve` records, which is where its size is measured), a
-    // fire-and-forget copy-out notification for a `set` only
-    // (fail-open; rate-limited to one per selection per window),
-    // and the Phase 6.5.9 hold. A source `destroy` of a held write
-    // expires it — the data it names is gone. A *held* `set` was
-    // the only write the relay never forwarded, so its source
-    // object is still alive and can be destroyed.
     fn observe_selection_write(&mut self, parsed: &ParsedMessage) -> bool {
         if let Some((selection, write)) =
             ClipboardGate::set_selection(parsed.dir, parsed.sender, parsed.desc, parsed.msg)
@@ -1079,16 +1037,10 @@ impl<'a> RelayContext<'a> {
                         Some(Argument::Object(id)) => *id,
                         _ => 0,
                     };
-                    // Phase 6.5.9: with the copy-out gate active, a
-                    // `set` of the clipboard or the primary selection
-                    // is *held* — stored here, audited `gate=held`,
-                    // and never forwarded (the compositor never sees
-                    // it, so the host selection stays what it was and
-                    // the data never leaves the sandbox until a
-                    // release). A new copy replaces the pending one.
-                    // The tripwire still fires on the hold. A `drag`
-                    // `set` (a `start_drag`) is out of scope and
-                    // stays pass-through.
+                    // Phase 6.5.9: with the gate active, the `set` is
+                    // *held* — audited `gate=held`, never forwarded
+                    // until a release. A new copy replaces the pending
+                    // one. A `drag` `set` stays pass-through.
                     let mut held = false;
                     if !matches!(selection, "drag")
                         && let Some(g) = self.gate.as_mut()
@@ -1124,15 +1076,12 @@ impl<'a> RelayContext<'a> {
                         fire_copy_out_notification(self.clipboard, self.broker, selection);
                     }
                     if held {
-                        // The held write is not forwarded (the
-                        // compositor never sees it), so undo the
-                        // pending attribution `observe` set just
-                        // before: leaving it set would make the next
-                        // `data_offer` — a *foreign* one — mis-
-                        // attribute own (a read-gate bypass). And
-                        // point the release map's entry for this
-                        // selection at this relay's release end (a
-                        // new copy replaces the previous entry).
+                        // The held write is not forwarded, so undo
+                        // the pending attribution `observe` set:
+                        // leaving it set would mis-attribute the next
+                        // (foreign) `data_offer` own — a read-gate
+                        // bypass. And point the release map's entry
+                        // at this relay's release end.
                         self.clipboard.cancel_pending(selection);
                         if let (Some(map), Some(g)) = (self.release_map, self.gate.as_ref()) {
                             lock_release_map(map).insert(selection, g.release_write.clone());
@@ -1198,19 +1147,11 @@ impl<'a> RelayContext<'a> {
         false
     }
 
-    // ---- Phase 2 + 3 (+ 5): the interceptors. ----
-    // Only `wl_registry` and the `receive` requests of the two
-    // selection protocols are decided on; everything else is a
-    // straight pass-through. Phase 2 (the global allowlist) rejects
-    // a `bind` of a hidden global with a fatal `invalid_object`;
-    // Phase 3 (the receive-gate) consumes a `receive` of a foreign
-    // selection silently under `deny` (the app's fd stays empty —
-    // an empty read, not a crash). See [`RelayContext::intercept`].
     /// The interceptors (Phase 2+3+5+6+9): the selection read gate,
     /// the serve audit (the copy-out), and the global allowlist.
     /// Everything not matched is forwarded. (`down` is the socket
     /// the injected `wl_display.error` of a rejected `bind` goes
-    /// back on; it is the connection, not message state.)
+    /// back on.)
     fn intercept(
         &mut self,
         down: &ProxySocket,
@@ -1359,15 +1300,10 @@ impl<'a> RelayContext<'a> {
         sender: &Interface,
         msg: &Message<u32, OwnedFd>,
     ) -> Result<ForwardAction, RelayEnd> {
-        // Phase 9: audit the serve. A `send(mime, fd)` on the
-        // app's source object is the compositor telling the app
-        // to write its own data for a requester's read — the
-        // per-mime byte flow behind a `set`/`start_drag`. The
-        // data is the app's (a copy-out), so the origin is `own`
-        // and there is no gate; we record the mime, the fd's
-        // class, and (when measurable) the size the app writes.
-        // The event is always forwarded (the app is entitled to
-        // it; no interceptor drops a `send`).
+        // A `send(mime, fd)` on the app's source object is the
+        // compositor telling the app to write its own data for a
+        // requester's read — a copy-out, origin `own`, no gate.
+        // The event is always forwarded.
         let selection = if sender.name == "zwp_primary_selection_source_v1" {
             "primary"
         } else {

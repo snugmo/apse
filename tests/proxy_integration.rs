@@ -2839,11 +2839,10 @@ fn drag_serve_is_audited_as_drag() {
 // Two fd-bearing messages in one datagram
 // ------------------------------------------------------------------------
 //
-// Regression test (write-up: `docs/postmortems/fd-swap-fix-plan.md`,
-// LESSONS.md #1–#3): `Relay::forward()` must hand the i-th message
-// the i-th fd in arrival order, because a flush sends every buffered
-// message *and* fd in one `sendmsg` (a multi-mime paste is two
-// `receive`s with two fds in one datagram).
+// Regression test (write-up: `docs/postmortems/fd-swap-fix-plan.md`):
+// `Relay::forward()` must hand the i-th message the i-th fd in
+// arrival order, because a flush sends every buffered message *and*
+// fd in one `sendmsg`.
 //
 // Driven through the real three-party path: the fake compositor
 // (`Srv4`) announces two `wl_data_offer`s, one per mime, each with
