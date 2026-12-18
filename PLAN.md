@@ -12,6 +12,7 @@ Current: **v2.39** (proposed 2026-12-14). The latest landed work is **task 8.12*
 - **Phase 9** (the architecture quality sweep — complete 2026-12-11: `21b659d`, `766470e`+`7605d1d`, `9ba02e0`, `b9e61da`+`abd6386`, `527a63b` (9.5, decision #55), docs follow-through; the `proxy_integration.rs` test-file split parked; see §7).
 - **6.4** (the varlink tier) — parked until a released systemd ships `PIDs` in scope contexts (re-checked 2026-11-04: v263 still in development; Fedora 45's 262.1 has no user-bus varlink socket).
 - **6.5.9** (the per-instance copy-out gate) — implemented and tested (v2.38); remaining: live-desktop field verification (`arm --out --focus`, the two-sandboxed-instance full chain, the notification UX) and the confined-mode SELinux treatment of the parent-level arm socket (cf. decision #48). Deferred denial classes (user's call, accepted — not sandbox use cases): fish's completion *executing* the enumerated *daemon/init* admin tools (the v2.32 `application_exec_type` grant covers the dedicated user-tool types, so only the excluded daemon/init remainder stays denied), the `find /` class, the metadata sweeps (`getfattr -R`; the python3 man readlink sweep), and the `ping`/`traceroute` raw/ICMP socket class (a sniffing capability in a shared netns — a separate policy decision if it ever becomes a use case).
+- **Phase 12** (device passthrough — WebAuthn/FIDO2 keys and conditional-access camera/mic) — parked feature idea recorded 2026-12-18 in §7 (Phase 12); not scheduled, no decisions made yet.
 - **Revisit later:** splitting `README.md` (now ~1000 lines / 10 sections) into multiple files — parked until a few more tasks land; the reasoning (one coherent architecture/threat-model doc, the `docs/` layer already absorbs depth, the split cost is anchor/link breakage) and the likely first candidates (the procedural "Running the relay" / "Adding an app" sections, and the opinion-essay flatpak comparison) are recorded in the 2026-12-17 conversation — re-assess size and section roles once the next batch of tasks is in.
 
 The podman/quadlet layer is deleted (`9a909ec`); the remaining container-era artifacts (`docker-bake.hcl`, `systemd/`, `selinux/`) are deleted in the same rework. Containment moves into the `apse` binary itself: it becomes a CLI tool that, per app, creates Linux namespaces, builds a private rootfs, applies landlock + seccomp via the [`nono`](https://docs.rs/nono) library, and `exec()`s the app — with `apse` itself staying on the host as the **supervisor** (tagged Wayland socket, seccomp-notify handler, signal forwarding, systemd integration). systemd integration and SELinux policy are written **from scratch** in later phases.
@@ -906,6 +907,71 @@ The clipboard branch built the `--proxy` relay and the host-side broker as its o
   wiring is display-agnostic, but no field target yet); GLX/EGL
   (`--gpu` already carries the DRI drivers for the Gallium path; a
   `--gl` analogue would be the same shape if ever wanted).
+
+### Phase 12 — Device passthrough: WebAuthn/FIDO2 and conditional-access AV devices (proposed 2026-12-18; not scheduled)
+
+> Parked feature idea from the 2026-12-17 Chromium field run (the app_dir
+> discovery test): two device classes a browser app needs that today's
+> whitelist rootfs simply does not carry. Recorded so the thinking survives;
+> no design decisions made yet — the shape below is a starting sketch, not a
+> plan.
+
+**The gap today.** `/dev` is a fresh tmpfs with a fixed node set (the
+standard nodes + `/dev/dri` with `--gpu` + `/dev/shm`); `/run/udev` is not
+carried at all. So a sandboxed browser sees no hardware security key and no
+camera/microphone — WebAuthn sign-in and video calls are impossible,
+independently of any policy question.
+
+**WebAuthn / FIDO2 (at least for browser apps).** The token classes and
+what each needs:
+
+- **USB HID security keys** (YubiKey etc.): the device nodes
+  (`/dev/hidraw*`, possibly `/dev/bus/usb/...`) bind-mounted in, plus
+  **udev** — Chromium's WebAuthn flow discovers keys through udev, and
+  without `/run/udev` the enumeration fails even with the nodes present.
+  The udev *daemon* stays host-side (it is a host service); the sandbox
+  needs the udev **database/run dir** (`/run/udev`) read-only, and the
+  nodes pre-bound by apse (the app cannot run udevadm-trigger to renumber
+  them).
+- **FIDO2 over NFC** (`/dev/nfc*` — rare, same bind shape).
+- **Platform authenticators** (fingerprint/Windows Hello analogues): these
+  arrive over D-Bus (`org.freedesktop.credentials` / the portal
+  `org.freedesktop.portal.Secret`-shaped interfaces) — that is the **6.6
+  bridge's** territory, not a `/dev` problem; note the dependency if this
+  phase ever grows that half.
+- **Policy angle:** the bind is opt-in per profile (a `devices`/
+  `webauthn` field, say), never automatic — a security key is a
+  *credential* surface, and exposing it to every app by default would be
+  the wrong default. The consent story (which app may ask for a key)
+  likely rides the existing broker/prompt machinery if it ever needs a
+  prompt.
+
+**Conditional access to audio/video devices** (the second idea): a webcam
+for video calls, a microphone — per-app, per-device *conditional* access:
+
+- **V4L2 cameras** (`/dev/video*`) and **ALSA/PulseAudio/PipeWire**
+  endpoints. The audio half is mostly a **bus** problem, not a `/dev`
+  problem: PipeWire/Pulse reach the app over the session bus (or a
+  private bus — the 6.6 keyring shape extends naturally), and the portal
+  route (`org.freedesktop.portal.Access`/the screen-share/camera
+  portals) is the desktop-standard conditional-access mechanism — again
+  the bridge's territory.
+- The `/dev` half is 
+
+- The `/dev` half is the same bind shape as the security keys
+  (`/dev/video*`, `/dev/snd/*`), and the *conditional* part (which app,
+  which device, with consent) wants the same per-profile opt-in + broker
+  prompt machinery as WebAuthn.
+- **The conditional-access question to answer first:** does the user want
+  apse to *enforce* per-device consent (a prompt per camera open), or just
+  *expose* devices per profile and let the app's own portal/policy layer
+  (Chromium's own camera permission UI) do the consent? The former is a
+  new seccomp/landlock mediation point; the latter is mostly plumbing.
+
+**Dependencies this phase would land on:** the 6.6 bus bridge (portal/
+D-Bus-mediated authenticators and audio), the broker's prompt machinery
+(if consent prompts are wanted), and the `--gpu` device-bind precedent
+(the nodes-are-bound-not-mknod'd pattern, decision #19/#54).
 
 ### Phase 11 — Instance discoverability (proposed 2026-12-14; decision #58)
 
