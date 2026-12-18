@@ -8,7 +8,7 @@
 # - Ubuntu 24.04+ runners enable kernel.apparmor_restrict_unprivileged_userns
 #   =1, which denies the sandbox's uid/gid map; the sysctl step disables
 #   it hard so the suite can't silently skip. The seccomp `sendmsg` deny
-#   tests (`supervise.rs`'s msghdr tests, f958a97) are conditional on
+#   tests (`supervise.rs`'s msghdr tests, c850dfb) are conditional on
 #   this knob too: where the environment refuses, they skip — a green
 #   suite alone does not prove they ran.
 # - The test step runs single-threaded: several tests mutate the

@@ -73,9 +73,9 @@ skip with a printed reason, never fail.
 Mitigation: every test arms a watchdog (a thread that `kill`s the fake
 children after N seconds) so a regression fails instead of hanging CI —
 the same lesson as the `spawn_lifecycle` read deadline fixed in
-`7a930cf`.
+`f310daa`.
 
-### Task 1 outcome (2026-12-18, commits `c768315` + `9443f6c`)
+### Task 1 outcome (2026-12-18, commits `479b3be` + `2b4216d`)
 
 Done, with three deviations worth recording:
 
@@ -85,7 +85,7 @@ Done, with three deviations worth recording:
   `dbus_proxy`'s (same signalfd+pidfd shape, same exit-code mapping),
   which the `dbus_proxy` harness covers. The one xwayland change is
   the shared signalfd-race fix below.
-- **Two production bugs found and fixed first** (`c768315`): the
+- **Two production bugs found and fixed first** (`479b3be`): the
   signalfd was built without `SFD_NONBLOCK` while every consumer reads
   with nix's *blocking* `read_signal` (a child's SIGCHLD could park the
   loop forever), and the three loops treated a `None` signalfd read as
@@ -164,7 +164,7 @@ have none:
   assert the handler returns "no answer" promptly when the peer closes
   without acking (the harness can close the write end immediately;
   assert the elapsed time is well under `ARM_REPLY_TIMEOUT`).
-- The `sendmsg` deny test from `f958a97` **skips** where the
+- The `sendmsg` deny test from `c850dfb` **skips** where the
   environment refuses seccomp/userns — that is correct but means CI
   coverage depends on the AppArmor knob. Add the skip reason to the
   CI log parsing? No — instead, note in `ci.yml`'s header comment that

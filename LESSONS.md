@@ -1785,7 +1785,7 @@ write-up.
     record can be consumed between the two), so `None` means "nothing
     to act on, re-poll" — treating it as "the fd is closed" killed the
     loop on a race that happens under load. Both fixed in
-    `fds::setup_signalfd` and the three loops (`c768315`). The test
+    `fds::setup_signalfd` and the three loops (`479b3be`). The test
     harness's own lesson: a forked child inherits the parent's *blocked*
     signal mask and ignores the teardown's SIGTERM — clear the mask
     **before** the fork (`testutil::unblock_all`), never in the child's
@@ -1794,7 +1794,7 @@ write-up.
 
 128. **A fix to a shared contract must chase *every* consumer, not just
     the ones in the diff.** LESSONS #127's `None`-means-re-poll fix landed
-    in `fds::setup_signalfd` and the three satellite loops (`c768315`) but
+    in `fds::setup_signalfd` and the three satellite loops (`479b3be`) but
     left the two shared proxy consumers behind: `handle_signal` still mapped
     the nonblocking read's `Ok(None)` to a fatal "signalfd closed" and
     `run_signal_loop` read without polling first — so every `apse wayland`

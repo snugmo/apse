@@ -189,7 +189,7 @@ pub fn unblock_all() -> libc::sigset_t {
 
 /// RAII watchdog for the fork-based loop tests: SIGKILLs the given
 /// pids after 5 s unless stopped first, so a hung loop fails instead
-/// of hanging CI (the `7a930cf` lesson — every fork test arms one).
+/// of hanging CI (the `f310daa` lesson — every fork test arms one).
 /// On `Drop` the watchdog is disarmed, so a passing test does not
 /// stall the runtime's thread-join at exit for the full delay.
 pub struct Watchdog {
