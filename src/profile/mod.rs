@@ -276,6 +276,33 @@ mod tests {
     }
 
     #[test]
+    fn the_example_profiles_parse() {
+        // The shipped examples are user-facing templates: a field the
+        // schema rejects (deny_unknown_fields) or a typo'd key would
+        // turn the copy-paste workflow into a hard error on first use.
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/apps");
+        let mut checked = 0;
+        let entries = std::fs::read_dir(dir).expect("reading examples/apps");
+        let mut paths: Vec<_> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x == "toml"))
+            .collect();
+        paths.sort();
+        assert!(!paths.is_empty(), "examples/apps holds no TOML");
+        for path in paths {
+            let s = std::fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("reading {}: {e}", path.display()));
+            let p: Profile =
+                toml::from_str(&s).unwrap_or_else(|e| panic!("parsing {}: {e}", path.display()));
+            // The examples are meant to be runnable as-is.
+            assert!(p.gpu, "{} must set gpu = true", path.display());
+            checked += 1;
+        }
+        assert!(checked >= 3, "expected the chrome/firefox/discord examples");
+    }
+
+    #[test]
     fn the_home_field_is_rejected() {
         // Decision #44: the private home is the only mode (task 8.9),
         // so the removed `home` field is a hard parse error — the
