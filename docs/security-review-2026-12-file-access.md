@@ -50,9 +50,16 @@ the sandbox read-write (`src/sandbox/mounts.rs:914` → `:1228`, Landlock RW
 at `src/sandbox/policy.rs:179`); `src/xwayland.rs:323,340-347` puts it in
 Xwayland's `LD_PRELOAD`. The `.c` can also be swapped before `cc` runs.
 Defeats every layer (host process, user's full privileges; in confined
-mode it runs as `xserver_t`). **Fix:** build in a host-only dir
-(`$XDG_RUNTIME_DIR/apse/`), never reuse an existing file. **Live:** plant a
-`.so` with a constructor that writes a marker, restart the xwayland sidecar.
+mode it runs as `xserver_t`). Confined mode does **not** stop it either:
+`relabel_if_needed` relabels the planted file *to* `apse_shim_t`, which is
+exactly what makes it mappable. Works within one session if the xwayland
+sidecar restarts, otherwise on the next run that reuses the dir. (The
+supervisor's own shim, `src/sandbox/mod.rs:318`, is preloaded only into
+the app — harmless.) **Fix:** never reuse; compile into a dir the app
+cannot reach (`$XDG_RUNTIME_DIR/apse/`, or the `/var/tmp/.apse/<inst>`
+scratch) with `O_NOFOLLOW`, or embed the shim at build time. **Live:**
+from inside, `cc -shared -fPIC -o $XDG_RUNTIME_DIR/pdeathsig-restore-15.so`
+a constructor that writes a marker file, then restart the xwayland sidecar.
 
 ### S2 — `apse dbus-proxy` defaults to a full pass-through of the host session bus — ✔ code
 `src/dbus_proxy.rs:125-139`: `--filter` is only passed when rules exist;
@@ -157,14 +164,18 @@ Jupyter (often tokenless → host exec), JetBrains' built-in server
 listeners; `/proc/net/{tcp,unix}` is the host's (recon). The README lists
 egress as residual risk but not *loopback into the user's own services*.
 **Fix:** nono already supports Landlock V4 `tcp_connect_ports`/ProxyOnly
-(nono `src/sandbox/linux.rs:1476-1560`); default to 80/443 only or a host
+(`sandbox/linux.rs:1476-1560` in the nono crate); default to 80/443 only or a host
 proxy that refuses loopback/RFC1918; better, a private netns via
 `pasta --no-map-gw`. **Live:** `curl -s localhost:9222/json`,
 `bash -c 'echo >/dev/tcp/127.0.0.1/63342'`.
 
-### S11 — Host-side writes follow symlinks the app plants — ✔ code (partial; full audit pending)
+### S11 — Host-side writes follow symlinks the app plants — ✔ code (full audit done)
 Host-side code with the user's full privileges writes into app-writable
-dirs through `std::fs::write`/`set_permissions`, which follow symlinks:
+dirs through `std::fs::write`/`set_permissions`, which follow symlinks.
+The two app-writable host sinks are the per-app state tree (persistent,
+and **shared by every instance-id of the app-id**, so a still-running
+instance can plant and a sibling instance's start triggers it, all in one
+session) and the per-instance runtime dir:
 - `write_fontconfig_hook` → `write_etc_file`
   (`src/sandbox/mounts.rs:700-712`, `:532`) on
   `<state>/config/fontconfig/fonts.conf`; the app plants
@@ -175,12 +186,39 @@ dirs through `std::fs::write`/`set_permissions`, which follow symlinks:
 - `prepare_app_state` (`:122-147`) `create_dir_all` + chmod 0700 under
   `<state>/home/<.config, .local/...>`.
 
+- `relabel_to` (`src/sandbox/mounts.rs:190`, used by `relabel_state_tree`
+  over all apps' trees) and the keyring tree relabel in `src/keyring.rs`
+  use `setxattr`/`getxattr` (follow symlinks), not `lsetxattr`. The walk
+  skips symlink entries and only ever writes the correct label, so the
+  residual is a dir→symlink swap race. Confined mode only; low.
+
 Content is fixed, so this is destruction/chmod of arbitrary user files
 (integrity, and 0644 on a private key exposes it to other local users),
-not direct read-exfil. **Fix:** fd-relative ops with `O_NOFOLLOW` /
-`openat2(RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS)`, or write to a temp file
-and `rename` over. A full audit of every host-side op on app-writable
-paths is in progress — see "Pending" below.
+not direct read-exfil. `write_etc_file`'s EACCES self-heal unlinks the
+link and rewrites, so the clobber lands only when the target is already
+user-writable. Confined mode blocks the state-tree writes/chmods (`apse_t`
+can't write `user_home_t`/`ssh_home_t`); unconfined runs have nothing.
+**Fix:** resolve every state-tree/runtime-dir path fd-relative from an
+`O_PATH` handle on its root with
+`openat2(RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS)`, `fchmod` on the opened fd,
+`lsetxattr`. **Live:** plant `~/.config/fontconfig/fonts.conf -> ~/marker`
+inside, run the app-id again, check `stat ~/marker`.
+
+Ruled out by the audit (all host-side, verified by reading): app_dir
+discovery (resolved against the real home, which the app cannot write);
+keyring passphrase and dirs (bound only into the daemon sandbox;
+`ensure_default_passphrase` uses an lstat guard + `O_EXCL`); scratch
+teardown under `/var/tmp/.apse/<inst>` (not app-reachable);
+`sweep_runtime_dir`/teardown (lstat + non-following `remove_file`); the
+dbus-proxy/xwayland socket and auth chmods (target files the sidecar just
+created; worst case a benign chmod); `ensure_xdir`'s `remove_dir_all`
+(std refuses a top-level symlink); `focus.rs`/`ps.rs` (read-only).
+
+Functional side note: the user-fonts overlay (`bind_user_fonts`) runs
+*after* the step-5 home bind, so `$HOME/.fonts`/`$XDG_DATA_HOME/fonts`
+resolve into the **private** tree — it overlays the app's own fonts, not
+the host's, contrary to its doc comment and README item 10a. Not a leak;
+probably a feature bug. **Live:** compare `fc-list` inside and outside.
 
 ### S12 — App id `.` / `..` aliases the state root — ✔ code
 `src/sidecar.rs:54` `validate_id` accepts `.` and `..`;
@@ -204,7 +242,7 @@ deny the three syscalls. **Live:** `keyctl show @s` inside the sandbox.
 ### S14 — The seccomp supervisor is not a read layer — ✔ code
 `BASE_READ` grants `/` Read (`src/sandbox/policy.rs:27`) and nono's
 `path_covered_with_access` is a component-wise `starts_with`
-(nono `src/capability.rs:2044`), so every read-mode open passes; paths
+(`capability.rs:2044` in the nono 0.83 crate), so every read-mode open passes; paths
 aren't normalized. Traced: only `openat`/`openat2` are trapped (legacy
 `open`, `creat`, `execve` never), and `SECCOMP_USER_NOTIF_FLAG_CONTINUE`
 (`src/sandbox/supervise.rs:484`) makes every check a TOCTOU. README lists
@@ -218,8 +256,8 @@ The supervisor checks the sockaddr then `CONTINUE`s
 (`src/sandbox/supervise.rs:540-570`); a second thread swaps `sun_path` to
 an abstract name before the kernel's own copy. Under the default
 `ipc="shm"` on ABI ≥ 6, Landlock's abstract scope still blocks it.
-`ipc="full"` (or an older kernel) drops the scope with no warning (nono
-`src/sandbox/linux.rs:1078`), leaving the racy check alone in front of the
+`ipc="full"` (or an older kernel) drops the scope with no warning
+(`sandbox/linux.rs:1078` in the nono crate), leaving the racy check alone in front of the
 host's abstract sockets in the shared netns: sway's own Xwayland
 (`@/tmp/.X11-unix/X0`, typically no Xauthority → keylog/screenshots of all
 X clients), D-Bus, ibus. **Fix:** require ABI ≥ 6 or fail; always request
@@ -299,14 +337,6 @@ README says the module can't do today) or per-app types.
 - apse's own handoff fds (notify fd, pipes, socketpair) are CLOEXEC or
   closed before exec.
 - Landlock is `HardRequirement` for filesystem rules.
-
-## Pending
-
-- **Full host-side symlink/TOCTOU audit** (S11 is the partial result): every
-  host-side op on the state tree, the runtime dir, scratch cleanup,
-  relabel, the Xwayland `x/` dir and auth file, the keyring `bus/` dir, and
-  bind sources/targets resolved through the private home before the chroot.
-  To be appended when the review pass reports.
 
 ## Suggested VM test plan (order)
 
