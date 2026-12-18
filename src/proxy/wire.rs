@@ -175,6 +175,9 @@ pub fn write_message(
     fn write_buf(u: u32, payload: &mut [u8]) -> Result<&mut [u8], Error> {
         if payload.len() >= 4 {
             let (head, tail) = payload.split_at_mut(4);
+            // The wire is little-endian by protocol; a big-endian host
+            // would need this changed — no CI target exists to catch a
+            // regression there.
             head.copy_from_slice(&u.to_le_bytes());
             Ok(tail)
         } else {
@@ -226,6 +229,9 @@ pub fn write_message(
     }
 
     let wrote_size = orig_payload_len - payload.len();
+    // Both header words: little-endian by protocol, same as every other
+    // word — a big-endian host would need these changed, and no CI
+    // target exists to catch a regression there.
     header[..4].copy_from_slice(&msg.sender_id.to_le_bytes());
     header[4..]
         .copy_from_slice(&(((wrote_size as u32) << 16) | u32::from(msg.opcode)).to_le_bytes());
