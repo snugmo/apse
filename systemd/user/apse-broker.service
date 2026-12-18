@@ -22,6 +22,11 @@ After=apse-broker.socket
 
 [Service]
 ExecStart=/usr/local/bin/apse broker --socket-activation
+# The broker sends READY=1 after it binds its listener; without
+# Type=notify systemd ignores it and considers the unit "active" as
+# soon as ExecStart forks, so a proxy could connect before the
+# broker is serving.
+Type=notify
 NotifyAccess=main
 # The broker talks to (a) the proxies' connections on its own socket
 # and (b) the user's one-shot decision writers — both Unix sockets.
