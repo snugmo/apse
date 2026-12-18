@@ -683,7 +683,9 @@ pending canonicalization; when editing one, update the other.)*
   the standard Chromium-in-a-sandbox workaround) plus the materialized
   `resolv.conf` (decision #61 — the dangling systemd-resolved symlink
   broke every DNS lookup in the sandbox; found by the Goose field run —
-  pending the dev-VM verification of `llm.r5t.eu` resolving) plus the
+  the mechanism is dev-VM verified 2026-12-18: an in-sandbox lookup
+  resolves through the materialized file; the field run's original
+  canary hostname no longer resolves anywhere) plus the
   `app_dir` profile field (decision #63 — a standalone app dir
   rename-bound read-only at `/opt/apse/<app-id>`, the flatpak `/app`
   idea; **field-verified** on the dev VM enforcing — zero AVCs,
