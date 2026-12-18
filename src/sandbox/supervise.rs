@@ -614,20 +614,35 @@ fn socket_op_allowed(caps: &CapabilitySet, path: &Path, op: UnixSocketOp) -> boo
 /// Non-UNIX or unnamed (connected) sends pass through.
 fn handle_send(fd: RawFd, notif: &SeccompNotif, caps: &CapabilitySet) -> Result<()> {
     let pid = notif.pid;
-    // One or more (name_ptr, namelen) pairs; a `None` entry means the
-    // send carried no destination (a connected socket) and is fine.
-    let dests: Vec<Option<(u64, u64)>> = match notif.data.nr {
-        SYS_SENDTO => vec![Some((notif.data.args[3], notif.data.args[4]))],
-        SYS_SENDMSG => vec![read_msghdr_dest(pid, notif.data.args[1]).unwrap_or(None)],
-        SYS_SENDMMSG => {
-            read_mmsghdr_dests(pid, notif.data.args[1], notif.data.args[2]).unwrap_or_default()
-        }
-        _ => Vec::new(),
-    };
     let op_name = match notif.data.nr {
         SYS_SENDTO => "sendto",
         SYS_SENDMSG => "sendmsg",
         _ => "sendmmsg",
+    };
+    // One or more (name_ptr, namelen) pairs; a `None` entry means the
+    // send carried no destination (a connected socket) and is fine.
+    // A *read error* is not "no destination" — the destination exists
+    // but is unreadable, so fail closed like the connect/bind path
+    // does, never fail open.
+    let dests: Vec<Option<(u64, u64)>> = match notif.data.nr {
+        SYS_SENDTO => vec![Some((notif.data.args[3], notif.data.args[4]))],
+        SYS_SENDMSG => match read_msghdr_dest(pid, notif.data.args[1]) {
+            Ok(dest) => vec![dest],
+            Err(e) => {
+                log::info!("supervisor: deny {op_name} (unreadable msghdr: {e}): EACCES");
+                return respond_notif_errno(fd, notif.id, libc::EACCES)
+                    .map_err(anyhow::Error::from);
+            }
+        },
+        SYS_SENDMMSG => match read_mmsghdr_dests(pid, notif.data.args[1], notif.data.args[2]) {
+            Ok(dests) => dests,
+            Err(e) => {
+                log::info!("supervisor: deny {op_name} (unreadable msgvec: {e}): EACCES");
+                return respond_notif_errno(fd, notif.id, libc::EACCES)
+                    .map_err(anyhow::Error::from);
+            }
+        },
+        _ => Vec::new(),
     };
 
     for dest in &dests {
@@ -689,7 +704,7 @@ mod tests {
     use crate::sandbox::userns::tests::{ChildOut, run_in_child};
     use crate::sandbox::{SandboxConfig, run_sandboxed};
     use std::ffi::OsString;
-    use std::io::{Read, Write};
+    use std::io::{self, Read, Write};
     use std::os::unix::net::UnixListener;
 
     /// A minimal `log` sink on stderr (first test to run installs it;
@@ -967,6 +982,199 @@ mod tests {
             out.contains("BOUND"),
             "the bind must be allowed:\n{out}\n{err}"
         );
+    }
+
+    /// Classify a trapped send's result for the fail-closed probe:
+    /// `EACCES` = the supervisor denied; `EFAULT` = the notification
+    /// was continued and the kernel tripped over the bogus pointer
+    /// (a fail-open regression); anything else = the unexpected.
+    fn classify_send_result(rc: isize) -> String {
+        if rc >= 0 {
+            return "PASSED-THROUGH".to_string();
+        }
+        let e = io::Error::last_os_error();
+        if e.raw_os_error() == Some(libc::EACCES) {
+            "EACCES".to_string()
+        } else if e.raw_os_error() == Some(libc::EFAULT) {
+            "EFAULT".to_string()
+        } else {
+            format!("OTHER-ERRNO {}", e.raw_os_error().unwrap_or(-1))
+        }
+    }
+
+    /// A `sendmsg`/`sendmmsg` whose msghdr/msgvec the supervisor
+    /// cannot read must fail closed (EACCES), not degrade to "no
+    /// destination" — finding #5 of
+    /// `docs/quality-sweep-2026-12.md` (the fail-open shape).
+    ///
+    /// End-to-end: a forked child installs a `SECCOMP_RET_USER_NOTIF`
+    /// filter trapping sendmsg/sendmmsg and forks a sender that issues
+    /// both syscalls with a **deliberately unmapped** msghdr/msgvec
+    /// pointer (address 1 — no `/proc/<pid>/mem` read of it can
+    /// succeed, whatever the ambient ptrace rules). The child's main
+    /// thread services each notification with `handle_send` — exactly
+    /// the production call — and the sender reports what the syscall
+    /// returned: `EACCES` = the supervisor denied (correct);
+    /// `EFAULT` = the notification was continued and the kernel
+    /// tripped over the bogus pointer — the fail-open regression this
+    /// test guards against.
+    #[test]
+    fn sendmsg_with_unreadable_msghdr_is_denied_not_passed() {
+        if !crate::sandbox::userns::tests::unprivileged_userns_supported() {
+            eprintln!("    skipped: unprivileged userns unavailable in this environment");
+            return;
+        }
+        let (code, out, err) = run_in_child(|o: &mut ChildOut| -> i32 {
+            // Trap sendmsg/sendmmsg with USER_NOTIF; allow the rest.
+            // Jump offsets are relative to the *following*
+            // instruction (nono's own convention).
+            const SECCOMP_DATA_NR_OFFSET: u32 = 0;
+            const SECCOMP_RET_USER_NOTIF: u32 = 0x7fc0_0000;
+            const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
+            const SECCOMP_FILTER_FLAG_NEW_LISTENER: u32 = 1 << 3;
+            const SECCOMP_SET_MODE_FILTER: u32 = 1;
+            let mut prog: Vec<libc::sock_filter> = vec![
+                libc::sock_filter {
+                    code: libc::BPF_LD as u16 | libc::BPF_W as u16 | libc::BPF_ABS as u16,
+                    jt: 0,
+                    jf: 0,
+                    k: SECCOMP_DATA_NR_OFFSET,
+                },
+                libc::sock_filter {
+                    code: libc::BPF_JMP as u16 | libc::BPF_JEQ as u16 | libc::BPF_K as u16,
+                    jt: 2,
+                    jf: 0,
+                    k: libc::SYS_sendmsg as u32,
+                },
+                libc::sock_filter {
+                    code: libc::BPF_JMP as u16 | libc::BPF_JEQ as u16 | libc::BPF_K as u16,
+                    jt: 1,
+                    jf: 0,
+                    k: libc::SYS_sendmmsg as u32,
+                },
+                libc::sock_filter {
+                    code: libc::BPF_RET as u16 | libc::BPF_K as u16,
+                    jt: 0,
+                    jf: 0,
+                    k: SECCOMP_RET_ALLOW,
+                },
+                libc::sock_filter {
+                    code: libc::BPF_RET as u16 | libc::BPF_K as u16,
+                    jt: 0,
+                    jf: 0,
+                    k: SECCOMP_RET_USER_NOTIF,
+                },
+            ];
+            let fprog = libc::sock_fprog {
+                len: prog.len() as u16,
+                // SAFETY: the kernel copies the program out before
+                // `seccomp(2)` returns; `prog` outlives the call.
+                filter: prog.as_mut_ptr() as *mut libc::sock_filter,
+            };
+            // `seccomp(2)` requires NO_NEW_PRIVS first (exactly like
+            // the production filter install).
+            // SAFETY: a plain prctl on this thread.
+            let nnp: libc::c_int = unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
+            if nnp != 0 {
+                let _ = writeln!(o, "PROBE-UNSUPPORTED prctl");
+                return 0;
+            }
+            // SAFETY: `fprog` references the live `prog` vector; the
+            // seccomp syscall copies the program into the kernel.
+            let listener: i32 = unsafe {
+                libc::syscall(
+                    libc::SYS_seccomp,
+                    SECCOMP_SET_MODE_FILTER,
+                    SECCOMP_FILTER_FLAG_NEW_LISTENER,
+                    &fprog as *const libc::sock_fprog,
+                ) as i32
+            };
+            if listener < 0 {
+                let _ = writeln!(
+                    o,
+                    "PROBE-UNSUPPORTED seccomp {}",
+                    io::Error::last_os_error()
+                );
+                return 0;
+            }
+            let sock: libc::c_int = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_DGRAM, 0) };
+            if sock < 0 {
+                let _ = writeln!(o, "PROBE-UNSUPPORTED socket {}", io::Error::last_os_error());
+                return 0;
+            }
+            // The sender: a forked grandchild (fork-of-fork keeps
+            // the seccomp filter — NO_NEW_PRIVS is inherited). The
+            // pointer 1 is non-null (a null msg_name would mean
+            // "connected socket") and mapped nowhere, so every read
+            // of the msghdr — the supervisor's `/proc/<pid>/mem`
+            // included — fails.
+            // SAFETY: fork(2); the child below only exits.
+            let sender = unsafe { libc::fork() };
+            if sender == 0 {
+                // The sender: one bogus sendmsg, one bogus sendmmsg.
+                // SAFETY: the kernel traps each syscall *before*
+                // touching the bogus pointer (USER_NOTIF); the
+                // pointer is only ever dereferenced by the
+                // supervisor's /proc-mem read, which fails.
+                let rc = unsafe {
+                    libc::sendmsg(sock, std::ptr::without_provenance_mut::<libc::msghdr>(1), 0)
+                };
+                let _ = writeln!(o, "sendmsg {}", classify_send_result(rc as isize));
+                // SAFETY: same reasoning as `sendmsg` above; vlen 1
+                // so the trap fires before the kernel reads the
+                // bogus msgvec.
+                let rc = unsafe {
+                    libc::sendmmsg(
+                        sock,
+                        std::ptr::without_provenance_mut::<libc::mmsghdr>(1),
+                        1,
+                        0,
+                    )
+                };
+                let _ = writeln!(o, "sendmmsg {}", classify_send_result(rc as isize));
+                std::process::exit(0);
+            }
+            if sender < 0 {
+                let _ = writeln!(o, "PROBE-UNSUPPORTED fork {}", io::Error::last_os_error());
+                return 0;
+            }
+            // Service exactly the two notifications the sender
+            // raises (the sender blocks on each until the verdict
+            // arrives, so the order is deterministic).
+            for _ in 0..2 {
+                let notif = match recv_notif(listener) {
+                    Ok(n) => n,
+                    Err(e) => {
+                        let _ = writeln!(o, "PROBE-UNSUPPORTED recv {e}");
+                        break;
+                    }
+                };
+                let _ = handle_send(listener, &notif, &CapabilitySet::new());
+            }
+            // SAFETY: `sender` is the pid of the forked grandchild
+            // (the harness child's own child); reap it.
+            let mut status = 0;
+            unsafe { libc::waitpid(sender, &mut status, 0) };
+            0
+        });
+        if out.contains("PROBE-UNSUPPORTED") {
+            eprintln!(
+                "    skipped: the environment does not run the probe as designed:\n{out}\n{err}"
+            );
+            return;
+        }
+        assert_eq!(code, Some(0), "the child harness failed:\n{out}\n{err}");
+        for op in ["sendmsg", "sendmmsg"] {
+            assert!(
+                out.contains(&format!("{op} EACCES")),
+                "{op} with an unreadable msghdr must be denied EACCES, got:\n{out}\n{err}"
+            );
+            assert!(
+                !out.contains(&format!("{op} EFAULT"))
+                    && !out.contains(&format!("{op} PASSED-THROUGH")),
+                "a fail-open regression continued the {op} notification:\n{out}\n{err}"
+            );
+        }
     }
 
     /// A connect to an AF_UNIX socket **outside every granted
