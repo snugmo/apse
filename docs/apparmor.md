@@ -9,8 +9,8 @@ that decides the shape of the work is in §2.2.
 apse with SELinux off and AppArmor on is exactly the **unconfined
 mode** this project already runs in, and it already works on
 AppArmor machines: CI runs the full suite on `ubuntu-latest`
-(Ubuntu 26.04) with AppArmor enforcing (the AGENTS.md "CI runner"
-Facts bullet documents the mechanism, incl. the
+(Ubuntu 26.04) with AppArmor enforcing (the "CI runner" bullet in
+`docs/component-facts.md` documents the mechanism, incl. the
 `kernel.apparmor_restrict_unprivileged_userns=0` step in
 `.github/workflows/ci.yml`). In that mode:
 
@@ -250,5 +250,5 @@ Resume checklist (in order):
    `open`-before-`getdents` trap, the `SCM_RIGHTS` receive
    grants, the `MS_NODEV` devpts details, LESSONS #34-36).
 6. **Document** the layer's honest scope in `apparmor/README.md`
-   and add the AGENTS.md layout/Facts entries the way phase 8.2
-   did for `selinux/`.
+   and add the `docs/repo-layout.md` / `docs/component-facts.md`
+   entries the way phase 8.2 did for `selinux/`.
