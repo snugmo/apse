@@ -627,8 +627,9 @@ fn xsocket_level(cfg: &Config) -> String {
 ///
 /// Xwayland's displayfd payload is a few ASCII digits; a blocking
 /// read loop would hang forever if the child wrote but never closed,
-/// so the side read is made non-blocking first and polled in a tight
-/// loop: `EAGAIN` just means "not all of it yet", `0` is the close.
+/// so the side read is made non-blocking first, and on `EAGAIN` the
+/// loop parks on `poll(2)` until the fd is readable (or hangs up)
+/// instead of spinning.
 fn read_to_eof(fd: &OwnedFd) -> Result<Vec<u8>> {
     let raw = fd.as_fd().as_raw_fd();
     // SAFETY: our own fd; O_NONBLOCK is a safe flag combination.
@@ -656,9 +657,22 @@ fn read_to_eof(fd: &OwnedFd) -> Result<Vec<u8>> {
             if err.raw_os_error() == Some(libc::EAGAIN)
                 || err.raw_os_error() == Some(libc::EWOULDBLOCK)
             {
-                continue; // partial: more is coming
+                // Not all of it yet: park until the fd is readable
+                // again (or the child died), don't spin.
+                let mut pfd = [PollFd::new(fd, PollFlags::IN)];
+                match poll(&mut pfd, None) {
+                    Ok(1) => continue,
+                    Ok(_) => {
+                        // HUP or error: fall through to the read,
+                        // which reports the real errno (EOF here).
+                    }
+                    Err(e) => {
+                        return Err(io::Error::from(e)).context("polling Xwayland's displayfd");
+                    }
+                }
+            } else {
+                return Err(err).context("reading Xwayland's display number");
             }
-            return Err(err).context("reading Xwayland's display number");
         }
     }
     Ok(buf)

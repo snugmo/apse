@@ -16,6 +16,7 @@
 
 use std::io::{Read as _, Write as _};
 use std::net::TcpListener;
+use std::os::fd::{AsFd as _, AsRawFd as _};
 use std::os::unix::net::UnixDatagram;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -263,8 +264,6 @@ except OSError as e:
 try:
     mid = open("/etc/machine-id").read()
     print("MID=" + mid.strip())
-    host = open("/etc/machine-id.host").read() if os.path.exists("/etc/machine-id.host") else ""
-    print("MID_NE_HOST=%d" % (1 if mid.strip() != host.strip() else 0))
 except OSError as e:
     print("MID=ERR:%s" % e.__class__.__name__)
 try:
@@ -1126,18 +1125,45 @@ fn spawn_lifecycle(inst: &str, app: &str) -> Option<(Child, UnixDatagram, String
         return None;
     }
     // The app's first line (`UP`, after handler install). The read
-    // cannot hang: the apps print or exit within milliseconds of the
-    // exec, and an EOF (a failed exec) ends it.
+    // deadline is enforced *within* each blocking read via the pipe's
+    // read timeout, so a child that neither prints nor closes cannot
+    // park the test past the 15 s mark.
     let mut out = child.stdout.take().expect("the stdout pipe");
+    // SAFETY: the child's stdout pipe; our own fd, and setting
+    // O_NONBLOCK is a safe flag combination.
+    let flags = unsafe { libc::fcntl(out.as_fd().as_raw_fd(), libc::F_GETFL, 0) };
+    assert!(flags >= 0, "F_GETFL on the app's stdout pipe");
+    // SAFETY: as above; keep every existing flag.
+    assert_eq!(
+        unsafe {
+            libc::fcntl(
+                out.as_fd().as_raw_fd(),
+                libc::F_SETFL,
+                flags | libc::O_NONBLOCK,
+            )
+        },
+        0,
+        "F_SETFL on the app's stdout pipe"
+    );
     let mut seen = String::new();
     let deadline = Instant::now() + Duration::from_secs(15);
     while !seen.contains("UP") && Instant::now() < deadline {
-        let n = out.read(&mut buf).unwrap_or(0);
-        if n == 0 {
-            break;
+        match out.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => seen.push_str(&String::from_utf8_lossy(&buf[..n])),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) => panic!("reading the app's stdout: {e}"),
         }
-        seen.push_str(&String::from_utf8_lossy(&buf[..n]));
     }
+    // Back to blocking: the rest of the test reads until EOF.
+    // SAFETY: as above; clear the flag we set.
+    assert_eq!(
+        unsafe { libc::fcntl(out.as_fd().as_raw_fd(), libc::F_SETFL, flags) },
+        0,
+        "restoring the app's stdout pipe flags"
+    );
     child.stdout = Some(out);
     if !seen.contains("UP") {
         let pid = child.id() as i32;

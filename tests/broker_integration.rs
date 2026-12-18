@@ -27,13 +27,28 @@ use apse::protocol::{
 
 /// A spawned broker the tests can't outlive (killed on drop, even on
 /// a panic mid-test).
-struct Broker(Option<Child>);
+struct Broker {
+    child: Option<Child>,
+}
 
 impl Drop for Broker {
     fn drop(&mut self) {
-        if let Some(c) = self.0.as_mut() {
+        if let Some(c) = self.child.as_mut() {
             let _ = c.kill();
             let _ = c.wait();
+        }
+    }
+}
+
+impl Broker {
+    /// Fail fast when the broker died (before binding, or after):
+    /// report its exit status instead of letting a wait loop burn
+    /// its full timeout on a dead child.
+    fn check_alive(&mut self, what: &str) {
+        if let Some(c) = self.child.as_mut()
+            && let Ok(Some(status)) = c.try_wait()
+        {
+            panic!("the broker died {what}: {status}");
         }
     }
 }
@@ -46,9 +61,10 @@ fn decision_socket(xdg: &Path) -> PathBuf {
     xdg.join("apse").join(apse::broker::DECISION_SOCKET)
 }
 
-fn wait_for_file(path: &Path) {
+fn wait_for_file(path: &Path, broker: &mut Broker, what: &str) {
     let started = Instant::now();
     while !path.exists() {
+        broker.check_alive(what);
         assert!(
             started.elapsed() < Duration::from_secs(5),
             "timed out waiting for {path:?}"
@@ -79,9 +95,10 @@ fn spawn_broker(xdg: &TempDir, timeout_ms: u64) -> Broker {
         .stderr(Stdio::null())
         .spawn()
         .expect("spawning the apse broker failed");
-    wait_for_file(&broker_socket(dir));
-    wait_for_file(&decision_socket(dir));
-    Broker(Some(child))
+    let mut broker = Broker { child: Some(child) };
+    wait_for_file(&broker_socket(dir), &mut broker, "before binding");
+    wait_for_file(&decision_socket(dir), &mut broker, "while binding");
+    broker
 }
 
 /// One decider session on the decision socket (what
@@ -137,9 +154,13 @@ fn proxy_decision(stream: &mut UnixStream) -> Decision {
     decode_decision(&line).expect("the answer should decode")
 }
 
-fn wait_until(cond: impl Fn() -> bool) {
+/// Wait until `cond`, with a liveness hook checked each iteration —
+/// every call-site passes the broker's `check_alive`, so a broker that
+/// dies mid-wait fails with its exit status, not a generic timeout.
+fn wait_until_with(cond: impl Fn() -> bool, mut liveness: impl FnMut()) {
     let started = Instant::now();
     while !cond() {
+        liveness();
         assert!(
             started.elapsed() < Duration::from_secs(5),
             "timed out waiting for the condition"
@@ -202,13 +223,14 @@ fn spawn_auto_decide_broker(xdg: &TempDir, decision: &str) -> Broker {
         .stderr(Stdio::null())
         .spawn()
         .expect("spawning the apse broker failed");
-    wait_for_file(&broker_socket(dir));
-    Broker(Some(child))
+    let mut broker = Broker { child: Some(child) };
+    wait_for_file(&broker_socket(dir), &mut broker, "before binding");
+    broker
 }
 
 /// Deny every prompt currently pending (cleanup for the tests that
 /// deliberately fall back to the interactive prompt).
-fn deny_all_pending(xdg: &Path) {
+fn deny_all_pending(xdg: &Path, broker: &mut Broker) {
     for p in pending_prompts(xdg) {
         let reply = decider_request(
             xdg,
@@ -217,7 +239,10 @@ fn deny_all_pending(xdg: &Path) {
         let resolved = decode_resolution(&reply).expect("the resolve reply should decode");
         assert_eq!(resolved.decision.as_str(), "deny");
     }
-    wait_until(|| pending_prompts(xdg).is_empty());
+    wait_until_with(
+        || pending_prompts(xdg).is_empty(),
+        || broker.check_alive("after deciding"),
+    );
 }
 
 /// The heart of the change: two prompts pending at once, listed in
@@ -226,7 +251,7 @@ fn deny_all_pending(xdg: &Path) {
 #[test]
 fn multi_prompt_session_is_listed_and_decided() {
     let xdg = TempDir::new().unwrap();
-    let _broker = spawn_broker(&xdg, 3000);
+    let mut broker = spawn_broker(&xdg, 3000);
     let dir = xdg.path();
 
     // Two dropped reads from two different apps, held open.
@@ -236,7 +261,10 @@ fn multi_prompt_session_is_listed_and_decided() {
     proxy_read_request(&mut b, "app-b", "inst-b", "text/uri-list");
 
     // The queue fills as the connections' threads register.
-    wait_until(|| pending_prompts(dir).len() == 2);
+    wait_until_with(
+        || pending_prompts(dir).len() == 2,
+        || broker.check_alive("after the reads arrive"),
+    );
     let list = pending_prompts(dir);
     // The prompt ids are handed out under the queue lock (lock
     // order); the *listing* must be in arrival order (LESSONS #17).
@@ -298,7 +326,10 @@ fn multi_prompt_session_is_listed_and_decided() {
     );
 
     // The queue is empty; further decides are refused with reasons.
-    wait_until(|| pending_prompts(dir).is_empty());
+    wait_until_with(
+        || pending_prompts(dir).is_empty(),
+        || broker.check_alive("while waiting"),
+    );
     let reply = decider_request(
         dir,
         &encode_decide_request(&UserDecision::Allow, None).unwrap(),
@@ -319,12 +350,15 @@ fn multi_prompt_session_is_listed_and_decided() {
 #[test]
 fn an_unanswered_prompt_times_out_and_leaves_the_queue() {
     let xdg = TempDir::new().unwrap();
-    let _broker = spawn_broker(&xdg, 300);
+    let mut broker = spawn_broker(&xdg, 300);
     let dir = xdg.path();
 
     let mut a = UnixStream::connect(broker_socket(dir)).unwrap();
     proxy_read_request(&mut a, "app-a", "inst-a", "text/plain");
-    wait_until(|| pending_prompts(dir).len() == 1);
+    wait_until_with(
+        || pending_prompts(dir).len() == 1,
+        || broker.check_alive("after the read arrives"),
+    );
 
     a.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     assert_eq!(
@@ -333,7 +367,10 @@ fn an_unanswered_prompt_times_out_and_leaves_the_queue() {
             reason: "timeout".into()
         }
     );
-    wait_until(|| pending_prompts(dir).is_empty());
+    wait_until_with(
+        || pending_prompts(dir).is_empty(),
+        || broker.check_alive("while waiting"),
+    );
 
     // The session socket is still serviceable afterwards.
     assert!(pending_prompts(dir).is_empty());
@@ -409,7 +446,7 @@ fn arm_ack_carries_the_effective_ttl_and_expiry() {
 #[test]
 fn re_arming_replaces_the_token() {
     let xdg = TempDir::new().unwrap();
-    let _broker = spawn_broker(&xdg, 3000);
+    let mut broker = spawn_broker(&xdg, 3000);
     let dir = xdg.path();
 
     arm(dir, "app-a", "inst-1", Some("clipboard"));
@@ -419,8 +456,11 @@ fn re_arming_replaces_the_token() {
     // to the interactive prompt.
     let mut a = UnixStream::connect(broker_socket(dir)).unwrap();
     proxy_read_request(&mut a, "app-a", "inst-1", "text/plain");
-    wait_until(|| pending_prompts(dir).len() == 1);
-    deny_all_pending(dir);
+    wait_until_with(
+        || pending_prompts(dir).len() == 1,
+        || broker.check_alive("after the read arrives"),
+    );
+    deny_all_pending(dir, &mut broker);
 
     // The re-armed selection is covered: answered at once.
     let mut b = UnixStream::connect(broker_socket(dir)).unwrap();
@@ -465,7 +505,7 @@ fn armed_read_is_allowed_without_ever_touching_the_decision_socket() {
 #[test]
 fn a_consumed_arm_covers_no_second_read() {
     let xdg = TempDir::new().unwrap();
-    let _broker = spawn_broker(&xdg, 3000);
+    let mut broker = spawn_broker(&xdg, 3000);
     let dir = xdg.path();
 
     arm(dir, "app-a", "inst-1", Some("clipboard"));
@@ -482,8 +522,11 @@ fn a_consumed_arm_covers_no_second_read() {
     // The token is gone: an identical read now prompts.
     let mut b = UnixStream::connect(broker_socket(dir)).unwrap();
     proxy_read_request(&mut b, "app-a", "inst-1", "text/plain");
-    wait_until(|| pending_prompts(dir).len() == 1);
-    deny_all_pending(dir);
+    wait_until_with(
+        || pending_prompts(dir).len() == 1,
+        || broker.check_alive("after the read arrives"),
+    );
+    deny_all_pending(dir, &mut broker);
 }
 
 /// A read that mismatches the arm (another instance, another mime)
@@ -492,7 +535,7 @@ fn a_consumed_arm_covers_no_second_read() {
 #[test]
 fn non_matching_reads_neither_consume_nor_cover() {
     let xdg = TempDir::new().unwrap();
-    let _broker = spawn_broker(&xdg, 3000);
+    let mut broker = spawn_broker(&xdg, 3000);
     let dir = xdg.path();
 
     // Arm with an explicit mime, so a different-mime read mismatches
@@ -514,7 +557,10 @@ fn non_matching_reads_neither_consume_nor_cover() {
     // A different mime on the armed instance.
     let mut b = UnixStream::connect(broker_socket(dir)).unwrap();
     proxy_read_request(&mut b, "app-a", "inst-1", "text/uri-list");
-    wait_until(|| pending_prompts(dir).len() == 2);
+    wait_until_with(
+        || pending_prompts(dir).len() == 2,
+        || broker.check_alive("after the reads arrive"),
+    );
 
     // Both mismatching reads are still prompting (not covered), and
     // the armed read still goes through (not consumed).
@@ -527,7 +573,7 @@ fn non_matching_reads_neither_consume_nor_cover() {
             via: Some(apse::broker::VIA_ARMED.to_string())
         }
     );
-    deny_all_pending(dir);
+    deny_all_pending(dir, &mut broker);
 }
 
 /// An arm whose TTL elapses before any read is dropped, never
@@ -535,7 +581,7 @@ fn non_matching_reads_neither_consume_nor_cover() {
 #[test]
 fn an_expired_arm_is_neither_consumed_nor_covered() {
     let xdg = TempDir::new().unwrap();
-    let _broker = spawn_broker(&xdg, 3000);
+    let mut broker = spawn_broker(&xdg, 3000);
     let dir = xdg.path();
 
     let line = broker_arm(dir, "app-a", "inst-1", Some("clipboard"), None, Some(200));
@@ -546,8 +592,11 @@ fn an_expired_arm_is_neither_consumed_nor_covered() {
     // The matching read now prompts: the expired arm covers nothing.
     let mut a = UnixStream::connect(broker_socket(dir)).unwrap();
     proxy_read_request(&mut a, "app-a", "inst-1", "text/plain");
-    wait_until(|| pending_prompts(dir).len() == 1);
-    deny_all_pending(dir);
+    wait_until_with(
+        || pending_prompts(dir).len() == 1,
+        || broker.check_alive("after the read arrives"),
+    );
+    deny_all_pending(dir, &mut broker);
 }
 
 /// `--auto-decide` brokers answer prompts themselves, so an arm
