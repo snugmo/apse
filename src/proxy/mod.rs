@@ -203,6 +203,36 @@ impl ProxySocket {
 // Relay
 // ------------------------------------------------------------------------
 
+/// The three outcomes of looking for one message's length at the head
+/// of a reassembly buffer.
+#[derive(Debug, PartialEq, Eq)]
+enum MessageState {
+    /// The header is complete and the declared length is valid.
+    Complete(usize),
+    /// Fewer than [`wire::HEADER_SIZE`] bytes: more of the message is
+    /// still in flight.
+    Incomplete,
+    /// The header is complete but the declared length is shorter than
+    /// a header — a malformed message that can never assemble. The
+    /// relay fails closed on it; buffering it would only grow the
+    /// buffer unboundedly.
+    Malformed,
+}
+
+/// Classify the message at the head of `buf` by its declared length.
+///
+/// [`wire::message_len`] returns `None` both for an incomplete header
+/// and for a declared length below [`wire::HEADER_SIZE`]; conflating
+/// the two lets a client grow the buffer forever, so the pump treats
+/// the malformed case as a protocol error.
+fn classify_message_len(buf: &[u8]) -> MessageState {
+    match wire::message_len(buf) {
+        Some(len) => MessageState::Complete(len),
+        None if buf.len() < wire::HEADER_SIZE => MessageState::Incomplete,
+        None => MessageState::Malformed,
+    }
+}
+
 /// How a relay ends. Everything here results in both ends being
 /// dropped (a clean EOF is the ordinary end of a connection; the rest
 /// are fail-closed).
@@ -828,9 +858,14 @@ impl Relay {
         }
         reassembled.extend_from_slice(&chunk[..n]);
         loop {
-            let len = match wire::message_len(reassembled) {
-                Some(len) => len,
-                None => return Ok(()),
+            let len = match classify_message_len(reassembled) {
+                MessageState::Complete(len) => len,
+                MessageState::Incomplete => return Ok(()),
+                MessageState::Malformed => {
+                    return Err(RelayEnd::Protocol(
+                        "declared message length shorter than a header".into(),
+                    ));
+                }
             };
             let raw = &reassembled[..len];
             let mut ctx = RelayContext {
@@ -1806,6 +1841,48 @@ mod tests {
         drain_socket, far_future, fresh_gate, held, recording_audit,
     };
     use super::*;
+
+    // ----------------------------------------------------------------
+    // Reassembly: malformed declared length fails closed
+    // ----------------------------------------------------------------
+
+    /// A header declaring fewer than `HEADER_SIZE` bytes can never
+    /// assemble — it must be classified malformed (and end up a
+    /// protocol error), not buffered as "incomplete" forever.
+    #[test]
+    fn classify_malformed_declared_length_is_not_incomplete() {
+        // word2's bits 16..30 are the total message length; declare 4.
+        // (word2 is little-endian at bytes 4..8, so its bits 16..23
+        // are byte 6.)
+        let mut buf = vec![0u8; wire::HEADER_SIZE];
+        buf[6] = 4u8;
+        assert_eq!(classify_message_len(&buf), MessageState::Malformed);
+        // Extra buffered bytes behind the bogus header change nothing.
+        buf.extend_from_slice(&[0u8; 16]);
+        assert_eq!(classify_message_len(&buf), MessageState::Malformed);
+    }
+
+    /// A header that is only partially arrived stays "incomplete".
+    #[test]
+    fn classify_partial_header_is_incomplete() {
+        assert_eq!(classify_message_len(&[]), MessageState::Incomplete);
+        assert_eq!(
+            classify_message_len(&[0u8; wire::HEADER_SIZE - 1]),
+            MessageState::Incomplete
+        );
+    }
+
+    /// A well-formed header (length exactly `HEADER_SIZE`, the minimum)
+    /// classifies as complete with that length.
+    #[test]
+    fn classify_complete_header() {
+        let mut buf = [0u8; wire::HEADER_SIZE];
+        buf[6] = 8; // word2 = 8 << 16 == 8 == HEADER_SIZE
+        assert_eq!(
+            classify_message_len(&buf),
+            MessageState::Complete(wire::HEADER_SIZE)
+        );
+    }
 
     // ----------------------------------------------------------------
     // The copy-out gate (Phase 6.5.9)
