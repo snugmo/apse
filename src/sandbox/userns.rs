@@ -671,7 +671,7 @@ pub(crate) mod tests {
         }
         let _lock = crate::testutil::SANDBOX_LOCK
             .lock()
-            .unwrap_or_else(|e| panic!("SANDBOX_LOCK poisoned: {e}"));
+            .unwrap_or_else(|e| e.into_inner());
         let creds = match creds() {
             Ok(c) => c,
             Err(e) => {

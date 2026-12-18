@@ -1658,7 +1658,7 @@ mod tests {
     fn run_cmd(command: &[&str], config: &SandboxConfig) -> (Option<i32>, String, String) {
         let _lock = crate::testutil::SANDBOX_LOCK
             .lock()
-            .unwrap_or_else(|e| panic!("SANDBOX_LOCK poisoned: {e}"));
+            .unwrap_or_else(|e| e.into_inner());
         let command: Vec<OsString> = command.iter().map(OsString::from).collect();
         run_in_child(
             move |o: &mut ChildOut| match run_sandboxed(&command, config) {

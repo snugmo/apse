@@ -1403,7 +1403,7 @@ mod tests {
     fn supervise_fds_returns_the_bus_code_and_tears_down_the_keyring() {
         let _lock = crate::testutil::SANDBOX_LOCK
             .lock()
-            .unwrap_or_else(|e| panic!("SANDBOX_LOCK poisoned: {e}"));
+            .unwrap_or_else(|e| e.into_inner());
         if let Err(reason) = supervision_env_probe() {
             eprintln!("    skipped: {reason}");
             return;
@@ -1457,7 +1457,7 @@ mod tests {
     fn supervise_fds_returns_the_keyring_code_when_it_exits_first() {
         let _lock = crate::testutil::SANDBOX_LOCK
             .lock()
-            .unwrap_or_else(|e| panic!("SANDBOX_LOCK poisoned: {e}"));
+            .unwrap_or_else(|e| e.into_inner());
         if let Err(reason) = supervision_env_probe() {
             eprintln!("    skipped: {reason}");
             return;
@@ -1496,7 +1496,7 @@ mod tests {
     fn supervise_fds_stop_signal_tears_both_children_down() {
         let _lock = crate::testutil::SANDBOX_LOCK
             .lock()
-            .unwrap_or_else(|e| panic!("SANDBOX_LOCK poisoned: {e}"));
+            .unwrap_or_else(|e| e.into_inner());
         if let Err(reason) = supervision_env_probe() {
             eprintln!("    skipped: {reason}");
             return;
@@ -1558,7 +1558,7 @@ mod tests {
     fn supervise_fds_reports_a_signaled_child_as_128_plus_signo() {
         let _lock = crate::testutil::SANDBOX_LOCK
             .lock()
-            .unwrap_or_else(|e| panic!("SANDBOX_LOCK poisoned: {e}"));
+            .unwrap_or_else(|e| e.into_inner());
         if let Err(reason) = supervision_env_probe() {
             eprintln!("    skipped: {reason}");
             return;
@@ -1598,7 +1598,7 @@ mod tests {
     fn wait_without_signals_returns_the_first_childs_code() {
         let _lock = crate::testutil::SANDBOX_LOCK
             .lock()
-            .unwrap_or_else(|e| panic!("SANDBOX_LOCK poisoned: {e}"));
+            .unwrap_or_else(|e| e.into_inner());
         let host = test_host();
         let mut bus = fork_fake("exit 9");
         let mut keyring = fork_fake("sleep 30");

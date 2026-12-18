@@ -452,7 +452,7 @@ mod tests {
     fn supervise_fds_reports_a_clean_child_exit() {
         let _lock = crate::testutil::SANDBOX_LOCK
             .lock()
-            .unwrap_or_else(|e| panic!("SANDBOX_LOCK poisoned: {e}"));
+            .unwrap_or_else(|e| e.into_inner());
         let _mask = crate::testutil::MaskGuard::arm();
         let mut child = fake_child("exit 0");
         let _wd = crate::testutil::Watchdog::arm(&[child.id() as i32]);
@@ -468,7 +468,7 @@ mod tests {
     fn supervise_fds_reports_a_signaled_child_as_nonzero() {
         let _lock = crate::testutil::SANDBOX_LOCK
             .lock()
-            .unwrap_or_else(|e| panic!("SANDBOX_LOCK poisoned: {e}"));
+            .unwrap_or_else(|e| e.into_inner());
         let _mask = crate::testutil::MaskGuard::arm();
         // The trailing `; exit` is load-bearing: a single
         // `kill -SEGV $$` lets bash exec-replace the `kill` builtin,
@@ -491,7 +491,7 @@ mod tests {
     fn supervise_fds_passes_a_nonzero_exit_code_through() {
         let _lock = crate::testutil::SANDBOX_LOCK
             .lock()
-            .unwrap_or_else(|e| panic!("SANDBOX_LOCK poisoned: {e}"));
+            .unwrap_or_else(|e| e.into_inner());
         let _mask = crate::testutil::MaskGuard::arm();
         let mut child = fake_child("exit 42");
         let _wd = crate::testutil::Watchdog::arm(&[child.id() as i32]);
@@ -508,7 +508,7 @@ mod tests {
     fn supervise_fds_stop_signal_terminates_the_child() {
         let _lock = crate::testutil::SANDBOX_LOCK
             .lock()
-            .unwrap_or_else(|e| panic!("SANDBOX_LOCK poisoned: {e}"));
+            .unwrap_or_else(|e| e.into_inner());
         let _mask = crate::testutil::MaskGuard::arm();
         let mut child = fake_child("sleep 30");
         let _wd = crate::testutil::Watchdog::arm(&[child.id() as i32]);

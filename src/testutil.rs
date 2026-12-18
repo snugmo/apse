@@ -27,6 +27,13 @@ pub static LISTEN_FD_LOCK: Mutex<()> = Mutex::new(());
 /// `$XDG_RUNTIME_DIR/apse/<app>-<inst>` runtime dir and its rootfs
 /// build scratch), so concurrent runs with the same instance id race
 /// on it (a supervisor's cleanup can remove another run's scratch).
+///
+/// Every acquisition recovers a poisoned lock with `into_inner()`
+/// (quality-sweep-2026-12-b.md #22): one failing test must not
+/// cascade into every later sandbox test as "SANDBOX_LOCK poisoned",
+/// hiding the real failure. The lock guards a *resource*, not an
+/// invariant — a panic mid-test leaves no half-taken state worth
+/// refusing to serve.
 pub static SANDBOX_LOCK: Mutex<()> = Mutex::new(());
 
 /// A uniquely named directory under the system temp dir, removed on

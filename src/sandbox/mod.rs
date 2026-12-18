@@ -2146,7 +2146,7 @@ print('CONNECT-OK')";
         crate::testutil::with_env(&[("NOTIFY_SOCKET", Some(&sock_str))], || {
             let _sb_lock = crate::testutil::SANDBOX_LOCK
                 .lock()
-                .unwrap_or_else(|e| panic!("SANDBOX_LOCK poisoned: {e}"));
+                .unwrap_or_else(|e| e.into_inner());
             result = run_in_child(move |o| match run_sandboxed(&command, &config) {
                 Ok(code) => code,
                 Err(e) => {
