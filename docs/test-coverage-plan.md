@@ -75,6 +75,40 @@ children after N seconds) so a regression fails instead of hanging CI —
 the same lesson as the `spawn_lifecycle` read deadline fixed in
 `7a930cf`.
 
+### Task 1 outcome (2026-12-18, commits `c768315` + `9443f6c`)
+
+Done, with three deviations worth recording:
+
+- **xwayland: seam NOT extracted** (the plan left the decision open).
+  Its child needs the `-listenfd`/`-displayfd` dance, so faking it
+  would test the plumbing, not the loop; the loop body is identical to
+  `dbus_proxy`'s (same signalfd+pidfd shape, same exit-code mapping),
+  which the `dbus_proxy` harness covers. The one xwayland change is
+  the shared signalfd-race fix below.
+- **Two production bugs found and fixed first** (`c768315`): the
+  signalfd was built without `SFD_NONBLOCK` while every consumer reads
+  with nix's *blocking* `read_signal` (a child's SIGCHLD could park the
+  loop forever), and the three loops treated a `None` signalfd read as
+  "fd closed" — after the nonblocking fix, `None` means the poll/read
+  race (the record consumed between poll and read) and must `continue`.
+  `keyringd`'s hand-rolled `read_signalfd_record` got the same EAGAIN/
+  EINTR → "no record" mapping. LESSONS #127.
+- **The harness tests' mask discipline differs from the plan's**: the
+  fake children must not inherit the event-loop mask blocked by
+  `setup_signalfd`, and a reset in the child's `pre_exec` races the
+  exec — so the mask is cleared *before* the fork
+  (`testutil::unblock_all`/`restore_mask`), with `MaskGuard` restoring
+  the caller's mask and a `Watchdog` (5 s SIGKILL) turning a hung loop
+  into a failure. The initial `pre_exec`-reset version hung ~40% of
+  runs; the before-fork clear is deterministic (20/20 green after).
+
+Task 2's exit-code cases all fold into the Task 1 harness: the
+bus/keyring exit-code tests (which behaviorally catch the wrong-child
+reap regression, quality-sweep finding #1), the stop-signal test, and
+the signal-killed-child test (`128 + signo`, not 0). The
+`wait_without_signals` degrade path is covered too. No standalone Task
+2 work was needed.
+
 ## Task 2 — child-death exit-code paths for the satellites
 
 **Goal:** cover the `status.code().unwrap_or(1)` fix class: a child

@@ -1763,3 +1763,20 @@ write-up.
     view-differing existence guard, or the S-side build of the shared
     pure function dies before B ever runs.
     — *the app_dir field run, 2026-12-17.*
+127. **A signalfd built without `SFD_NONBLOCK` can hang a `poll`
+    loop, and a `None` signalfd read is a race, not a closed fd.**
+    Every apse loop reads with nix's `SignalFd::read_signal`, which is
+    a **blocking** `read` that only returns `Ok(None)` on `EAGAIN` — on
+    a blocking signalfd it parks until a signal arrives, so a single
+    non-stop signal (the `SIGCHLD` a forked fake child raises) would
+    hang the loop instead of falling through to the other fds; and
+    once the fd *is* nonblocking, `poll`-then-`read` still races (the
+    record can be consumed between the two), so `None` means "nothing
+    to act on, re-poll" — treating it as "the fd is closed" killed the
+    loop on a race that happens under load. Both fixed in
+    `fds::setup_signalfd` and the three loops (`c768315`). The test
+    harness's own lesson: a forked child inherits the parent's *blocked*
+    signal mask and ignores the teardown's SIGTERM — clear the mask
+    **before** the fork (`testutil::unblock_all`), never in the child's
+    `pre_exec`, which races the exec (the ~40%-hang version).
+    — *the Task 1 harness, 2026-12-18.*
