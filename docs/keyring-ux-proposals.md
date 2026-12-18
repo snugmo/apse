@@ -1,7 +1,7 @@
 # Keyring UX proposals (task 6.6 follow-ups)
 
 Written 2026-12-17 after the enforcing-mode zero-AVC verification of the
-keyring micro-sandbox (`4f20dc4`), in the context of running a real app
+keyring micro-sandbox (`30c5819`), in the context of running a real app
 that needs a Secret Service — **Buzz** — through `apse run --keyring`.
 This is a proposal doc, not a plan: the items below are *not* committed
 work. If one gets picked up, promote it into PLAN.md (a 6.6 extension
