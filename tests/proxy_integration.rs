@@ -5,8 +5,8 @@
 //! the selection receive-gate (both clipboard and primary-selection
 //! protocols) with its audit log, broker consent, the paste arm
 //! (6.5.8), the copy-out gate (6.5.9), the drag serve-label
-//! refinement, the two-fd datagram regression, and the copy-out
-//! rate limit — each spelled out by its test's doc comment.
+//! refinement, two-fd datagrams, and the copy-out rate limit — each
+//! spelled out by its test's doc comment.
 //!
 //! The *why* — the relay's design, the receive-gate and audit-log
 //! rationale, the 6.5.8/6.5.9 arm flows — lives in `README.md` (The
@@ -2269,10 +2269,10 @@ fn gate_two_instances_isolated() {
 }
 
 /// An arm request naming an unknown selection fails closed: the
-/// relay must not silently release a *different* selection's hold
-/// (the old `Some(_) => "clipboard"` mapping). The relay drops the
-/// connection instead of answering, so a release request after the
-/// rejected one still works — proof the hold was never poked.
+/// relay must not silently release a *different* selection's hold.
+/// The relay drops the connection instead of answering, so a release
+/// request after the rejected one still works — proof the hold was
+/// never poked.
 #[test]
 fn gate_unknown_selection_is_rejected() {
     let _ = env_logger::Builder::new()

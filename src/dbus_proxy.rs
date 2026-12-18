@@ -298,15 +298,13 @@ pub(crate) enum LoopOutcome {
     /// A stop signal: the child was terminated and reaped.
     Stopped,
     /// The child exited on its own with this exit code (a
-    /// signal-killed child reports 1 — `code().unwrap_or(1)`, the
-    /// `unwrap_or(0)` bug class: exit 0 would read as a clean exit
-    /// and hide the crash).
+    /// signal-killed child reports 1 — `code().unwrap_or(1)`; a
+    /// signal death must never read as a clean exit 0).
     Exited(i32),
 }
 
 /// The poll-loop core of [`run`], extracted behind its own seam so
-/// the fork-based harness tests can drive it against a fake child
-/// (docs/test-coverage-plan.md Task 1): block on
+/// the fork-based harness tests can drive it against a fake child: block on
 /// `poll(signalfd, pidfd)` until a stop signal or the child's exit,
 /// terminating the child on the stop path and returning the
 /// decision. The `process::exit` on a failed child exit stays in
@@ -407,24 +405,19 @@ mod tests {
     }
 
     // ---------------------------------------------------------------
-    // The fork-based harness for `supervise_fds` (docs/test-coverage
-    // -plan.md Task 1): a fake proxy is a plain `process::Child`
-    // (`/bin/sh -c '…'`), no dbus involved — the loop's fd/child
-    // *shape* is what is under test.
+    // The fork-based harness for `supervise_fds`: a fake proxy is a
+    // plain `process::Child` (`/bin/sh -c '…'`), no dbus involved —
+    // the loop's fd/child *shape* is what is under test.
     // ---------------------------------------------------------------
 
-    /// Fork a fake proxy child: `/bin/sh -c script` as a
-    /// `process::Child`, with its signal mask reset (the test process
-    /// runs with the event-loop mask blocked — the child would
-    /// inherit it and ignore the teardown's SIGTERM).
+    /// Spawn a fake proxy child: `/bin/sh -c script` as a
+    /// `process::Child`.
     fn fake_child(script: &str) -> process::Child {
         let mut cmd = process::Command::new("/bin/sh");
         cmd.arg("-c").arg(script);
-        // The child inherits the test thread's *blocked* event-loop
-        // mask; a reset in `pre_exec` races the exec (the hang was
-        // nondeterministic), so the mask is cleared **before** the
-        // fork instead — the child can never inherit it, and the
-        // test thread's own mask is restored by `MaskGuard`.
+        // The mask is cleared *before* the spawn (never in the
+        // child): a blocked mask inherited by the child would make it
+        // ignore the teardown's SIGTERM. See `testutil::unblock_all`.
         let saved = crate::testutil::unblock_all();
         let spawned = cmd.spawn();
         crate::testutil::restore_mask(&saved);
@@ -432,12 +425,11 @@ mod tests {
     }
 
     /// The loop's fds: a signalfd + a pidfd on the child, built
-    /// exactly as production does (`setup_signalfd` blocks the
+    /// exactly as production does. `setup_signalfd` blocks the
     /// event-loop mask on the calling thread — the block is what
     /// routes the stop-signal test's `tgkill` to the signalfd
-    /// instead of killing the test binary). `MaskGuard` (armed by
-    /// each test) restores the mask afterwards, so the block never
-    /// leaks into the next test's fork.
+    /// instead of killing the test binary; `MaskGuard` (armed by
+    /// each test) restores it afterwards.
     fn loop_fds(child: &process::Child) -> (nix::sys::signalfd::SignalFd, std::os::fd::OwnedFd) {
         let sigfd = crate::fds::setup_signalfd().expect("the signalfd builds");
         let pidfd = crate::fds::pidfd_open(child.id() as i32, true).expect("the pidfd opens");
@@ -468,9 +460,8 @@ mod tests {
         assert!(child.wait().unwrap().success(), "the child was reaped");
     }
 
-    /// The `unwrap_or(0)` bug class: a child killed by a signal must
-    /// **not** read as exit 0 — the mapped code is 1 (the
-    /// `status.code().unwrap_or(1)` fix from the quality sweep).
+    /// A child killed by a signal must **not** read as exit 0 — the
+    /// mapped code is 1.
     #[test]
     fn supervise_fds_reports_a_signaled_child_as_nonzero() {
         let _lock = crate::testutil::SANDBOX_LOCK
@@ -479,8 +470,7 @@ mod tests {
         let _mask = crate::testutil::MaskGuard::arm();
         // The trailing `; exit` is load-bearing: a single
         // `kill -SEGV $$` lets bash exec-replace the `kill` builtin,
-        // racing the signaled process against `$$` (see the
-        // keyringd harness's case (d) for the full note).
+        // racing the signaled process against `$$`.
         let mut child = fake_child("kill -SEGV $$; exit");
         let _wd = crate::testutil::Watchdog::arm(&[child.id() as i32]);
         let (sigfd, pidfd) = loop_fds(&child);

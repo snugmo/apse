@@ -154,10 +154,8 @@ impl Drop for MaskGuard {
 /// Save the calling thread's signal mask (for [`restore_mask`]).
 ///
 /// NOTE: `setup_signalfd` blocks the *event-loop* mask on the calling
-/// thread as a side effect — the fork-based harness tests must keep
-/// the thread unblocked around their forks (`unblock_all`/
-/// `restore_mask`), because a blocked mask inherited by a forked child
-/// races the child's exec and hangs the spawn nondeterministically.
+/// thread as a side effect — keep the thread unblocked around forks
+/// (see [`unblock_all`]).
 pub fn save_mask() -> libc::sigset_t {
     let mut old = std::mem::MaybeUninit::<libc::sigset_t>::uninit();
     // SAFETY: `old` is a valid out param for sigprocmask; NULL set =
@@ -175,12 +173,11 @@ pub fn restore_mask(saved: &libc::sigset_t) {
 }
 
 /// Unblock **every** signal on the calling thread and return the
-/// previous mask. For the fork-based harness tests: the event-loop
-/// mask (blocked by `setup_signalfd`) would be inherited by the
-/// forked fake child and make it ignore the teardown's SIGTERM;
-/// clearing it *before* the fork is deterministic, where a reset in
-/// the child's `pre_exec` races the exec (the nondeterministic hang
-/// the Task 1 harness hit). Callers must [`restore_mask`] when done.
+/// previous mask. For fork-based tests: the event-loop mask blocked
+/// by `setup_signalfd` would be inherited by the forked child and
+/// make it ignore the teardown's SIGTERM — clear it *before* the
+/// fork, never in the child's `pre_exec` (which races the exec).
+/// Callers must [`restore_mask`] when done.
 pub fn unblock_all() -> libc::sigset_t {
     let saved = save_mask();
     // SAFETY: an empty set with SIG_SETMASK unblocks everything;

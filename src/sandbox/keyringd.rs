@@ -756,14 +756,10 @@ fn read_signalfd_record(fd: RawFd) -> io::Result<Option<libc::signalfd_siginfo>>
         Ok(Some(unsafe { buf.assume_init() }))
     } else if n < 0 {
         let errno = io::Error::last_os_error();
-        // EAGAIN: the signalfd is non-blocking and its record queue
-        // is empty — the poll/read race the loop documents (poll
-        // said IN, the record is gone by the time we read). That is
-        // "no record", never a failure — mirroring nix's
-        // `SignalFd::read_signal`. EINTR: a signal interrupted the
-        // read; same handling (the loop re-polls). Anything else
-        // (EBADF, EIO…) is a real failure.
-        // (EWOULDBLOCK == EAGAIN on Linux — one arm.)
+        // EAGAIN/EINTR → "no record" (the poll/read race: poll said
+        // IN, the record is gone by the time we read), mirroring
+        // nix's `SignalFd::read_signal`. Anything else is a real
+        // failure.
         match errno.raw_os_error() {
             Some(libc::EAGAIN) | Some(libc::EINTR) => Ok(None),
             _ => Err(errno),
@@ -1304,28 +1300,22 @@ mod tests {
     }
 
     // ------------------------------------------------------------------
-    // The fork-based harness for `supervise_fds` (docs/test-coverage-plan
-    // .md Task 1): plain forked `sh -c '…'` children, no namespaces, no
-    // dbus, no keyring daemon — the loop's fd/pid *shape* is what is
-    // under test, not the daemons' contents.
+    // The fork-based harness for `supervise_fds`: plain forked
+    // `sh -c '…'` children, no namespaces, no dbus, no keyring daemon
+    // — the loop's fd/pid *shape* is what is under test, not the
+    // daemons' contents.
     // ------------------------------------------------------------------
 
     /// Fork a fake daemon child: a raw `fork` whose child execs
     /// `/bin/sh -c script` (the same `DaemonChild` shape — the parent
-    /// only holds the pid; the reap is the loop's `waitpid`). The
-    /// child resets its signal mask before the exec (exactly what
-    /// `daemon_child_pre_exec` does in production): the test process
-    /// runs with the event-loop mask blocked, and the harness signals
-    /// the children with SIGTERM from the watchdog/stop paths.
+    /// only holds the pid; the reap is the loop's `waitpid`).
     ///
     /// SAFETY: fork(2) from a single-threaded point (SANDBOX_LOCK +
     /// `--test-threads=1`); the child branch only execs or exits.
     fn fork_fake(script: &str) -> DaemonChild {
-        // The child inherits the test thread's *blocked* event-loop
-        // mask; a reset in the child branch races the exec, so the
-        // mask is cleared **before** the fork instead — the child
-        // can never inherit it, and the test thread's own mask is
-        // restored after (MaskGuard covers the rest).
+        // The mask is cleared *before* the fork (never in the child):
+        // a blocked mask inherited by the child would make it ignore
+        // the teardown's SIGTERM. See `testutil::unblock_all`.
         let saved = crate::testutil::unblock_all();
         // SAFETY: fork(2); the child below execs or exits, never
         // returns into the test.
@@ -1402,11 +1392,11 @@ mod tests {
     }
 
     /// Case (a): the bus child exits first — the loop returns the
-    /// bus's exit code and tears the keyring down. The wrong-child
-    /// regression (quality-sweep finding #1) is caught behaviorally:
-    /// a swapped reap pair makes the loop's `reap(bus)` waitpid on
-    /// the *keyring* pid — which reports the wrong exit status (or
-    /// hangs on the still-running bus, bounded by the watchdog).
+    /// bus's exit code and tears the keyring down. This is the
+    /// wrong-child regression test: a swapped reap pair makes
+    /// `reap(bus)` waitpid on the *keyring* pid, reporting the wrong
+    /// status (or hanging on the still-running bus — the watchdog
+    /// bounds it).
     #[test]
     fn supervise_fds_returns_the_bus_code_and_tears_down_the_keyring() {
         let _lock = crate::testutil::SANDBOX_LOCK
@@ -1557,12 +1547,11 @@ mod tests {
     }
 
     /// Case (d): a child killed by a signal — the returned code is
-    /// the signal-derived one (`128 + signo`), not 0 (the
-    /// `unwrap_or(0)` bug class: `reap_by_pid` maps a signaled
-    /// status). The trailing `; exit` is load-bearing: a *single*
-    /// `kill -SEGV $$` lets bash exec-replace the `kill` builtin, so
-    /// the signaled process and `$$` race (the test was flaky without
-    /// it); two commands force bash to fork, so `$$` is unambiguous.
+    /// the signal-derived one (`128 + signo`), not 0. The trailing
+    /// `; exit` is load-bearing: a *single* `kill -SEGV $$` lets bash
+    /// exec-replace the `kill` builtin, so the signaled process and
+    /// `$$` race; two commands force bash to fork, so `$$` is
+    /// unambiguous.
     #[test]
     fn supervise_fds_reports_a_signaled_child_as_128_plus_signo() {
         let _lock = crate::testutil::SANDBOX_LOCK
@@ -1631,10 +1620,9 @@ mod tests {
     /// `bus` (and returns its exit code), and the branch guarding the
     /// *keyring* pidfd reaps `keyring` — a swapped pair makes
     /// `waitpid` block on the surviving daemon and reports the wrong
-    /// exit code (the quality-sweep-2026-12 finding #1). The check is
-    /// on the source itself (no fork needed): each branch is
-    /// reaped-before-terminated, and the reaped handle is the one
-    /// named by its own branch's `reap(<handle>)`.
+    /// exit code. The check is on the source itself (no fork needed):
+    /// each branch is reaped-before-terminated, and the reaped handle
+    /// is the one named by its own branch's `reap(<handle>)`.
     #[test]
     fn supervise_reaps_the_child_whose_pidfd_fired() {
         let src = include_str!("keyringd.rs");

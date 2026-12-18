@@ -442,7 +442,7 @@ fn arm_ack_carries_the_effective_ttl_and_expiry() {
 }
 
 /// Re-arming the same instance replaces the token (one arm per
-/// instance): the old match no longer covers, the new one does.
+/// instance): only the latest arm is covered.
 #[test]
 fn re_arming_replaces_the_token() {
     let xdg = TempDir::new().unwrap();

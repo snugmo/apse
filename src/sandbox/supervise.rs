@@ -1004,8 +1004,8 @@ mod tests {
 
     /// A `sendmsg`/`sendmmsg` whose msghdr/msgvec the supervisor
     /// cannot read must fail closed (EACCES), not degrade to "no
-    /// destination" — finding #5 of
-    /// `docs/quality-sweep-2026-12.md` (the fail-open shape).
+    /// destination" (the fail-open shape —
+    /// `docs/quality-sweep-2026-12.md` finding #5).
     ///
     /// End-to-end: a forked child installs a `SECCOMP_RET_USER_NOTIF`
     /// filter trapping sendmsg/sendmmsg and forks a sender that issues
@@ -1016,8 +1016,8 @@ mod tests {
     /// the production call — and the sender reports what the syscall
     /// returned: `EACCES` = the supervisor denied (correct);
     /// `EFAULT` = the notification was continued and the kernel
-    /// tripped over the bogus pointer — the fail-open regression this
-    /// test guards against.
+    /// tripped over the bogus pointer — the fail-open this test
+    /// guards against.
     #[test]
     fn sendmsg_with_unreadable_msghdr_is_denied_not_passed() {
         if !crate::sandbox::userns::tests::unprivileged_userns_supported() {
