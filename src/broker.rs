@@ -758,8 +758,7 @@ fn handle_read(
     } else if core.is_degraded() {
         // Interactive, but the session decision socket could not be
         // bound: deny at once rather than hanging on a prompt nobody
-        // can answer (the old per-prompt bind failure behaved the
-        // same way, per prompt).
+        // can answer.
         Decision::Deny {
             reason: "no-decision-socket".into(),
         }
@@ -1533,8 +1532,7 @@ mod tests {
             ),
             "the reply command must match the current `decide` subcommand grammar: {body}"
         );
-        // The old flat-CLI flag form is gone from the binary; the body
-        // must not resurrect it.
+        // The old flat-CLI flag form must not reappear.
         assert!(!body.contains("--decide"));
     }
 }

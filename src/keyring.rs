@@ -163,15 +163,10 @@ pub fn sandbox_bus_socket_dir(cfg: &Config) -> String {
 /// through (`sandbox_bus_socket_path`), and the **bind target** in
 /// `keyringd::build_rootfs`. It must NOT be the app-facing
 /// `sandbox_bus_socket_dir`: that path lives under `/run/user/`, which
-/// the micro-sandbox binds *into* its relabeled `/run` (the
-/// `apse_tmp_t` relabel, 2026-12-17) — binding through it would
-/// resolve the source **inside** the just-mounted `/run` and fail
-/// ENOENT (the 2026-12-17 field run: the bind target came up
-/// empty and the bus never got its socket). The micro-sandbox keeps
-/// the app-facing path out of its rootfs and uses this host-shaped
-/// path instead; the app is unaffected — its own sandbox binds the
-/// host instance dir at the in-sandbox path the env resolves
-/// through (the same string, different namespace).
+/// the micro-sandbox does not carry — binding through it would
+/// resolve the source inside the just-mounted `/run` and fail ENOENT.
+/// The app is unaffected — its own sandbox binds the host instance
+/// dir at the in-sandbox path the env resolves through.
 pub fn sandbox_bus_socket_dir_in_daemon(cfg: &Config) -> String {
     format!(
         "{}/bus",
@@ -476,22 +471,18 @@ pub fn read_passphrase(cfg: &Config) -> Result<String> {
 ///
 /// The default session bus (`dbus-daemon --session`) reads
 /// `/usr/share/dbus-1/session.conf`, whose `<standard_session_servicedirs>`
-/// and `<includedir>session.d` make it a *full* session bus. The
-/// 2026-12-16 field run's private bus activated the at-spi bus
-/// launcher, gvfsd, and the xdg desktop/document portals — each
-/// `execve`'d with no typetransition from `apse_keyringd_t`, so it
-/// inherited the daemon's domain and grants (the `execute_no_trans`
-/// AVC wave). A private bus needs none of that: it exists only to
-/// carry `org.freedesktop.Secret.Service` between the app and
-/// `gnome-keyring-daemon`.
+/// and `<includedir>session.d` make it a *full* session bus, activating
+/// desktop services in the daemon's domain. A private bus needs none of
+/// that: it exists only to carry `org.freedesktop.Secret.Service`
+/// between the app and `gnome-keyring-daemon`.
 ///
-/// The fix is **not** `--config-file` on top of `--session` — the field
-/// binary proved that collides (`--config-file specified but configuration
-/// file /usr/share/dbus-1/session.conf already requested`): `--session`
+/// The fix is **not** `--config-file` on top of `--session` — that
+/// collides (`--config-file specified but configuration file
+/// /usr/share/dbus-1/session.conf already requested`): `--session`
 /// pre-registers the default conf path and `--config-file` refuses to
-/// override it. The working shape (verified against the field binary) is
-/// to **drop `--session`** and run a bare `--config-file` with a
-/// self-contained conf: `<type>session</type>` makes it a session bus
+/// override it. The working shape is to **drop `--session`** and run a
+/// bare `--config-file` with a self-contained conf:
+/// `<type>session</type>` makes it a session bus
 /// (so `DBUS_SESSION_BUS_ADDRESS` clients behave normally), the `<listen>`
 /// is the socket path, and there is **no** `<standard_session_servicedirs>`,
 /// `<includedir>`, or `<servicedir>` — so no desktop service is ever
@@ -1018,9 +1009,8 @@ mod tests {
         let socket = "/run/user/1000/apse/firefox-1/bus/bus-priv.sock";
         let conf = bus_conf_text(socket);
         // Well-formedness guards: the XML declaration, a root element,
-        // and no double-hyphen sequences inside the comment (the field
-        // run's first cut had `--config-file`/`--session` in the comment
-        // and dbus-daemon rejected it as "not well-formed").
+        // and no double-hyphen sequences inside the comment (dbus-daemon
+        // rejects a malformed comment as "not well-formed").
         assert!(conf.starts_with("<?xml"), "{conf}");
         assert!(conf.contains("<busconfig>"), "{conf}");
         assert!(conf.contains("</busconfig>"), "{conf}");
