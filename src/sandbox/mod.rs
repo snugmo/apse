@@ -101,7 +101,9 @@ pub(crate) struct SandboxConfig {
     /// instance runtime dir) instead of the host session bus — the
     /// app's `org.freedesktop.secrets` is its *own* keyring, never
     /// the desktop's. The socket is bound by the `keyring` sidecar
-    /// (`apse keyring`); when it is absent the env is left alone.
+    /// (`apse keyring`), which normally runs before the app; the env
+    /// is always pointed at the private socket when this is set — if
+    /// the sidecar never bound it, the app simply fails to connect.
     pub keyring: bool,
 }
 
@@ -1506,10 +1508,11 @@ fn app_env(
     for (k, v) in vulkan::vulkan_env(vulkan_icds) {
         env.insert(k, v);
     }
-    // Task 6.6: point the app at the instance's private bus socket
-    // when the keyring sidecar bound it — its
-    // `org.freedesktop.secrets` is then its *own* keyring, never the
-    // desktop's. Absent socket → leave the env alone.
+    // Task 6.6: point the app at the instance's private bus socket —
+    // its `org.freedesktop.secrets` is then its *own* keyring, never
+    // the desktop's. The sidecar normally binds the socket before the
+    // app runs; the insert is unconditional (no existence check) — an
+    // unbound socket just makes the app fail to connect.
     if config.keyring {
         let cfg = apse::keyring::Config::new(config.app_id.clone(), config.instance_id.clone());
         env.insert(

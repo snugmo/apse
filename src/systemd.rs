@@ -178,7 +178,10 @@ fn start_transient(unit: &str, description: &str, pid: u32) -> Result<()> {
         match start_once(&proxy, &args).await {
             Ok(()) => {}
             Err(e) if is_unit_exists(&e) => {
-                if own_cgroup_path().ok().is_some_and(|p| p.ends_with(&unit)) {
+                if own_cgroup_path()
+                    .ok()
+                    .is_some_and(|p| cgroup_ends_in_component(&p, &unit))
+                {
                     // We are already a member of this scope (a second
                     // attach in the same run): the loaded unit is fine
                     // as-is; the wait below confirms it immediately.
@@ -296,13 +299,25 @@ fn own_cgroup_path() -> Result<String> {
     Ok(path.to_string())
 }
 
+/// Is `unit` the **final** `/`-separated component of the cgroup
+/// path? A bare `ends_with(unit)` would also match a sibling unit
+/// whose name ends with the same bytes (`…/xab.scope` would match
+/// the unit `b.scope`), so the match must start at a `/` boundary
+/// (or at the string's start).
+fn cgroup_ends_in_component(path: &str, unit: &str) -> bool {
+    match path.rfind(unit) {
+        Some(i) => i == 0 || path.as_bytes().get(i - 1) == Some(&b'/'),
+        None => false,
+    }
+}
+
 /// Block until the calling process's cgroup becomes the scope's
 /// (i.e. the start job's pid move has landed), or fail after
 /// [`MOVE_TIMEOUT`].
 fn wait_in_scope(unit: &str) -> Result<()> {
     let deadline = Instant::now() + MOVE_TIMEOUT;
     loop {
-        if own_cgroup_path()?.ends_with(unit) {
+        if cgroup_ends_in_component(&own_cgroup_path()?, unit) {
             return Ok(());
         }
         if Instant::now() >= deadline {
@@ -328,6 +343,34 @@ mod tests {
 
     fn own_cgroup() -> String {
         own_cgroup_path().expect("reading /proc/self/cgroup")
+    }
+
+    #[test]
+    fn component_match_is_not_a_plain_suffix() {
+        // The sibling-unit case: `…/xab.scope` must NOT match the
+        // unit `b.scope`.
+        assert!(!cgroup_ends_in_component(
+            "/user.slice/user-1000.slice/apse/xab.scope",
+            "b.scope"
+        ));
+        // The real membership cases do match, with and without a
+        // trailing sub-cgroup below the unit dir.
+        assert!(cgroup_ends_in_component(
+            "/user.slice/user-1000.slice/apse/b.scope",
+            "b.scope"
+        ));
+        assert!(cgroup_ends_in_component(
+            "/user.slice/user-1000.slice/apse/b.scope/child",
+            "b.scope"
+        ));
+        // A unit at the very start of the path (no leading slash
+        // boundary before it).
+        assert!(cgroup_ends_in_component("b.scope/sub", "b.scope"));
+        // No match at all.
+        assert!(!cgroup_ends_in_component(
+            "/user.slice/user-1000.slice/apse/c.scope",
+            "b.scope"
+        ));
     }
 
     #[test]

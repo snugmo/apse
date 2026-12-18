@@ -1231,8 +1231,16 @@ impl<'a> RelayContext<'a> {
         let selection = if primary { "primary" } else { "clipboard" };
         // The request is `receive(mime, fd)`: the mime names the
         // data, the fd is the app's in-memory channel the
-        // selection owner will fill.
-        let mime = first_str_arg(msg).unwrap_or_default();
+        // selection owner will fill. A missing string arg is
+        // protocol-illegal; keep it as `None` rather than "" so
+        // the audit omits `mime` and the prompt shows an
+        // explicit placeholder (an empty mime reads as a real
+        // empty string to the user).
+        let mime = first_str_arg(msg);
+        // The prompt shows the mime verbatim; a missing arg (an
+        // absent string where the wire requires one) gets an
+        // explicit placeholder rather than a confusing blank.
+        let ask_mime = mime.as_deref().unwrap_or("(unknown)");
         let recv_fd = first_fd_arg(msg);
 
         let decision = self
@@ -1255,7 +1263,7 @@ impl<'a> RelayContext<'a> {
             // it, go through) and the read is forwarded; a deny,
             // a timeout, or an unreachable broker keeps the drop
             // (fail closed).
-            (ForwardAction::Drop, Some(broker)) => match broker.ask(selection, &mime) {
+            (ForwardAction::Drop, Some(broker)) => match broker.ask(selection, ask_mime) {
                 Ok(AskOutcome::Allow { via }) => {
                     self.clipboard.unlock(Instant::now() + broker.window);
                     // Phase 6.5.8: an allow from a consumed arm
@@ -1293,7 +1301,7 @@ impl<'a> RelayContext<'a> {
             selection,
             action: "read",
             origin: Some(decision.origin.as_str()),
-            mime: Some(mime),
+            mime: mime.clone(),
             gate: Some(gate),
             fd_kind: Some(decision.fd_kind.as_str()),
             payload_bytes: None,
@@ -1355,14 +1363,17 @@ impl<'a> RelayContext<'a> {
                 "clipboard"
             }
         };
-        let mime = first_str_arg(msg).unwrap_or_default();
+        // A missing string arg is protocol-illegal; keep it
+        // `None` so the record omits `mime` instead of logging an
+        // empty one (same judgment as the read site above).
+        let mime = first_str_arg(msg);
         let send_fd = first_fd_arg(msg);
         let fd_kind: Option<FdKind> = send_fd.and_then(fd_class);
         let record = AuditRecord {
             selection,
             action: "serve",
             origin: Some("own"),
-            mime: Some(mime),
+            mime,
             gate: None,
             fd_kind: fd_kind.map(|k| k.as_str()),
             payload_bytes: None,
