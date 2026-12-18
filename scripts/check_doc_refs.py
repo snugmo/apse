@@ -9,6 +9,9 @@ file (top-level + docs/ + selinux/):
 1. **Commit hashes** — every backticked token of 7-40 hex chars must
    be a commit in this repo (`git cat-file -e`). Tokens for *other*
    repositories go in EXTERNAL; hex-like false positives go in IGNORE.
+   Checked over the markdown files **plus** the code/workflow files
+   (`HASH_SCAN_EXTS`), whose comments carry hash cites too
+   (quality-sweep-2026-12-b.md #26).
 2. **Repo paths** — every backticked token that starts with a known
    top-level directory and ends in a checked extension must exist on
    disk, with or without a trailing `:NNN[:MMM]` line/column anchor
@@ -48,6 +51,26 @@ def md_files():
     yield from sorted(ROOT.glob("*.md"))
     yield from sorted((ROOT / "docs").rglob("*.md"))
     yield from sorted((ROOT / "selinux").glob("*.md"))
+
+
+# Commit-hash citations also live in code comments and workflow docs
+# (quality-sweep-2026-12-b.md #26: until now only *.md was scanned, so
+# a hash cite in a .rs/.yml file went unchecked). Only check 1 (hashes)
+# runs over these — paths and LESSONS refs are markdown-only.
+HASH_SCAN_EXTS = (".rs", ".yml", ".yaml", ".py", ".sh", ".toml", ".cil", ".service")
+
+
+def hash_scan_files():
+    """The markdown files plus the code/workflow files whose comments
+    carry commit-hash citations."""
+    yield from md_files()
+    for dir in ("src", "tests", "scripts", ".github", "systemd", "selinux", "protocols"):
+        d = ROOT / dir
+        if not d.is_dir():
+            continue
+        for p in sorted(d.rglob("*")):
+            if p.is_file() and p.suffix in HASH_SCAN_EXTS:
+                yield p
 
 
 # --- check 1: commit hashes -------------------------------------------------
@@ -195,17 +218,20 @@ def main() -> int:
     path_candidates: dict[str, list[str]] = {}  # path -> ["file:line", ...]
     lessons_candidates: dict[int, list[str]] = {}  # n -> ["file:line", ...]
 
-    for md in md_files():
+    for f in hash_scan_files():
         try:
-            text = md.read_text(encoding="utf-8")
+            text = f.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError) as e:
-            print(f"{md.relative_to(ROOT)}: cannot read ({e})", file=sys.stderr)
+            print(f"{f.relative_to(ROOT)}: cannot read ({e})", file=sys.stderr)
             return 1
-        rel = md.relative_to(ROOT)
+        rel = f.relative_to(ROOT)
+        is_md = f.suffix == ".md"
         for lineno, line in enumerate(text.splitlines(), 1):
             for m in HASH_RE.finditer(line):
                 h = m.group(1).lower()
                 hash_candidates.setdefault(h, []).append(f"{rel}:{lineno}")
+            if not is_md:
+                continue  # paths and LESSONS refs are markdown-only
             for p in path_candidates_for(line):
                 path_candidates.setdefault(p, []).append(f"{rel}:{lineno}")
             for m in LESSONS_REF_RE.finditer(line):

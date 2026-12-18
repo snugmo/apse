@@ -10,6 +10,11 @@ on:
   push:
     tags:
       - "v*"
+  # quality-sweep-2026-12-b.md #26: until now a tag published without
+  # any test or clippy run (CI only triggers on main pushes). The tag
+  # must first pass the full CI gate; ci.yml calls this workflow with
+  # the tag ref once its checks are green.
+  workflow_call:
 
 permissions:
   contents: read

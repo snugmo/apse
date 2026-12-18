@@ -22,13 +22,20 @@ name: CI
 on:
   push:
     branches: [main]
+    # `v*` tag pushes run the full gate too; the release-gate job
+    # below then calls release.yml only when every check is green
+    # (quality-sweep-2026-12-b.md #26).
+    tags:
+      - "v*"
   workflow_dispatch:
 
 permissions:
   contents: read
 
 # One run per ref: a push that supersedes a still-running one
-# cancels it (CI only runs on main, so no tag-ref edge case).
+# cancels it. Tag pushes get their own ref group, so a re-pushed tag
+# cancels its own earlier release-gate run (the release workflow's
+# own concurrency guard still covers the publish race).
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
@@ -105,3 +112,21 @@ jobs:
 
       - name: Test
         run: cargo test --locked -- --test-threads=1
+
+  # quality-sweep-2026-12-b.md #26: a `v*` tag used to publish
+  # straight from release.yml's own push trigger, with no test or
+  # clippy run first (CI only triggers on main). Now the tag push
+  # also runs CI, and only when every check above is green does this
+  # job call release.yml to build and publish. The tag push itself
+  # must NOT trigger release.yml directly anymore — hence the
+  # `workflow_call`-only trigger there and the `if` below.
+  release-gate:
+    needs: check
+    if: startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push'
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+      actions: read
+      artifact-metadata: write
+    uses: ./.github/workflows/release.yml
