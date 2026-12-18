@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
 """Check the docs' references against the repo itself.
 
-The 2026-12-11 docs sweep found 15 commit hashes that no longer exist
-in history, pointers at moved code, and references to sections/files
-that are not there — none of it catchable by any existing gate. This
-script makes that whole class of rot a failure. Three checks over
-every markdown file (top-level + docs/ + selinux/):
+Made this class of rot a failure (stale commit hashes, pointers at
+moved code, references to sections/files that are not there — none of
+it catchable by any existing gate). Three checks over every markdown
+file (top-level + docs/ + selinux/):
 
 1. **Commit hashes** — every backticked token of 7-40 hex chars must
    be a commit in this repo (`git cat-file -e`). Tokens for *other*
