@@ -532,12 +532,21 @@ pub fn decode_error_reply(line: &str) -> Result<ErrorReply, String> {
     Ok(e)
 }
 
+/// The cap on one `read_line` line (newline included): the request
+/// socket is reachable from inside the sandbox, so a peer that never
+/// sends a newline must not drive unbounded allocation. A real line
+/// is a few hundred bytes (app/instance/mime ids and the kind);
+/// 64 KiB leaves generous room and fails a stuck peer with
+/// `InvalidData` instead of eating memory.
+pub const MAX_LINE: usize = 64 * 1024;
+
 /// Read one `\n`-terminated line from `r` into `out` (the newline is
 /// kept; the line is UTF-8 lossy). Rust 1.99's `BufRead` no longer
 /// provides `read_line`/`read_until`, so the reader is manual:
 /// chunked `read`s until a newline or EOF. A timeout on a socket with
 /// `SO_RCVTIMEO` set surfaces through the underlying `read` as the
-/// caller's usual I/O error.
+/// caller's usual I/O error. Lines longer than [`MAX_LINE`] are an
+/// `InvalidData` error (the buffer is dropped, not returned).
 pub fn read_line(r: &mut impl io::Read, out: &mut String) -> io::Result<usize> {
     let mut line = Vec::with_capacity(128);
     let mut chunk = [0u8; 256];
@@ -545,6 +554,12 @@ pub fn read_line(r: &mut impl io::Read, out: &mut String) -> io::Result<usize> {
         let n = r.read(&mut chunk)?;
         if n == 0 {
             break; // EOF: return whatever was buffered
+        }
+        if line.len() + n > MAX_LINE {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("protocol line exceeds {MAX_LINE} bytes"),
+            ));
         }
         match chunk[..n].iter().position(|b| *b == b'\n') {
             Some(rel) => {
@@ -880,5 +895,29 @@ mod tests {
         let line = encode(&without).unwrap();
         assert!(!line.contains("\"prompt\""));
         assert_eq!(decode_error_reply(&line).unwrap(), without);
+    }
+
+    #[test]
+    fn read_line_caps_the_buffer() {
+        use std::io::Cursor;
+        // A normal line round-trips (newline kept).
+        let mut src = Cursor::new(b"hello\nrest".to_vec());
+        let mut out = String::new();
+        assert_eq!(read_line(&mut src, &mut out).unwrap(), 6);
+        assert_eq!(out, "hello\n");
+
+        // A peer that never sends a newline must not drive unbounded
+        // allocation: past MAX_LINE the read fails with InvalidData.
+        let mut src = Cursor::new(vec![b'x'; MAX_LINE + 16]);
+        let mut out = String::new();
+        let err = read_line(&mut src, &mut out).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(out.is_empty());
+
+        // A line exactly at the cap is fine.
+        let mut src = Cursor::new(vec![b'x'; MAX_LINE - 1]);
+        let mut out = String::new();
+        assert_eq!(read_line(&mut src, &mut out).unwrap(), MAX_LINE - 1);
+        assert_eq!(out.len(), MAX_LINE - 1);
     }
 }
