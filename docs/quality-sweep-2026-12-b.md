@@ -1,0 +1,224 @@
+# Quality sweep B — December 2026
+
+**Status: open — findings only, nothing below is fixed yet.** A second
+sweep, run the evening of 2026-12-18 after the morning sweep
+(`docs/quality-sweep-2026-12.md`) and the 6.5.9 work landed. Same shape:
+four parallel read-only review passes (`src/proxy/`+`src/wayland/`;
+`src/sandbox/`+`src/profile/`; the rest of `src/`; tests, scripts, CI,
+packaging and doc drift), each told to skip the morning sweep's fixed
+items. Findings marked **✔** were re-checked against the code by hand
+after the review; the rest are the reviewers' traced findings, not yet
+independently confirmed — verify before fixing.
+
+## Gates at the time of the sweep
+
+- `cargo fmt --check`, `cargo clippy --locked --all-targets`: clean.
+- `cargo test --locked -- --test-threads=1` in a container (no Wayland
+  compositor, no session bus, read-only cgroupfs, no `/dev/dri`): 292 pass,
+  16 fail — all environmental. But 11 of the 16 are `SANDBOX_LOCK
+  poisoned` cascades from the first failure (see #22).
+- `scripts/check_doc_refs.py`: 26 violations — the morning sweep's commits
+  were rebased and 13 cited hashes no longer existed. **Fixed** in
+  `f586077` (also two cites in `ci.yml` and `src/testutil.rs`, which the
+  checker does not scan — see #26).
+- 73 of 212 `unsafe` blocks carry no nearby `// SAFETY:` note; most are
+  the `RunState` raw-fd closes (see #19).
+
+## Security-relevant
+
+1. **✔ `src/pdeathsig.rs:83`, `src/xwayland.rs:323` — the app can plant
+   the shim that host Xwayland `LD_PRELOAD`s (sandbox escape).**
+   `ensure_shim` reuses any existing `pdeathsig-restore-<sig>.so` in the
+   per-instance runtime dir `$XDG_RUNTIME_DIR/apse/<app>-<inst>/` (and in
+   confined mode relabels it to `apse_shim_t`). That same host dir is
+   bind-carried into the sandbox (`mounts.rs` scratch carry → step 4
+   bind) and Landlock grants it `ReadWrite` (`sandbox/policy.rs:179`).
+   An app writes its own `.so` there; the next `xwayland` sidecar start
+   loads it into the host X server. Even without reuse, the app can swap
+   the `.c` between the write and `cc`. Fix: build the satellites' shim
+   in a dir the sandbox cannot reach (`$XDG_RUNTIME_DIR/apse/`, as the arm
+   socket already does) and never trust an existing file; add a test that
+   a planted `.so` is not used.
+2. **✔ `src/sidecar.rs:54` (`validate_id`) — accepts `.` and `..`.** The
+   charset check allows them, so `app_state_dir` (`mounts.rs` ~:110)
+   resolves to the apse state root (`.`) or its parent (`..`) — every
+   app's private home, read-write, under one app id. `resolve_app_dir`
+   likewise joins `{tier}/..`. Its doc ("the dir name carries no
+   traversal") is false. Fix: reject `.`, `..`, and a leading `.`.
+3. **✔ (code) `src/sandbox/mounts.rs:827` — the root swap is
+   `chroot(".")`, not `pivot_root` + detach.** The host root stays mounted
+   in A/B's mount namespace. In unconfined mode a nested
+   `unshare(CLONE_NEWUSER)` is not blocked (the stacked seccomp filter
+   does not trap it; only `apse_t` gets `user_namespace create` in the
+   policy), giving the app `CAP_SYS_CHROOT` and the classic chroot
+   escape. Landlock still holds (inode rules), but the "unreachability is
+   the isolation" claim overstates it. Fix: `pivot_root` +
+   `umount2(old, MNT_DETACH)`, or deny `CLONE_NEWUSER` in the filter.
+   (The escape chain is the reviewer's; the code shape is confirmed.)
+4. **`src/focus.rs:403` — `--focus` trusts the focused process's own
+   argv/environ.** The ancestor walk starts at the focused pid; an app can
+   re-exec as `argv[0]="apse" --app-id B --instance-id 1` with a forged
+   `XDG_RUNTIME_DIR` and make `apse arm --out --focus` release (or `--in`
+   arm) instance B. Fix: trust only an ancestor outside the target's pid
+   namespace whose `/proc/<p>/exe` is this binary.
+5. **`src/proxy/audit.rs:190` — the app-controlled mime string is written
+   into audit lines unescaped** (and shown raw in the broker prompt);
+   spaces/newlines can forge `key=value` fields or whole records. Fix:
+   escape everything outside `[!-~]` and `=`.
+6. **`src/proxy/clipboard.rs:726` (`fd_kind`) — the `/memfd:` prefix check
+   can be satisfied by a regular file named `memfd:…`** at the root of a
+   mount the proxy cannot resolve. Fix: classify via `fstat`
+   (`S_ISFIFO`/`S_ISSOCK`; memfd by `st_dev` against a startup probe memfd).
+7. **Minor, unranked (sandbox reviewer):** the supervisor never calls
+   nono's `notif_id_valid` after reading target memory (TOCTOU on
+   pathname `AF_UNIX` mediation, which Landlock does not back for
+   `connect`); `recv_fd` lacks `MSG_CMSG_CLOEXEC`.
+
+## Correctness
+
+8. **✔ `src/sandbox/supervise.rs:411` — one failed `recv_notif` ends
+   supervision for the rest of the run.** Any error breaks the loop and
+   drops S's last listener copy, after which every trapped syscall gets
+   `ENOSYS`. `SECCOMP_IOCTL_NOTIF_RECV` returns `ENOENT` when the trapped
+   thread is interrupted between `poll` and `recv` — routine in
+   signal-heavy apps. The comment ("never becomes readable again") is
+   wrong. Fix: `continue` on `ENOENT`/`EINTR`; stop only on `POLLHUP`
+   without `POLLIN` or other errors.
+9. **✔ `src/proxy/mod.rs:1652-1690` — late arm replies desync the arm
+   socket.** While a relay sits in `broker.ask` (up to 30 s), an `apse arm
+   --out` poke times out after 2 s (`released:false`), but the relay still
+   releases later — possibly a *newer* hold — and its late reply stays in
+   `release_write`, read as the next request's answer. Fix: drain before
+   each poke, or tag pokes with a sequence byte the relay echoes. Also
+   (✔, latent): the second `recv` writes into `frame[..2 - got]` rather
+   than `frame[got..]`, overwriting the first byte on a split read — today
+   the relay sends both bytes in one `send`.
+10. **`src/proxy/mod.rs:1127` — a selection clear does not cancel a held
+    write**: `set(A)` held → `set(NULL)` → arm releases A anyway,
+    contradicting "a new copy replaces the pending one".
+11. **`src/proxy/copy_out_gate.rs:170` — release replays the held
+    `set_selection` without re-checking the `wl_data_device`** still
+    exists with that id; a released/reused device gets the compositor to
+    kill the app. Fix: check `sender_interface`, expire on device release.
+12. **`src/proxy/mod.rs:1848,1858` — any non-`WouldBlock` `accept` error
+    ends the whole proxy**, and fds received but never consumed pile up in
+    `down_fds` without bound, so a client can drive it into `EMFILE`. Fix:
+    log-and-continue on `EMFILE`/`ENFILE`/`ECONNABORTED`/`EINTR`; cap
+    queued fds per relay and fail that relay closed.
+13. **`src/proxy/mod.rs:1442` (`intercept_registry`) — a `bind` racing a
+    `global_remove` gets a fatal injected error**; libwayland makes this
+    harmless. Fix: keep a removed-but-shown set and forward those binds.
+14. **`src/broker.rs:925,947` — every `notify-send` child is dropped
+    unwaited**, a zombie per prompt/notice for the session. And the
+    copy-out notice is worded as "placed data on your clipboard" even for
+    a *held* write, never mentioning `apse arm --out`.
+15. **`src/sandbox/keyringd.rs:848-947` — daemon stdout/stderr go to
+    `/dev/null` before exec**, so the `stderr_fd`/`stdout_fd` spec values
+    are no-ops and an exec failure shows only as "exited (126)".
+    **`:991-1004`** `reap_by_pid` maps a `waitpid` error to exit code 0
+    (`Restart=on-failure` never fires), and the `Pid(-1)` "reaped"
+    sentinel would make a later `terminate_pid` `kill(-1, …)`. Use
+    `Option<Pid>`.
+16. **`src/ps.rs:196,256` — `apse ps` only probes the instance dir's
+    direct children**, missing the `x/` and `bus/` sockets (such instances
+    show `stale`; the module doc says `other`), and one `EACCES` aborts
+    the whole listing despite the documented per-row degradation.
+17. **`src/xwayland.rs:641-686`, `src/dbus_proxy.rs:251` — startup
+    readiness reads have no deadline while `SIGTERM` is blocked**; a child
+    that hangs before its handshake makes the sidecar deaf to
+    `systemctl stop`. Fix: poll `[readiness fd, sigfd]` with a deadline.
+18. **`src/sandbox/mod.rs:923-931` — S's early returns** (`waitpid_retry`
+    error, unexpected status) skip stopping the supervisor/forwarder
+    threads and the scratch/cgroup/runtime-dir teardown.
+
+## Cleanup
+
+19. **`src/sandbox/mod.rs` `RunState` raw fds** — every branch was traced:
+    no double close; the only leak is a failed first `fork`, which also
+    leaves the tagged socket and runtime dir. Making the fields `OwnedFd`
+    (fork copies the fd table, so a drop closes only that process's copy —
+    `supervise::leak`'s rationale is a misconception) removes ~17 bare
+    `unsafe` closes and the SAFETY-note gap in one change.
+20. **Duplication:** `xwayland::run`'s supervision loop is an untested
+    copy of `dbus_proxy`'s `supervise_fds`/`LoopOutcome` (move to
+    `sidecar.rs`); `keyring::relabel_to` re-implements
+    `pdeathsig::current_label`/`set_label`, and the `attr/current`
+    user-split is written three times (move to `mcs.rs`);
+    `supervise::create_pipe` duplicates `fds::create_pipe`; `wait_until`,
+    `CaptureSink`, `SourceState`, `OfferState` are duplicated across
+    `tests/chain_sandboxed.rs` and `tests/proxy_integration.rs`
+    (→ `tests/common/`).
+21. **`src/cli.rs:162` — `arm` validation** accepts `--focus --app-id foo`
+    (half pair silently ignored); `--out` silently ignores `--mime` and
+    `--ttl-millis`; messages say `--app/--instance` (`cli.rs:164`,
+    `main.rs:675`, `focus.rs:154,224,434`). Use clap
+    `conflicts_with`/`requires`.
+
+## Tests, CI, packaging
+
+22. **`SANDBOX_LOCK` poisoning cascades** (`src/testutil.rs:30` users):
+    one failing fork test turns every later one into "SANDBOX_LOCK
+    poisoned", hiding the real cause. Recover with `e.into_inner()`.
+23. **✔ `tests/phase0_interface_tables.rs:22-89` cannot fail** — every
+    `check(name, &X)` compares a static with itself; nothing tests
+    `proxy::interfaces::lookup`. `docs/repo-layout.md:263-264` overstates
+    it. Fix: assert `lookup(name)` against the protocol XMLs.
+24. **Fixed-sleep synchronisation** — `tests/proxy_integration.rs`
+    :1500,1539,2042,2191,2879,4309,4346 and `tests/chain_sandboxed.rs:812`
+    wait 700–800 ms for probe records that need ≥500 ms
+    (`PROBE_STABLE`×`PROBE_TICK`), then assert exact audit order. Use
+    `wait_until` on the capture sink.
+25. **Tests that skip or miss their branch:** the Vulkan test still skips
+    on `render`-group membership (`tests/sandbox_integration.rs:1290`;
+    obsolete since `bb4cab6`, same stale claim at `src/sandbox/mod.rs:253`);
+    the arm "EOF branch" test (`tests/proxy_integration.rs:4940`) drops
+    the peer *before* the poke, so it hits `EPIPE`, not EOF (and the
+    poke/reply sends lack `MSG_NOSIGNAL`); `examples/apps/*.toml` are
+    never parsed by a test despite `deny_unknown_fields`; the forked
+    helpers in `userns.rs:350` (waits before draining → hangs past 64 KiB)
+    and `policy.rs:625-650` (panics unwind into a copy of libtest; child
+    never reaped).
+26. **CI and gates:** `release.yml` publishes on a tag without tests or
+    clippy; nothing makes a local `cargo test` single-threaded (add
+    `[env] RUST_TEST_THREADS = "1"` in `.cargo/config.toml`);
+    `check_doc_refs.py` scans only `*.md`, so hash cites in `.yml`/`.rs`
+    go unchecked.
+27. **`scripts/diag_gpu_ioctl.sh:56-57`** — the (now correctly numbered)
+    `AMDGPU_INFO` probe passes a zeroed struct, which the driver likely
+    rejects with `EINVAL` (unverified against kernel source): a healthy
+    sandbox would print `FAIL`.
+28. **`systemd/user/apse-broker.service`** — `NotifyAccess=main` without
+    `Type=notify`, so the broker's `READY=1` is ignored.
+
+## Nits (comments that contradict code)
+
+- "fall through to the pidfd branch" where the code `continue`s:
+  `dbus_proxy.rs` ~:334, `xwayland.rs` ~:479, `keyringd.rs:682`.
+- `keyringd.rs:737` (`Ok(None)` now means EAGAIN/EINTR, not "closed");
+  `:742` SAFETY note calls a `MaybeUninit` "fully-initialised".
+- `dbus_proxy.rs:196`, `xwayland.rs:353` `pre_exec` SAFETY notes claim
+  "only dup2/fcntl"; the closure also allocates and writes — sound only
+  because the sidecars are single-threaded at spawn; say so.
+- `broker.rs:616` ("single-threaded loop"; it runs per-connection threads);
+  `proxy/mod.rs:130` ("`nix` here"; it is rustix); `proxy/mod.rs:1616`
+  (`expect("checked by the caller")` — the caller does not check);
+  `copy_out_gate.rs:8-9` (reads `release_write`, not `signal`);
+  `wayland/context.rs:75` vs proxy mode's `drop(tagged)`;
+  `proxy/signals.rs:287` (SIGUSR1's default is terminate);
+  `proxy/broker.rs` timeout message lacks a unit and other errors print
+  only the `ErrorKind`.
+- `rust-toolchain.toml:10` (only `release.yml` checks the MSRV floor);
+  `ci.yml:75-77` (actionlint config declares `ubuntu-26.04`).
+- `docs/repo-layout.md` lacks `tests/chain_sandboxed.rs`,
+  `scripts/diag_vulkan.sh`, `scripts/diag_gpu_ioctl.sh`.
+- `protocol::read_line` has no length cap (trusted local peers; low risk).
+- `keyringd.rs:972-979` teardown always sleeps 2 s per child (~4 s);
+  wait on the pidfd instead.
+
+## Suggested triage order
+
+1. #1 (shim plant — an escape), #2 (`..` app id), #8 (supervisor stops).
+2. #3 (`pivot_root` or deny `CLONE_NEWUSER`), #4 (`--focus` trust),
+   #5/#6 (audit escaping, memfd classification).
+3. #9–#13 (copy-out gate and relay robustness), #14–#18.
+4. #22–#26 (test/CI trust), then #19–#21 and the nits.

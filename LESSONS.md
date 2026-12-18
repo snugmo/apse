@@ -1817,3 +1817,13 @@ write-up.
     logging-backed feature in the field, set the log level first —
     or verify through an observable that is not a log line.
     — *the 6.5.9 field run, 2026-12-18.*
+
+130. **Rebasing a branch rewrites every hash its own docs cite.** The
+    morning quality sweep's commits cited each other by hash in
+    `docs/quality-sweep-2026-12.md`, `docs/test-coverage-plan.md` and
+    LESSONS #127/#128; a later rebase rewrote all 13, leaving 26 dead
+    references (`f586077` remapped them by subject). Run
+    `scripts/check_doc_refs.py` *after* any history rewrite, not only
+    when docs change — and it scans `*.md` only, so grep `.yml`/`.rs`
+    comments for backticked hashes too.
+    — *quality sweep B, 2026-12-18.*
