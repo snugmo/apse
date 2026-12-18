@@ -857,10 +857,9 @@ fn run_keyring(args: &KeyringArgs) -> Result<()> {
     // socket path and the app's env are unchanged (§4: no relocation).
     let (_socket, passphrase) = apse::keyring::provision(&config)?;
     if config.print_address {
-        info!(
-            "keyring: profile [env] → DBUS_SESSION_BUS_ADDRESS={}",
-            apse::keyring::bus_address(&config)
-        );
+        // A *machine-readable* flag, not a log line: the default
+        // RUST_LOG=warn would filter an info! away.
+        println!("{}", apse::keyring::bus_address(&config));
     }
     let code = sandbox::keyringd::run(&config, &passphrase)?;
     if code != 0 {

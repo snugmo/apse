@@ -804,10 +804,9 @@ pub fn run(cfg: Config) -> Result<()> {
         .with_context(|| format!("opening a pidfd for the keyring (pid {})", keyring.id()))?;
 
     if cfg.print_address {
-        info!(
-            "keyring: profile [env] → DBUS_SESSION_BUS_ADDRESS={}",
-            bus_address(&cfg)
-        );
+        // A *machine-readable* flag, not a log line: the default
+        // RUST_LOG=warn would filter an info! away.
+        println!("{}", bus_address(&cfg));
     }
 
     // The poll loop: two pidfds (the bus and the keyring) and the
