@@ -132,15 +132,22 @@ pub(crate) fn host_machine_id() -> Option<String> {
 /// App and instance IDs feed the hostname (RFC 1123-ish characters)
 /// and the cgroup name (path component); anything outside this set
 /// would break one of them, so reject it before forking.
+///
+/// `.` and `..` are rejected on top of the charset (same reasoning as
+/// [`crate::sidecar::validate_id`]: as a path component they alias the
+/// apse state root or its parent). A leading `.` is rejected too.
 pub(crate) fn validate_id(value: &str, field: &str) -> Result<()> {
     if value.is_empty()
+        || value.starts_with('.')
+        || value == ".."
         || !value
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
     {
         bail!(
-            "{field} must be non-empty and contain only [A-Za-z0-9._-] \
-             (it becomes part of the hostname and cgroup name): {value:?}"
+            "{field} must be non-empty, may not start with '.' or be '..', and \
+             contain only [A-Za-z0-9._-] (it becomes part of the hostname and \
+             cgroup name): {value:?}"
         );
     }
     Ok(())

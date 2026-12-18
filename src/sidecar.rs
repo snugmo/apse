@@ -51,13 +51,24 @@ pub fn sandbox_instance_dir(app_id: &str, instance_id: &str) -> String {
 /// so reject anything that could climb out (mirrors the sandbox's
 /// `validate_id`, which enforces the same charset for the hostname and
 /// cgroup names).
+///
+/// `.` and `..` are rejected on top of the charset: the charset alone
+/// would admit them, and as a path component they alias the apse state
+/// root (`.`) or its parent (`..`) — every app's private home under one
+/// app id. A leading `.` is rejected too (hidden dir, and it is how
+/// `.foo` sneaks past the "first char is alphanumeric" intuition).
 pub fn validate_id(value: &str, field: &str) -> Result<()> {
     if value.is_empty()
+        || value.starts_with('.')
+        || value == ".."
         || !value
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
     {
-        anyhow::bail!("{field} must be non-empty and contain only [A-Za-z0-9._-]: {value:?}");
+        anyhow::bail!(
+            "{field} must be non-empty, may not start with '.' or be '..', and \
+             contain only [A-Za-z0-9._-]: {value:?}"
+        );
     }
     Ok(())
 }
@@ -140,6 +151,11 @@ mod tests {
         assert!(validate_id("", "app").is_err());
         assert!(validate_id("../..", "app").is_err());
         assert!(validate_id("a/b", "app").is_err());
+        // `.` and `..` pass the charset but alias the state root or
+        // its parent as a path component — reject them (S12).
+        assert!(validate_id(".", "app").is_err());
+        assert!(validate_id("..", "app").is_err());
+        assert!(validate_id(".hidden", "app").is_err());
     }
 
     #[test]
