@@ -647,15 +647,20 @@ impl DaemonHost {
                     return 0;
                 }
             }
+            // Each pidfd branch reaps the child *whose* pidfd fired:
+            // polls[1] is the bus pidfd → `reap(bus)`; polls[2] is the
+            // keyring pidfd → `reap(keyring)`. A swapped pair here
+            // makes `waitpid` block on the surviving daemon (and the
+            // exited one leak).
             if polls[1].revents().intersects(PollFlags::IN) {
-                let code = reap(keyring);
+                let code = reap(bus);
                 warn!("keyringd: the private bus exited ({code}); tearing down");
                 terminate_pid(keyring.pid());
                 let _ = std::fs::remove_file(&self.bus_socket);
                 return code;
             }
             if polls[2].revents().intersects(PollFlags::IN) {
-                let code = reap(bus);
+                let code = reap(keyring);
                 warn!("keyringd: the keyring daemon exited ({code}); tearing down");
                 terminate_pid(bus.pid());
                 let _ = std::fs::remove_file(&self.bus_socket);
@@ -1203,6 +1208,76 @@ mod tests {
         assert_ne!(format!("{bus:?}"), empty);
         assert_ne!(format!("{keyring:?}"), empty);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The pidfd branch of [`DaemonHost::supervise`] reaps the child
+    /// whose pidfd fired: the branch guarding the *bus* pidfd reaps
+    /// `bus` (and returns its exit code), and the branch guarding the
+    /// *keyring* pidfd reaps `keyring` — a swapped pair makes
+    /// `waitpid` block on the surviving daemon and reports the wrong
+    /// exit code (the quality-sweep-2026-12 finding #1). The check is
+    /// on the source itself (no fork needed): each branch is
+    /// reaped-before-terminated, and the reaped handle is the one
+    /// named by its own branch's `reap(<handle>)`.
+    #[test]
+    fn supervise_reaps_the_child_whose_pidfd_fired() {
+        let src = include_str!("keyringd.rs");
+        // Extract the two pidfd branches from `supervise` (up to the
+        // `wait_without_signals` fallback that follows them).
+        let start = src
+            .find("if polls[1].revents()")
+            .expect("the bus-pidfd branch exists in supervise");
+        let end = src[start..]
+            .find("fn wait_without_signals")
+            .map(|i| start + i)
+            .expect("wait_without_signals follows the branches");
+        let branches = &src[start..end];
+        let bus_branch_end = branches
+            .find("if polls[2].revents()")
+            .expect("the keyring-pidfd branch exists in supervise");
+        let (bus_branch, kr_branch) = (&branches[..bus_branch_end], &branches[bus_branch_end..]);
+
+        // The bus-pidfd branch reaps `bus` first, then terminates the
+        // keyring; the keyring-pidfd branch does the mirror.
+        let bus_reap = "let code = reap(bus);";
+        let kr_reap = "let code = reap(keyring);";
+        assert!(
+            bus_branch.contains(bus_reap) && !bus_branch.contains(kr_reap),
+            "the bus-pidfd branch must reap the bus"
+        );
+        assert!(
+            kr_branch.contains(kr_reap) && !kr_branch.contains(bus_reap),
+            "the keyring-pidfd branch must reap the keyring"
+        );
+        assert!(
+            bus_branch.contains("terminate_pid(keyring.pid())"),
+            "the bus branch tears the keyring down"
+        );
+        assert!(
+            kr_branch.contains("terminate_pid(bus.pid())"),
+            "the keyring branch tears the bus down"
+        );
+        // Order: each branch reaps its own (already-exited) child
+        // *before* terminating the survivor — the reverse would
+        // `waitpid` on a child that has not exited yet.
+        assert!(
+            bus_branch.find(bus_reap) < bus_branch.find("terminate_pid"),
+            "reap-before-terminate in the bus branch"
+        );
+        assert!(
+            kr_branch.find(kr_reap) < kr_branch.find("terminate_pid"),
+            "reap-before-terminate in the keyring branch"
+        );
+        // The pidfd layout the branches index into: polls[1] is the
+        // bus, polls[2] the keyring (swapping the polls array without
+        // the branches would silently change which child each reap
+        // waits for).
+        let polls_start = src
+            .find("let mut polls = [")
+            .expect("the polls array exists");
+        let polls = &src[polls_start..][..200];
+        assert!(polls.contains("&bus_pidfd"), "polls[1] is the bus pidfd");
+        assert!(polls.contains("&kr_pidfd"), "polls[2] is the keyring pidfd");
     }
 
     /// The machine-id write produces a 32-hex-char id (the sd-id128
