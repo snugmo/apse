@@ -55,6 +55,9 @@ independently confirmed — verify before fixing.
    the isolation" claim overstates it. Fix: `pivot_root` +
    `umount2(old, MNT_DETACH)`, or deny `CLONE_NEWUSER` in the filter.
    (The escape chain is the reviewer's; the code shape is confirmed.)
+   **Revised** in `docs/security-review-2026-12-file-access.md` S17: the
+   kernel refuses nested userns creation to a chrooted process, so the
+   chain as stated should fail; the open question is post-exec `CapEff`.
 4. **`src/focus.rs:403` — `--focus` trusts the focused process's own
    argv/environ.** The ancestor walk starts at the focused pid; an app can
    re-exec as `argv[0]="apse" --app-id B --instance-id 1` with a forged
