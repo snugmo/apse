@@ -26,6 +26,8 @@ use log::{debug, info, warn};
 use nix::sys::signal::{Signal, Signal::*};
 use nix::sys::signalfd::SignalFd;
 use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
+use rustix::event::{PollFd, PollFlags, poll};
+use rustix::io::Errno;
 
 /// What a signal asks the loops to do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -114,15 +116,29 @@ pub fn interpret_signal(signal: Signal) -> SignalAction {
     }
 }
 
-pub(super) fn handle_signal(sigfd: &SignalFd) -> io::Result<SignalAction> {
-    let siginfo = sigfd
+/// One step of the two signalfd consumers (`run_signal_loop` and
+/// [`super::event_loop`]'s poll branch): read one record and map it
+/// to the loop's action.
+///
+/// `Ok(None)` is **not** an error: the signalfd is built with
+/// `SFD_NONBLOCK` (LESSONS #127), and both loops `poll(2)` before
+/// reading, so a record consumed between the poll and the read (or
+/// drained by any other reader on the same fd) makes the read return
+/// `EAGAIN` → `None` — "nothing to act on", the loop re-polls. The
+/// fd being closed can only be told apart by an `EBADF` read error,
+/// which surfaces as `Err`.
+pub(super) fn handle_signal(sigfd: &SignalFd) -> io::Result<Option<SignalAction>> {
+    let Some(siginfo) = sigfd
         .read_signal()
-        .map_err(io::Error::other)?
-        .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "signalfd closed"))?;
+        .map_err(|e| io::Error::other(format!("reading the signalfd: {e}")))?
+    else {
+        debug!("signalfd: no record to read (poll/read race); re-polling");
+        return Ok(None);
+    };
     let signal = Signal::try_from(siginfo.ssi_signo as i32).map_err(|e| {
         io::Error::other(format!("unknown signal number {}: {e}", siginfo.ssi_signo))
     })?;
-    Ok(interpret_signal(signal))
+    Ok(Some(interpret_signal(signal)))
 }
 
 /// Turn raw bytes (an `OsStr` or a `NAME=value` pair) into a
@@ -214,11 +230,20 @@ pub fn re_exec() -> io::Result<()> {
 pub fn run_signal_loop() -> anyhow::Result<LoopEnd> {
     let sigfd = crate::fds::setup_signalfd()
         .map_err(|e| anyhow::anyhow!("setting up the signalfd failed: {e}"))?;
+    let mut polls = [PollFd::new(&sigfd, PollFlags::IN)];
     loop {
+        match poll(&mut polls, None) {
+            Err(Errno::INTR) => continue,
+            Err(e) => return Err(anyhow::anyhow!("poll(2) in the signal loop: {e}")),
+            Ok(_) => {}
+        }
+        // The signalfd is nonblocking (LESSONS #127): poll-then-read
+        // can still race, so `None` is "nothing to act on" — re-poll.
         match handle_signal(&sigfd)? {
-            SignalAction::Continue => {}
-            SignalAction::Exit => return Ok(LoopEnd::Stopped),
-            SignalAction::ReExec => return Ok(LoopEnd::ReExec),
+            Some(SignalAction::Continue) => {}
+            Some(SignalAction::Exit) => return Ok(LoopEnd::Stopped),
+            Some(SignalAction::ReExec) => return Ok(LoopEnd::ReExec),
+            None => {}
         }
     }
 }
@@ -237,6 +262,31 @@ mod tests {
     #[test]
     fn interpret_hup_reexecs() {
         assert_eq!(interpret_signal(SIGHUP), SignalAction::ReExec);
+    }
+
+    /// An empty (but valid, nonblocking) signalfd must read as
+    /// `Ok(None)` — "nothing to act on", the re-poll contract — and
+    /// never as an error (LESSONS #127: treating the poll/read race's
+    /// `None` as a closed fd killed both loops; the field run's
+    /// 6.5.9 relay died on it before the tag-and-park loop even got a
+    /// chance to serve).
+    #[test]
+    fn handle_signal_on_an_empty_signalfd_is_none_not_an_error() {
+        let sigfd = crate::fds::setup_signalfd().unwrap();
+        assert_eq!(handle_signal(&sigfd).unwrap(), None);
+    }
+
+    /// A blocked signal delivered to the process must be read back as
+    /// its action (the positive leg: `None` above is the empty case,
+    /// this pins the non-empty one through the same function).
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn handle_signal_maps_a_delivered_blocked_signal() {
+        let sigfd = crate::fds::setup_signalfd().unwrap();
+        // SIGUSR1 is in the blocked mask (routed to the signalfd) and
+        // ignores its default disposition, so the delivery is harmless.
+        nix::sys::signal::raise(SIGUSR1).unwrap();
+        assert_eq!(handle_signal(&sigfd).unwrap(), Some(SignalAction::Continue));
     }
 
     #[test]

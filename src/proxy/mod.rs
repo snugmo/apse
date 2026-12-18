@@ -1828,10 +1828,14 @@ pub fn event_loop(
             // second when there is a signalfd, first when there is
             // not, and last-but-one when the arm listener is.
             if let Some(sf) = sigfd.as_ref().filter(|_| idx == 0) {
+                // `poll` said readable, but the record can be gone by
+                // read time (poll/read race, LESSONS #127): `None` is
+                // "nothing to act on", not a closed fd — fall through
+                // and re-poll.
                 match handle_signal(sf)? {
-                    SignalAction::Exit => return Ok(LoopEnd::Stopped),
-                    SignalAction::ReExec => return Ok(LoopEnd::ReExec),
-                    SignalAction::Continue => {}
+                    Some(SignalAction::Exit) => return Ok(LoopEnd::Stopped),
+                    Some(SignalAction::ReExec) => return Ok(LoopEnd::ReExec),
+                    Some(SignalAction::Continue) | None => {}
                 }
             } else if let Some(al) = arm_listener.as_ref().filter(|_| idx + 1 == polls.len()) {
                 match al.accept() {
