@@ -394,6 +394,10 @@ it before non-trivial changes (the full write-ups live in
   profiles, a `change_profile` exec-transition backend, no MCS
   equivalent; the open question (does a `change_profile` exec clear
   `PR_SET_PDEATHSIG`?) is in §2.2
+- `examples/apps/` — example profiles for the discovery convention
+  (decision #64): `firefox.toml`, `discord.toml` (the standalone-binary
+  shape), `chrome.toml` (a downloaded Chromium build — the 2026-12-18
+  field-run shape)
 - `assets/` — logos/headers. The header SVG lettering (wordmark and
   tagline) is baked from Open Sans (Bold / Regular) — one `<path>` per
   glyph, no `<text>` anywhere — so regenerate it with
@@ -697,7 +701,8 @@ pending canonicalization; when editing one, update the other.)*
   orphans via the `AppKillGuard` sweep. The satellites and the broker
   are **field-verified in confined mode** (enforcing, kernel 7.2.15 —
   LESSONS #45-#46). Next: the dev-VM field verification of 8.12 (6.6
-  is done — see above). Parked: 6.4 (the varlink tier, until a released
+  is done — see above, including its zero-AVC run `30c5819`).
+  Parked: 6.4 (the varlink tier, until a released
   systemd ships `PIDs` in `StartTransient` — re-checked 2026-11-04: v263
   is still in development; Fedora 45's 262.1 has no user-bus varlink
   socket), and the AppArmor second layer (`docs/apparmor.md`; the
