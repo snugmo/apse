@@ -124,6 +124,111 @@ impl Drop for EnvGuard<'_> {
     }
 }
 
+/// RAII: the supervision-loop tests block the full event-loop mask
+/// on the calling thread (`fds::setup_signalfd` does — the production
+/// loops rely on it too); restore the previous mask on drop
+/// (panics included) so the mask never leaks into the next test on
+/// this thread.
+pub struct MaskGuard(libc::sigset_t);
+
+impl MaskGuard {
+    /// Capture the current mask (the guard restores exactly it).
+    pub fn arm() -> Self {
+        let mut old = std::mem::MaybeUninit::<libc::sigset_t>::uninit();
+        // SAFETY: `old` is a valid out param for sigprocmask; the
+        // call only reads the process mask (NULL set = "don't
+        // change it").
+        unsafe { libc::sigprocmask(libc::SIG_SETMASK, std::ptr::null(), old.as_mut_ptr()) };
+        Self(unsafe { old.assume_init() })
+    }
+}
+
+impl Drop for MaskGuard {
+    fn drop(&mut self) {
+        // SAFETY: restore the mask captured on arm; SIG_SETMASK
+        // takes a pointer to the stored set, NULL old-set.
+        unsafe { libc::sigprocmask(libc::SIG_SETMASK, &self.0, std::ptr::null_mut()) };
+    }
+}
+
+/// Save the calling thread's signal mask (for [`restore_mask`]).
+///
+/// NOTE: `setup_signalfd` blocks the *event-loop* mask on the calling
+/// thread as a side effect — the fork-based harness tests must keep
+/// the thread unblocked around their forks (`unblock_all`/
+/// `restore_mask`), because a blocked mask inherited by a forked child
+/// races the child's exec and hangs the spawn nondeterministically.
+pub fn save_mask() -> libc::sigset_t {
+    let mut old = std::mem::MaybeUninit::<libc::sigset_t>::uninit();
+    // SAFETY: `old` is a valid out param for sigprocmask; NULL set =
+    // "don't change it", so this only reads the mask.
+    unsafe { libc::sigprocmask(libc::SIG_SETMASK, std::ptr::null(), old.as_mut_ptr()) };
+    // SAFETY: sigprocmask wrote a full sigset_t into `old`.
+    unsafe { old.assume_init() }
+}
+
+/// Restore a mask saved by [`save_mask`].
+pub fn restore_mask(saved: &libc::sigset_t) {
+    // SAFETY: `saved` is a full sigset_t captured by `save_mask`;
+    // SIG_SETMASK takes a pointer to it, NULL old-set.
+    unsafe { libc::sigprocmask(libc::SIG_SETMASK, saved, std::ptr::null_mut()) };
+}
+
+/// Unblock **every** signal on the calling thread and return the
+/// previous mask. For the fork-based harness tests: the event-loop
+/// mask (blocked by `setup_signalfd`) would be inherited by the
+/// forked fake child and make it ignore the teardown's SIGTERM;
+/// clearing it *before* the fork is deterministic, where a reset in
+/// the child's `pre_exec` races the exec (the nondeterministic hang
+/// the Task 1 harness hit). Callers must [`restore_mask`] when done.
+pub fn unblock_all() -> libc::sigset_t {
+    let saved = save_mask();
+    // SAFETY: an empty set with SIG_SETMASK unblocks everything;
+    // NULL old-set (the mask is already saved above).
+    let empty: libc::sigset_t = unsafe { std::mem::zeroed() };
+    unsafe { libc::sigprocmask(libc::SIG_SETMASK, &empty, std::ptr::null_mut()) };
+    saved
+}
+
+/// RAII watchdog for the fork-based loop tests: SIGKILLs the given
+/// pids after 5 s unless stopped first, so a hung loop fails instead
+/// of hanging CI (the `7a930cf` lesson — every fork test arms one).
+/// On `Drop` the watchdog is disarmed, so a passing test does not
+/// stall the runtime's thread-join at exit for the full delay.
+pub struct Watchdog {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Watchdog {
+    pub fn arm(pids: &[i32]) -> Self {
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = std::sync::Arc::clone(&stop);
+        let owned: Vec<i32> = pids.to_vec();
+        std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !flag.load(std::sync::atomic::Ordering::Relaxed)
+                && std::time::Instant::now() < deadline
+            {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            if !flag.load(std::sync::atomic::Ordering::Relaxed) {
+                for pid in owned {
+                    // SAFETY: the fake children's pids, which the
+                    // test owns; SIGKILL of our own children.
+                    let _ = unsafe { libc::kill(pid, libc::SIGKILL) };
+                }
+            }
+        });
+        Self { stop }
+    }
+}
+
+impl Drop for Watchdog {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 pub fn without_apse_env(f: impl FnOnce()) {
     with_env(
         &[

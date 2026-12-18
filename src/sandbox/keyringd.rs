@@ -42,7 +42,7 @@
 use std::collections::BTreeMap;
 use std::ffi::{CString, OsString};
 use std::io::{self, Write as _};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, BorrowedFd, RawFd};
 use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
@@ -581,6 +581,13 @@ impl DaemonHost {
     /// pidfd fires on exit and the reap is a `waitpid` here (the
     /// `process::Child` shape's own `wait()` would not work — the
     /// handles were never constructed from a `Command::spawn`).
+    ///
+    /// This is the fd-building wrapper: it degrades gracefully to
+    /// [`Self::wait_without_signals`] when the signalfd or either
+    /// pidfd is unavailable, and otherwise hands the three fds to
+    /// [`supervise_fds`], which holds the loop body (extracted so
+    /// the fork-based harness tests can drive it without the
+    /// fork/namespace scaffolding).
     fn supervise(&self, bus: &mut DaemonChild, keyring: &mut DaemonChild) -> i32 {
         let sigfd = match apse::fds::setup_signalfd() {
             Ok(fd) => fd,
@@ -605,71 +612,14 @@ impl DaemonHost {
                 return self.wait_without_signals(bus, keyring);
             }
         };
-
-        loop {
-            let mut polls = [
-                PollFd::new(&sigfd, PollFlags::IN),
-                PollFd::new(&bus_pidfd, PollFlags::IN),
-                PollFd::new(&kr_pidfd, PollFlags::IN),
-            ];
-            match poll(&mut polls, None) {
-                Ok(_) => {}
-                Err(rustix::io::Errno::INTR) => continue,
-                Err(e) => {
-                    warn!("keyringd: poll(2) failed ({e}); tearing down");
-                    break;
-                }
-            }
-            if polls[0].revents().intersects(PollFlags::IN) {
-                let siginfo = match sigfd.read_signal() {
-                    Ok(Some(s)) => s,
-                    Ok(None) => break, // signalfd closed
-                    Err(e) => {
-                        warn!("keyringd: reading the signalfd failed ({e})");
-                        break;
-                    }
-                };
-                let action = match Signal::try_from(siginfo.ssi_signo as i32) {
-                    Ok(signal) => apse::sidecar::action(signal),
-                    Err(_) => {
-                        debug!(
-                            "keyringd: ignoring signal number {} (real-time range)",
-                            siginfo.ssi_signo
-                        );
-                        "continue"
-                    }
-                };
-                if action == "stop" {
-                    info!("keyringd: stop signal; tearing down the bus and keyring");
-                    terminate_pid(keyring.pid());
-                    terminate_pid(bus.pid());
-                    return 0;
-                }
-            }
-            // Each pidfd branch reaps the child *whose* pidfd fired:
-            // polls[1] is the bus pidfd → `reap(bus)`; polls[2] is the
-            // keyring pidfd → `reap(keyring)`. A swapped pair here
-            // makes `waitpid` block on the surviving daemon (and the
-            // exited one leak).
-            if polls[1].revents().intersects(PollFlags::IN) {
-                let code = reap(bus);
-                warn!("keyringd: the private bus exited ({code}); tearing down");
-                terminate_pid(keyring.pid());
-                let _ = std::fs::remove_file(&self.bus_socket);
-                return code;
-            }
-            if polls[2].revents().intersects(PollFlags::IN) {
-                let code = reap(keyring);
-                warn!("keyringd: the keyring daemon exited ({code}); tearing down");
-                terminate_pid(bus.pid());
-                let _ = std::fs::remove_file(&self.bus_socket);
-                return code;
-            }
-        }
-        // Fell out of the loop: tear both down.
-        terminate_pid(keyring.pid());
-        terminate_pid(bus.pid());
-        0
+        supervise_fds(
+            sigfd.as_raw_fd(),
+            bus_pidfd.as_raw_fd(),
+            kr_pidfd.as_raw_fd(),
+            Path::new(&self.bus_socket),
+            bus,
+            keyring,
+        )
     }
 
     /// The fallback when the signalfd/pidfds are unavailable: wait on
@@ -679,6 +629,150 @@ impl DaemonHost {
         let code = reap(bus);
         terminate_pid(keyring.pid());
         code
+    }
+}
+
+/// The poll-loop core of [`DaemonHost::supervise`], extracted behind
+/// its own seam so the fork-based harness tests can drive it without
+/// the fork/namespace scaffolding: block on
+/// `poll(signalfd, bus pidfd, keyring pidfd)` until a stop signal, a
+/// child's exit, or a poll error, tearing down both children on the
+/// way out and returning the exit code. `bus_socket` is all the loop
+/// needs from the host (the teardown's socket cleanup), so the seam
+/// is a free function a bare test can call. The fds belong to the
+/// caller and are only polled/read here — never closed, never
+/// re-adopted.
+fn supervise_fds(
+    sigfd: RawFd,
+    bus_pidfd: RawFd,
+    kr_pidfd: RawFd,
+    bus_socket: &Path,
+    bus: &mut DaemonChild,
+    keyring: &mut DaemonChild,
+) -> i32 {
+    // SAFETY: the seam's contract — the caller owns the three fds
+    // and keeps them open for the loop's lifetime (the wrapper's
+    // `SignalFd`/`OwnedFd`s outlive the call).
+    let (sigfd, bus_pidfd, kr_pidfd) = unsafe {
+        (
+            BorrowedFd::borrow_raw(sigfd),
+            BorrowedFd::borrow_raw(bus_pidfd),
+            BorrowedFd::borrow_raw(kr_pidfd),
+        )
+    };
+    loop {
+        let mut polls = [
+            PollFd::new(&sigfd, PollFlags::IN),
+            PollFd::new(&bus_pidfd, PollFlags::IN),
+            PollFd::new(&kr_pidfd, PollFlags::IN),
+        ];
+        match poll(&mut polls, None) {
+            Ok(_) => {}
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(e) => {
+                warn!("keyringd: poll(2) failed ({e}); tearing down");
+                break;
+            }
+        }
+        if polls[0].revents().intersects(PollFlags::IN) {
+            // `poll` reported the signalfd readable, but the record
+            // can be gone by the time we read (the kernel's poll/read
+            // race): a nonblocking signalfd read then returns EAGAIN →
+            // `None`. That is "nothing to act on", not a failure —
+            // fall through to the pidfd branches and re-poll.
+            let siginfo = match read_signalfd_record(sigfd.as_raw_fd()) {
+                Ok(Some(s)) => s,
+                Ok(None) => continue,
+                Err(e) => {
+                    warn!("keyringd: reading the signalfd failed ({e})");
+                    break;
+                }
+            };
+            let action = match Signal::try_from(siginfo.ssi_signo as i32) {
+                Ok(signal) => apse::sidecar::action(signal),
+                Err(_) => {
+                    debug!(
+                        "keyringd: ignoring signal number {} (real-time range)",
+                        siginfo.ssi_signo
+                    );
+                    "continue"
+                }
+            };
+            if action == "stop" {
+                info!("keyringd: stop signal; tearing down the bus and keyring");
+                terminate_pid(keyring.pid());
+                terminate_pid(bus.pid());
+                return 0;
+            }
+        }
+        // Each pidfd branch reaps the child *whose* pidfd fired:
+        // polls[1] is the bus pidfd → `reap(bus)`; polls[2] is the
+        // keyring pidfd → `reap(keyring)`. A swapped pair here
+        // makes `waitpid` block on the surviving daemon (and the
+        // exited one leak).
+        if polls[1].revents().intersects(PollFlags::IN) {
+            let code = reap(bus);
+            warn!("keyringd: the private bus exited ({code}); tearing down");
+            terminate_pid(keyring.pid());
+            let _ = std::fs::remove_file(bus_socket);
+            return code;
+        }
+        if polls[2].revents().intersects(PollFlags::IN) {
+            let code = reap(keyring);
+            warn!("keyringd: the keyring daemon exited ({code}); tearing down");
+            terminate_pid(bus.pid());
+            let _ = std::fs::remove_file(bus_socket);
+            return code;
+        }
+    }
+    // Fell out of the loop: tear both down.
+    terminate_pid(keyring.pid());
+    terminate_pid(bus.pid());
+    0
+}
+
+/// Read one signal record from a bare signalfd fd. [`SignalFd`] can
+/// only be constructed from an `OwnedFd` it created itself, and the
+/// seam above takes a raw fd — so the one `libc::read` of a
+/// `signalfd_siginfo` is repeated here rather than thread the owned
+/// handle through. `Ok(None)` means the fd is closed (mirrors
+/// `SignalFd::read_signal`'s non-blocking `Ok(None)`).
+fn read_signalfd_record(fd: RawFd) -> io::Result<Option<libc::signalfd_siginfo>> {
+    // SAFETY: `fd` is a valid signalfd for the caller's lifetime
+    // (the seam's contract); the read is into a fully-initialised
+    // stack buffer of exactly `size_of::<signalfd_siginfo>()` bytes —
+    // the kernel either fills all of it, fails, or (closed fd)
+    // returns -1/EBADF, never a partial record.
+    let mut buf = std::mem::MaybeUninit::<libc::signalfd_siginfo>::uninit();
+    let n = unsafe {
+        libc::read(
+            fd,
+            buf.as_mut_ptr().cast::<libc::c_void>(),
+            std::mem::size_of::<libc::signalfd_siginfo>(),
+        )
+    };
+    if n == std::mem::size_of::<libc::signalfd_siginfo>() as isize {
+        // SAFETY: the read filled the whole buffer (n == size).
+        Ok(Some(unsafe { buf.assume_init() }))
+    } else if n < 0 {
+        let errno = io::Error::last_os_error();
+        // EAGAIN: the signalfd is non-blocking and its record queue
+        // is empty — the poll/read race the loop documents (poll
+        // said IN, the record is gone by the time we read). That is
+        // "no record", never a failure — mirroring nix's
+        // `SignalFd::read_signal`. EINTR: a signal interrupted the
+        // read; same handling (the loop re-polls). Anything else
+        // (EBADF, EIO…) is a real failure.
+        // (EWOULDBLOCK == EAGAIN on Linux — one arm.)
+        match errno.raw_os_error() {
+            Some(libc::EAGAIN) | Some(libc::EINTR) => Ok(None),
+            _ => Err(errno),
+        }
+    } else {
+        // The kernel documents signalfd reads as all-or-nothing; a
+        // short read here would be a kernel bug — treat it as "no
+        // record" rather than reading uninitialised memory.
+        Ok(None)
     }
 }
 
@@ -1207,6 +1301,329 @@ mod tests {
         assert_ne!(format!("{bus:?}"), empty);
         assert_ne!(format!("{keyring:?}"), empty);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ------------------------------------------------------------------
+    // The fork-based harness for `supervise_fds` (docs/test-coverage-plan
+    // .md Task 1): plain forked `sh -c '…'` children, no namespaces, no
+    // dbus, no keyring daemon — the loop's fd/pid *shape* is what is
+    // under test, not the daemons' contents.
+    // ------------------------------------------------------------------
+
+    /// Fork a fake daemon child: a raw `fork` whose child execs
+    /// `/bin/sh -c script` (the same `DaemonChild` shape — the parent
+    /// only holds the pid; the reap is the loop's `waitpid`). The
+    /// child resets its signal mask before the exec (exactly what
+    /// `daemon_child_pre_exec` does in production): the test process
+    /// runs with the event-loop mask blocked, and the harness signals
+    /// the children with SIGTERM from the watchdog/stop paths.
+    ///
+    /// SAFETY: fork(2) from a single-threaded point (SANDBOX_LOCK +
+    /// `--test-threads=1`); the child branch only execs or exits.
+    fn fork_fake(script: &str) -> DaemonChild {
+        // The child inherits the test thread's *blocked* event-loop
+        // mask; a reset in the child branch races the exec, so the
+        // mask is cleared **before** the fork instead — the child
+        // can never inherit it, and the test thread's own mask is
+        // restored after (MaskGuard covers the rest).
+        let saved = crate::testutil::unblock_all();
+        // SAFETY: fork(2); the child below execs or exits, never
+        // returns into the test.
+        let pid = match unsafe { fork() }.expect("forking the fake daemon") {
+            ForkResult::Child => {
+                let err = std::process::Command::new("/bin/sh")
+                    .arg("-c")
+                    .arg(script)
+                    .exec();
+                eprintln!("test harness: exec of /bin/sh failed: {err}");
+                std::process::exit(126);
+            }
+            ForkResult::Parent { child } => child,
+        };
+        crate::testutil::restore_mask(&saved);
+        DaemonChild { pid }
+    }
+
+    /// This thread's tid (`gettid(2)`) — the `tgkill` target for
+    /// the stop-signal test (a thread-directed signal, so only this
+    /// thread's blocked mask/signalfd sees it).
+    fn tid_of_self() -> libc::pid_t {
+        // SAFETY: gettid(2) takes no arguments and always succeeds.
+        unsafe { libc::syscall(libc::SYS_gettid) as libc::pid_t }
+    }
+
+    /// The pidfd/signalfd probe: the loop's two environment
+    /// requirements (kernel ≥ 5.3 for `pidfd_open`, a permissive
+    /// signal environment for `signalfd`) checked on a throwaway
+    /// `SignalFd` only — no child, no signal is sent. `Err` = the
+    /// environment refuses (the caller skips with the printed
+    /// reason, the repo's skip convention).
+    fn supervision_env_probe() -> Result<(), String> {
+        if apse::fds::pidfd_open(std::process::id() as i32, true).is_err() {
+            return Err("pidfd_open is refused (kernel < 5.3?)".into());
+        }
+        if apse::fds::setup_signalfd().is_err() {
+            return Err("signalfd is refused in this environment".into());
+        }
+        Ok(())
+    }
+
+    /// The loop's three fds for two fake children (signalfd + both
+    /// pidfds). The fds belong to the caller.
+    fn loop_fds(
+        bus: &DaemonChild,
+        keyring: &DaemonChild,
+    ) -> io::Result<(
+        nix::sys::signalfd::SignalFd,
+        std::os::fd::OwnedFd,
+        std::os::fd::OwnedFd,
+    )> {
+        let sigfd = apse::fds::setup_signalfd()?;
+        let bus_pidfd = apse::fds::pidfd_open(bus.pid().as_raw(), true)?;
+        let kr_pidfd = apse::fds::pidfd_open(keyring.pid().as_raw(), true)?;
+        Ok((sigfd, bus_pidfd, kr_pidfd))
+    }
+
+    /// A `DaemonHost` for the fallback test: `wait_without_signals`
+    /// only needs the struct, and `new` touches nothing but paths and
+    /// the current credentials (no namespaces). The instance id is
+    /// unique so no other test's runtime dir is touched.
+    fn test_host() -> DaemonHost {
+        let cfg = Config {
+            state_dir: Some(
+                std::env::temp_dir()
+                    .join("apse-keyringd-fallback-test")
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+            ..Config::new("testapp".into(), "9".into())
+        };
+        DaemonHost::new(&cfg).expect("the test DaemonHost builds")
+    }
+
+    /// Case (a): the bus child exits first — the loop returns the
+    /// bus's exit code and tears the keyring down. The wrong-child
+    /// regression (quality-sweep finding #1) is caught behaviorally:
+    /// a swapped reap pair makes the loop's `reap(bus)` waitpid on
+    /// the *keyring* pid — which reports the wrong exit status (or
+    /// hangs on the still-running bus, bounded by the watchdog).
+    #[test]
+    fn supervise_fds_returns_the_bus_code_and_tears_down_the_keyring() {
+        let _lock = crate::testutil::SANDBOX_LOCK
+            .lock()
+            .unwrap_or_else(|e| panic!("SANDBOX_LOCK poisoned: {e}"));
+        if let Err(reason) = supervision_env_probe() {
+            eprintln!("    skipped: {reason}");
+            return;
+        }
+        let _mask = crate::testutil::MaskGuard::arm();
+        let mut bus = fork_fake("exit 3");
+        let mut keyring = fork_fake("sleep 30");
+        let _wd = crate::testutil::Watchdog::arm(&[bus.pid().as_raw(), keyring.pid().as_raw()]);
+
+        let (sigfd, bus_pidfd, kr_pidfd) = loop_fds(&bus, &keyring).unwrap();
+        let code = supervise_fds(
+            sigfd.as_raw_fd(),
+            bus_pidfd.as_raw_fd(),
+            kr_pidfd.as_raw_fd(),
+            Path::new("/nonexistent/apse-test-bus-socket"),
+            &mut bus,
+            &mut keyring,
+        );
+        drop(sigfd);
+        drop(bus_pidfd);
+        drop(kr_pidfd);
+
+        // The bus's own code — a swapped pair would report the
+        // keyring's (a signal code, or nothing: the hang the
+        // watchdog turns into a failure).
+        assert_eq!(code, 3, "the bus's exit code must be returned");
+        // `reap` marks the reaped child `-1`: the bus is the one
+        // reaped; the keyring handle is untouched.
+        assert_eq!(bus.pid().as_raw(), -1, "the bus was reaped by the loop");
+        assert!(
+            keyring.pid().as_raw() > 0,
+            "the keyring handle is untouched"
+        );
+        // The keyring was torn down: its pid no longer exists
+        // (teardown's TERM→KILL+reap ran; a second waitpid is
+        // ECHILD).
+        assert!(
+            nix::sys::wait::waitpid(
+                Some(keyring.pid()),
+                Some(nix::sys::wait::WaitPidFlag::WNOHANG)
+            )
+            .is_err(),
+            "teardown reaped the keyring"
+        );
+    }
+
+    /// Case (b): the keyring child exits first — the mirror of
+    /// case (a): its code is returned, the bus is torn down (and
+    /// reaped by teardown), the keyring is the one the loop reaped.
+    #[test]
+    fn supervise_fds_returns_the_keyring_code_when_it_exits_first() {
+        let _lock = crate::testutil::SANDBOX_LOCK
+            .lock()
+            .unwrap_or_else(|e| panic!("SANDBOX_LOCK poisoned: {e}"));
+        if let Err(reason) = supervision_env_probe() {
+            eprintln!("    skipped: {reason}");
+            return;
+        }
+        let _mask = crate::testutil::MaskGuard::arm();
+        let mut bus = fork_fake("sleep 30");
+        let mut keyring = fork_fake("exit 7");
+        let _wd = crate::testutil::Watchdog::arm(&[bus.pid().as_raw(), keyring.pid().as_raw()]);
+
+        let (sigfd, bus_pidfd, kr_pidfd) = loop_fds(&bus, &keyring).unwrap();
+        let code = supervise_fds(
+            sigfd.as_raw_fd(),
+            bus_pidfd.as_raw_fd(),
+            kr_pidfd.as_raw_fd(),
+            Path::new("/nonexistent/apse-test-bus-socket"),
+            &mut bus,
+            &mut keyring,
+        );
+        drop(sigfd);
+        drop(bus_pidfd);
+        drop(kr_pidfd);
+
+        assert_eq!(code, 7, "the keyring's exit code must be returned");
+        assert_eq!(keyring.pid().as_raw(), -1, "the keyring was reaped");
+        assert!(bus.pid().as_raw() > 0, "the bus handle is untouched");
+        assert!(
+            nix::sys::wait::waitpid(Some(bus.pid()), Some(nix::sys::wait::WaitPidFlag::WNOHANG))
+                .is_err(),
+            "the bus was already reaped by teardown"
+        );
+    }
+
+    /// Case (c): a stop signal (SIGTERM to the test process, routed
+    /// through the signalfd) tears both children down and returns 0.
+    #[test]
+    fn supervise_fds_stop_signal_tears_both_children_down() {
+        let _lock = crate::testutil::SANDBOX_LOCK
+            .lock()
+            .unwrap_or_else(|e| panic!("SANDBOX_LOCK poisoned: {e}"));
+        if let Err(reason) = supervision_env_probe() {
+            eprintln!("    skipped: {reason}");
+            return;
+        }
+        let _mask = crate::testutil::MaskGuard::arm();
+        let mut bus = fork_fake("sleep 30");
+        let mut keyring = fork_fake("sleep 30");
+        let _wd = crate::testutil::Watchdog::arm(&[bus.pid().as_raw(), keyring.pid().as_raw()]);
+
+        let (sigfd, bus_pidfd, kr_pidfd) = loop_fds(&bus, &keyring).unwrap();
+        // The signal lands while the loop is in `poll` — the loop
+        // blocks on poll from its first instruction; the sender only
+        // needs to be scheduled once. `tgkill` to *this* thread
+        // (the loop's thread): a process-directed `kill` could be
+        // picked up by any other thread of the test binary (the
+        // watchdog's, libtest's) whose mask does not block SIGTERM —
+        // that would terminate the process. Thread-directed, the
+        // signal is queued on the test thread's signalfd.
+        let loop_tid = tid_of_self();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            // SAFETY: tgkill(tgid, tid, sig) with both ids from this
+            // process (gettid/pid are stable); SIGTERM to our own
+            // thread, blocked on it and queued on the signalfd.
+            let _ = unsafe { libc::tgkill(libc::getpid(), loop_tid, libc::SIGTERM) };
+        });
+        let code = supervise_fds(
+            sigfd.as_raw_fd(),
+            bus_pidfd.as_raw_fd(),
+            kr_pidfd.as_raw_fd(),
+            Path::new("/nonexistent/apse-test-bus-socket"),
+            &mut bus,
+            &mut keyring,
+        );
+        drop(sigfd);
+        drop(bus_pidfd);
+        drop(kr_pidfd);
+
+        assert_eq!(code, 0, "the stop path returns 0");
+        // Teardown TERM→KILLs and reaps both: neither pid is
+        // re-findable.
+        for c in [&mut bus, &mut keyring] {
+            assert!(
+                nix::sys::wait::waitpid(Some(c.pid()), Some(nix::sys::wait::WaitPidFlag::WNOHANG))
+                    .is_err(),
+                "teardown reaped {:?}",
+                c.pid()
+            );
+        }
+    }
+
+    /// Case (d): a child killed by a signal — the returned code is
+    /// the signal-derived one (`128 + signo`), not 0 (the
+    /// `unwrap_or(0)` bug class: `reap_by_pid` maps a signaled
+    /// status). The trailing `; exit` is load-bearing: a *single*
+    /// `kill -SEGV $$` lets bash exec-replace the `kill` builtin, so
+    /// the signaled process and `$$` race (the test was flaky without
+    /// it); two commands force bash to fork, so `$$` is unambiguous.
+    #[test]
+    fn supervise_fds_reports_a_signaled_child_as_128_plus_signo() {
+        let _lock = crate::testutil::SANDBOX_LOCK
+            .lock()
+            .unwrap_or_else(|e| panic!("SANDBOX_LOCK poisoned: {e}"));
+        if let Err(reason) = supervision_env_probe() {
+            eprintln!("    skipped: {reason}");
+            return;
+        }
+        let _mask = crate::testutil::MaskGuard::arm();
+        let mut bus = fork_fake("kill -SEGV $$; exit");
+        let mut keyring = fork_fake("sleep 30");
+        let _wd = crate::testutil::Watchdog::arm(&[bus.pid().as_raw(), keyring.pid().as_raw()]);
+
+        let (sigfd, bus_pidfd, kr_pidfd) = loop_fds(&bus, &keyring).unwrap();
+        let code = supervise_fds(
+            sigfd.as_raw_fd(),
+            bus_pidfd.as_raw_fd(),
+            kr_pidfd.as_raw_fd(),
+            Path::new("/nonexistent/apse-test-bus-socket"),
+            &mut bus,
+            &mut keyring,
+        );
+        drop(sigfd);
+        drop(bus_pidfd);
+        drop(kr_pidfd);
+
+        assert_ne!(code, 0, "a signaled child must not read as exit 0");
+        assert_eq!(
+            code,
+            128 + libc::SIGSEGV,
+            "the signal-derived code (128+signo) must come back"
+        );
+    }
+
+    /// Case (e): the no-signalfd/no-pidfd degrade path —
+    /// `wait_without_signals` still returns the first child's code
+    /// and tears the survivor down. (The wrapper's own degrade
+    /// branches are the `setup_signalfd`/`pidfd_open` failures the
+    /// env probe covers; this is the fallback's behavior.)
+    #[test]
+    fn wait_without_signals_returns_the_first_childs_code() {
+        let _lock = crate::testutil::SANDBOX_LOCK
+            .lock()
+            .unwrap_or_else(|e| panic!("SANDBOX_LOCK poisoned: {e}"));
+        let host = test_host();
+        let mut bus = fork_fake("exit 9");
+        let mut keyring = fork_fake("sleep 30");
+        let _wd = crate::testutil::Watchdog::arm(&[bus.pid().as_raw(), keyring.pid().as_raw()]);
+
+        let code = host.wait_without_signals(&mut bus, &mut keyring);
+        assert_eq!(code, 9);
+        assert_eq!(bus.pid().as_raw(), -1, "the bus was reaped");
+        assert!(
+            nix::sys::wait::waitpid(
+                Some(keyring.pid()),
+                Some(nix::sys::wait::WaitPidFlag::WNOHANG)
+            )
+            .is_err(),
+            "teardown reaped the keyring"
+        );
     }
 
     /// The pidfd branch of [`DaemonHost::supervise`] reaps the child

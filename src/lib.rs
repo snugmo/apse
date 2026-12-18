@@ -30,3 +30,9 @@ pub mod ps;
 pub mod sidecar;
 pub mod sockets;
 pub mod xwayland;
+
+// The shared test utilities (env locks, temp dirs, the supervision
+// loops' mask/watchdog guards) — compiled into the library only for
+// `cargo test` (the binary keeps its own copy in `src/main.rs`).
+#[cfg(test)]
+pub mod testutil;

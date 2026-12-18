@@ -278,10 +278,49 @@ pub fn run(cfg: Config) -> Result<()> {
     };
     info!("D-Bus proxy: {} -> {} ({mode})", socket, bus_address(&cfg));
 
+    match supervise_fds(&sigfd, &pidfd, &mut child) {
+        // Clean stop or a clean child exit: the sidecar exits 0.
+        Ok(LoopOutcome::Stopped) | Ok(LoopOutcome::Exited(0)) => Ok(()),
+        // The child failed: the sidecar exits with its code. The
+        // `exit` lives here, *outside* the seam, so the harness
+        // tests can drive the loop without taking the test process
+        // with it (a pure move — same process behavior).
+        Ok(LoopOutcome::Exited(code)) => {
+            std::process::exit(code);
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// What [`supervise_fds`] decided.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum LoopOutcome {
+    /// A stop signal: the child was terminated and reaped.
+    Stopped,
+    /// The child exited on its own with this exit code (a
+    /// signal-killed child reports 1 — `code().unwrap_or(1)`, the
+    /// `unwrap_or(0)` bug class: exit 0 would read as a clean exit
+    /// and hide the crash).
+    Exited(i32),
+}
+
+/// The poll-loop core of [`run`], extracted behind its own seam so
+/// the fork-based harness tests can drive it against a fake child
+/// (docs/test-coverage-plan.md Task 1): block on
+/// `poll(signalfd, pidfd)` until a stop signal or the child's exit,
+/// terminating the child on the stop path and returning the
+/// decision. The `process::exit` on a failed child exit stays in
+/// the caller — the seam never takes the process down. The fds
+/// belong to the caller.
+pub(crate) fn supervise_fds(
+    sigfd: &nix::sys::signalfd::SignalFd,
+    pidfd: &std::os::fd::OwnedFd,
+    child: &mut process::Child,
+) -> Result<LoopOutcome> {
     loop {
         let mut polls = [
-            PollFd::new(&sigfd, PollFlags::IN),
-            PollFd::new(&pidfd, PollFlags::IN),
+            PollFd::new(sigfd, PollFlags::IN),
+            PollFd::new(pidfd, PollFlags::IN),
         ];
         match poll(&mut polls, None) {
             Ok(_) => {}
@@ -291,10 +330,18 @@ pub fn run(cfg: Config) -> Result<()> {
 
         // A signal asked us to stop?
         if polls[0].revents().intersects(PollFlags::IN) {
-            let siginfo = sigfd
+            // `poll` reported the signalfd readable, but the record
+            // can be gone by the time we read (a concurrent read on
+            // the same fd, or the kernel's poll/read race): a
+            // nonblocking signalfd read then returns EAGAIN → `None`.
+            // That is "nothing to act on", not a failure — fall
+            // through to the pidfd branch and re-poll.
+            let Some(siginfo) = sigfd
                 .read_signal()
                 .map_err(|e| anyhow::anyhow!("reading the signalfd: {e}"))?
-                .ok_or_else(|| anyhow::anyhow!("signalfd closed"))?;
+            else {
+                continue;
+            };
             let action = match Signal::try_from(siginfo.ssi_signo as i32) {
                 Ok(signal) => crate::sidecar::action(signal),
                 // A signal number outside nix's enum (the real-time
@@ -309,8 +356,8 @@ pub fn run(cfg: Config) -> Result<()> {
             };
             if action == "stop" {
                 info!("D-Bus proxy: stop signal; terminating the child and exiting");
-                crate::sidecar::terminate_child(&mut child);
-                return Ok(());
+                crate::sidecar::terminate_child(child);
+                return Ok(LoopOutcome::Stopped);
             }
         }
 
@@ -322,10 +369,7 @@ pub fn run(cfg: Config) -> Result<()> {
                     // read as a clean exit and hide the crash).
                     let code = status.code().unwrap_or(1);
                     info!("D-Bus proxy: child exited with {code}; exiting");
-                    if code != 0 {
-                        std::process::exit(code);
-                    }
-                    return Ok(());
+                    return Ok(LoopOutcome::Exited(code));
                 }
                 Err(e) => return Err(anyhow::anyhow!("waiting on the D-Bus proxy child: {e}")),
             }
@@ -360,6 +404,142 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(bus_address(&cfg), "unix:path=/run/user/1000/bus");
+    }
+
+    // ---------------------------------------------------------------
+    // The fork-based harness for `supervise_fds` (docs/test-coverage
+    // -plan.md Task 1): a fake proxy is a plain `process::Child`
+    // (`/bin/sh -c '…'`), no dbus involved — the loop's fd/child
+    // *shape* is what is under test.
+    // ---------------------------------------------------------------
+
+    /// Fork a fake proxy child: `/bin/sh -c script` as a
+    /// `process::Child`, with its signal mask reset (the test process
+    /// runs with the event-loop mask blocked — the child would
+    /// inherit it and ignore the teardown's SIGTERM).
+    fn fake_child(script: &str) -> process::Child {
+        let mut cmd = process::Command::new("/bin/sh");
+        cmd.arg("-c").arg(script);
+        // The child inherits the test thread's *blocked* event-loop
+        // mask; a reset in `pre_exec` races the exec (the hang was
+        // nondeterministic), so the mask is cleared **before** the
+        // fork instead — the child can never inherit it, and the
+        // test thread's own mask is restored by `MaskGuard`.
+        let saved = crate::testutil::unblock_all();
+        let spawned = cmd.spawn();
+        crate::testutil::restore_mask(&saved);
+        spawned.expect("spawning the fake proxy")
+    }
+
+    /// The loop's fds: a signalfd + a pidfd on the child, built
+    /// exactly as production does (`setup_signalfd` blocks the
+    /// event-loop mask on the calling thread — the block is what
+    /// routes the stop-signal test's `tgkill` to the signalfd
+    /// instead of killing the test binary). `MaskGuard` (armed by
+    /// each test) restores the mask afterwards, so the block never
+    /// leaks into the next test's fork.
+    fn loop_fds(child: &process::Child) -> (nix::sys::signalfd::SignalFd, std::os::fd::OwnedFd) {
+        let sigfd = crate::fds::setup_signalfd().expect("the signalfd builds");
+        let pidfd = crate::fds::pidfd_open(child.id() as i32, true).expect("the pidfd opens");
+        (sigfd, pidfd)
+    }
+
+    /// This thread's tid (`gettid(2)`) — the `tgkill` target for the
+    /// stop-signal test (a thread-directed signal, so only this
+    /// thread's blocked mask/signalfd sees it).
+    fn tid_of_self() -> libc::pid_t {
+        // SAFETY: gettid(2) takes no arguments and always succeeds.
+        unsafe { libc::syscall(libc::SYS_gettid) as libc::pid_t }
+    }
+
+    /// The child exits cleanly (code passthrough, exit-0 arm):
+    /// `LoopOutcome::Exited(0)`.
+    #[test]
+    fn supervise_fds_reports_a_clean_child_exit() {
+        let _lock = crate::testutil::SANDBOX_LOCK
+            .lock()
+            .unwrap_or_else(|e| panic!("SANDBOX_LOCK poisoned: {e}"));
+        let _mask = crate::testutil::MaskGuard::arm();
+        let mut child = fake_child("exit 0");
+        let _wd = crate::testutil::Watchdog::arm(&[child.id() as i32]);
+        let (sigfd, pidfd) = loop_fds(&child);
+        let outcome = supervise_fds(&sigfd, &pidfd, &mut child).expect("the loop returns");
+        assert_eq!(outcome, LoopOutcome::Exited(0));
+        assert!(child.wait().unwrap().success(), "the child was reaped");
+    }
+
+    /// The `unwrap_or(0)` bug class: a child killed by a signal must
+    /// **not** read as exit 0 — the mapped code is 1 (the
+    /// `status.code().unwrap_or(1)` fix from the quality sweep).
+    #[test]
+    fn supervise_fds_reports_a_signaled_child_as_nonzero() {
+        let _lock = crate::testutil::SANDBOX_LOCK
+            .lock()
+            .unwrap_or_else(|e| panic!("SANDBOX_LOCK poisoned: {e}"));
+        let _mask = crate::testutil::MaskGuard::arm();
+        // The trailing `; exit` is load-bearing: a single
+        // `kill -SEGV $$` lets bash exec-replace the `kill` builtin,
+        // racing the signaled process against `$$` (see the
+        // keyringd harness's case (d) for the full note).
+        let mut child = fake_child("kill -SEGV $$; exit");
+        let _wd = crate::testutil::Watchdog::arm(&[child.id() as i32]);
+        let (sigfd, pidfd) = loop_fds(&child);
+        let outcome = supervise_fds(&sigfd, &pidfd, &mut child).expect("the loop returns");
+        assert_ne!(
+            outcome,
+            LoopOutcome::Exited(0),
+            "a signaled child must not read as a clean exit"
+        );
+        assert_eq!(outcome, LoopOutcome::Exited(1));
+    }
+
+    /// A non-zero clean exit passes through as-is (the caller turns
+    /// it into the sidecar's own exit code).
+    #[test]
+    fn supervise_fds_passes_a_nonzero_exit_code_through() {
+        let _lock = crate::testutil::SANDBOX_LOCK
+            .lock()
+            .unwrap_or_else(|e| panic!("SANDBOX_LOCK poisoned: {e}"));
+        let _mask = crate::testutil::MaskGuard::arm();
+        let mut child = fake_child("exit 42");
+        let _wd = crate::testutil::Watchdog::arm(&[child.id() as i32]);
+        let (sigfd, pidfd) = loop_fds(&child);
+        let outcome = supervise_fds(&sigfd, &pidfd, &mut child).expect("the loop returns");
+        assert_eq!(outcome, LoopOutcome::Exited(42));
+    }
+
+    /// The stop-signal path: a SIGTERM to the loop's thread (routed
+    /// through the signalfd — `tgkill`, thread-directed, so no other
+    /// thread of the test binary can pick it up) terminates the
+    /// child and returns `Stopped`.
+    #[test]
+    fn supervise_fds_stop_signal_terminates_the_child() {
+        let _lock = crate::testutil::SANDBOX_LOCK
+            .lock()
+            .unwrap_or_else(|e| panic!("SANDBOX_LOCK poisoned: {e}"));
+        let _mask = crate::testutil::MaskGuard::arm();
+        let mut child = fake_child("sleep 30");
+        let _wd = crate::testutil::Watchdog::arm(&[child.id() as i32]);
+        let (sigfd, pidfd) = loop_fds(&child);
+        let tid = tid_of_self();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            // SAFETY: tgkill(tgid, tid, sig) with both ids from this
+            // process; SIGTERM to the loop's own thread, blocked on
+            // it and queued on the signalfd.
+            let _ = unsafe { libc::tgkill(libc::getpid(), tid, libc::SIGTERM) };
+        });
+        let outcome = supervise_fds(&sigfd, &pidfd, &mut child).expect("the loop returns");
+        assert_eq!(outcome, LoopOutcome::Stopped);
+        // terminate_child TERMs, waits the 2 s grace, KILLs and
+        // reaps — a `sleep 30` never exits on its own, so the
+        // reaped status must be the kill's.
+        let status = child.wait().expect("terminate_child reaped the child");
+        use std::os::unix::process::ExitStatusExt as _;
+        assert!(
+            status.signal().is_some(),
+            "the child died by signal, not by exiting: {status:?}"
+        );
     }
 
     #[test]
