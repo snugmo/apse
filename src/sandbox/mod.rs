@@ -1631,8 +1631,7 @@ mod tests {
     }
 
     /// With nothing live left, the lazy cleanup removes the dir
-    /// itself (the historical behaviour, restored once no sidecar
-    /// shares the dir).
+    /// itself.
     #[test]
     fn runtime_dir_cleanup_removes_dir_when_nothing_live() {
         let dir = crate::testutil::TmpDir::new("runtime-cleanup-empty");

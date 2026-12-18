@@ -477,13 +477,7 @@ mod tests {
             }
             // The mount target must be a NUL-terminated C string: a
             // Rust &str buffer has no trailing NUL, and mount() would
-            // over-read it. (The "mount ENOENT flake" chased during
-            // Phase 2 was exactly that: a non-terminated pointer whose
-            // over-read occasionally produced a garbage-suffixed path
-            // that no longer named the dir — sticky per allocation,
-            // invisible to stat(), and easily mistaken for a kernel
-            // lookup race. v7.2's dcache/namei were examined and are
-            // not at fault.)
+            // over-read it.
             let pre = std::fs::metadata(&dir);
             let pre_s = pre
                 .as_ref()

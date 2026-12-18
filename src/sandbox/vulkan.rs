@@ -48,9 +48,9 @@ struct Icd {
 /// mirrored `/usr`, in a stable (sorted) order.
 ///
 /// A JSON whose `library_path` points *outside* `/usr` is a hard
-/// error naming the offending path — the first cut does not bind
-/// out-of-tree libraries (NVIDIA's split layouts); the error tells
-/// the user exactly what to look at. A JSON that cannot be read or
+/// error naming the offending path — out-of-tree libraries are not
+/// bound (NVIDIA's split layouts); the error tells the user exactly
+/// what to look at. A JSON that cannot be read or
 /// parsed is skipped with a warning (a third-party manifest apse
 /// does not understand must not kill the run — the loader would
 /// skip it too, but silently; apse says so).

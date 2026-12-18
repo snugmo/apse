@@ -195,12 +195,11 @@ pub fn self_reexec_to_s0() -> Result<()> {
 /// Task 8.6: the type the **stock** (unrelabeled) binary takes —
 /// `selinux/README.md`, "Operating modes": unconfined mode runs
 /// the whole stack `unconfined_t`. This is the *process* type, not
-/// the file type: pinned on the target box (2026-11-18), whose
-/// stock *file* label for the binary is `usr_t` (the `/usr`
+/// the file type: the stock *file* label is `usr_t` (the `/usr`
 /// catch-all), yet the stock *process* context after the exec is
-/// `unconfined_t` (no transition from `unconfined_t` on `usr_t`) —
-/// verified byte-identical to a never-relabeled run. A box whose
-/// stock *process* context differs must update this constant.
+/// `unconfined_t` (no transition from `unconfined_t` on `usr_t`).
+/// A box whose stock *process* context differs must update this
+/// constant.
 const STOCK_TYPE: &str = "unconfined_t";
 
 /// Task 8.6 (`--no-selinux` / `APSE_NO_SELINUX`): run *this
@@ -306,15 +305,12 @@ pub fn set_exec_context(target_type: &str) -> Result<()> {
     match write_exec_context(&ctx) {
         Ok(()) => Ok(()),
         Err(e) => {
-            // The 2026-12-16 field run: the keyring daemon's write died
-            // with EINVAL on `apse_keyringd_t:s0:c687`, while the
-            // self-narrowing's `apse_t:s0:c687` writes to the same file
-            // work — so the delta is the target type or the range.
-            // Retry once with the range dropped (`s0`): a success pins
-            // the type and loses only the per-instance category (the
-            // daemons run un-categorized, still confined); a failure
-            // keeps the original error, which names the context that
-            // the kernel rejected.
+            // The kernel may reject the (type, range) pair even when
+            // the same range works for another type. Retry once with
+            // the range dropped (`s0`): a success pins the type and
+            // loses only the per-instance category (the daemons run
+            // un-categorized, still confined); a failure keeps the
+            // original error, which names the rejected context.
             let ctx_plain = format!("{user}:{role}:{target_type}:s0");
             if let Ok(()) = write_exec_context(&ctx_plain) {
                 log::warn!(
@@ -371,9 +367,8 @@ mod tests {
     use super::*;
 
     /// The kernel NUL-terminates the selinuxfs attr strings; the parse
-    /// must strip it, or the range carries the NUL, the `range ==
-    /// target` loop guard never matches, and the one-time self re-exec
-    /// loops forever (the 260k-execve incident).
+    /// must strip it, or the `range == target` loop guard never
+    /// matches and the one-time self re-exec loops forever.
     #[test]
     fn parse_label_strips_nul_termination() {
         let l = parse_label("unconfined_u:unconfined_r:apse_t:s0\0").unwrap();

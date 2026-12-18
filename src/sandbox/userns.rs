@@ -560,8 +560,7 @@ pub(crate) mod tests {
             }
             // The namespace was created but the kernel rejected our
             // map: this is a design/kernel mismatch, not an
-            // environment quirk — fail loudly (this is the case that
-            // used to hide behind a "skip").
+            // environment quirk — fail loudly, never skip.
             Some(20) => panic!(
                 "the kernel rejected the single-extent map (this is a design failure, not an environment skip):\n{out}\n{err}"
             ),
