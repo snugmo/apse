@@ -973,12 +973,6 @@ mod tests {
     /// subtree** is still denied (the fs-grant fallback must not
     /// over-grant): the listener lives in a host dir the sandbox's
     /// grants do not cover, and the supervisor answers EACCES.
-    ///
-    /// (The old version of this test used `$HOME` as the ungranted
-    /// path — that became a *granted* writable subtree with decision
-    /// #43's private home, and the fs-grant fallback now allows it by
-    /// design: the app's own socket. The regression value is the
-    /// outside-everything case, which is what remains.)
     #[test]
     fn connect_outside_every_grant_is_denied() {
         if !crate::sandbox::userns::tests::unprivileged_userns_supported() {

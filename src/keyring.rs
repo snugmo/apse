@@ -138,9 +138,8 @@ impl Config {
 /// the daemon restarts independently of the app (and of itself), and
 /// a *directory* bind shares the dir dentry, so the socket file can
 /// come and go (crash → restart → dbus unlinks + rebinds) without
-/// either side's bind going stale. The single-file bind this replaced
-/// pinned an inode that a restart invalidates (docs/keyring-sandbox-
-/// plan.md §4, revised 2026-12-16).
+/// either side's bind going stale (a single-file bind would pin an
+/// inode a restart invalidates — docs/keyring-sandbox-plan.md §4).
 pub fn bus_socket_dir(cfg: &Config) -> String {
     format!(
         "{}/bus",
@@ -519,15 +518,14 @@ pub fn bus_argv(cfg: &Config, socket: &str) -> Vec<String> {
     // The **minimal** config file path (sandbox-side). The bus is run
     // with a bare `--config-file` — **no `--session`** — because
     // `--session` pre-registers the host's `/usr/share/dbus-1/session.conf`
-    // and `--config-file` refuses to override it (the field binary's
-    // `--config-file specified but configuration file … already requested`).
+    // and `--config-file` refuses to override it (`--config-file specified
+    // but configuration file … already requested`).
     // The minimal conf carries `<type>session</type>` + a single `<listen>`
     // and **no** `<standard_session_servicedirs>`/`<includedir>`/
     // `<servicedir>`, so the host's session conf is never read and no
-    // desktop service is activated (the 2026-12-16 field run's
-    // `execute_no_trans` wave). `socket` is the sandbox-side socket path
-    // the conf's `<listen>` and the app's `DBUS_SESSION_BUS_ADDRESS`
-    // both resolve through.
+    // desktop service is activated. `socket` is the sandbox-side socket
+    // path the conf's `<listen>` and the app's
+    // `DBUS_SESSION_BUS_ADDRESS` both resolve through.
     let _ = socket; // the listen address lives in the conf, not the CLI
     vec![
         cfg.bus_bin.clone(),
@@ -879,10 +877,9 @@ mod tests {
     #[test]
     fn bus_paths_land_in_the_instance_dir() {
         let cfg = Config::new("firefox".into(), "1".into());
-        // The §4 dir-bind revision (revised 2026-12-16): the socket
-        // lives in the instance dir's `bus/` subdir (the stable,
-        // run-surviving dir both sandboxes bind — LESSONS #118), not
-        // at the instance-dir root.
+        // The socket lives in the instance dir's `bus/` subdir (the
+        // stable, run-surviving dir both sandboxes bind — LESSONS
+        // #118), not at the instance-dir root.
         let host = bus_socket_path(&cfg);
         assert!(host.ends_with("apse/firefox-1/bus/bus-priv.sock"), "{host}");
         let sand = sandbox_bus_socket_path(&cfg);
