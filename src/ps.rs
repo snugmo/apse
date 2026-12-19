@@ -30,10 +30,12 @@
 //! Any other live socket in the instance dir is reported as `other`
 //! (a `dbus-proxy`/`xwayland` sidecar socket, or a leftover of an
 //! older version) — `ps` never hides a live listener it cannot
-//! name. A sidecar can be up while the instance dir holds no live
-//! listener of its own; that shows as live-only (`other`), which is
-//! the honest answer: `ps` lists instances, not per-process roles it
-//! cannot attribute.
+//! name. The scan covers the instance dir's children *and* their
+//! immediate subdirs (the `xwayland` sidecar's `x/` is the known
+//! one; any other subdir gets the same treatment). A sidecar can be
+//! up while the instance dir holds no live listener of its own;
+//! that shows as live-only (`other`), which is the honest answer:
+//! `ps` lists instances, not per-process roles it cannot attribute.
 //!
 //! The table goes straight to stdout (it is a query command, like
 //! `docker ps`), not through the log stream.
@@ -128,6 +130,55 @@ enum Liveness {
     Failed,
 }
 
+/// One instance's liveness scan state. `wayland_live` is keyed on
+/// the entry name (`wayland-1`) and so is only meaningful at the
+/// instance dir's top level — the recursion below never sets it from
+/// a subdir entry (harmless: no subdir is named `wayland-1`).
+#[derive(Default)]
+struct Scan {
+    wayland_live: bool,
+    other_live: bool,
+    failed: bool,
+}
+
+impl Scan {
+    /// Probe `dir`'s entries and recurse one level into subdirs.
+    /// The xwayland sidecar binds its socket under `x/` (decision
+    /// #47), so an instance whose only listener is a sidecar's must
+    /// not show `stale`; any subdir gets the same shallow scan.
+    /// Deeper nesting is left alone (ps lists instances, not file
+    /// trees). A dir that cannot be read degrades this *row* to
+    /// `failed` — it must never abort the whole listing.
+    fn scan_dir(&mut self, dir: &Path) {
+        let entries = match fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // Raced away between listing and probing: nothing
+                // to see.
+                return;
+            }
+            Err(e) => {
+                log::warn!("ps: reading {dir:?} failed: {e}; treating as unknown");
+                self.failed = true;
+                return;
+            }
+        };
+        for entry in entries.flatten() {
+            let file_name = entry.file_name().to_string_lossy().into_owned();
+            let path = entry.path();
+            match probe(&path) {
+                Liveness::Live if file_name == WAYLAND_SOCKET_NAME => self.wayland_live = true,
+                Liveness::Live => self.other_live = true,
+                Liveness::Stale | Liveness::Absent => {}
+                Liveness::Failed => self.failed = true,
+            }
+            if entry.metadata().map(|m| m.is_dir()).unwrap_or(false) {
+                self.scan_dir(&path);
+            }
+        }
+    }
+}
+
 /// Probe one path with decision #40's rule: a `connect(2)` that is
 /// accepted means a live listener (the connection is closed right
 /// away, as in the bind skeleton); `ECONNREFUSED` means stale;
@@ -177,37 +228,8 @@ fn probe_instance(
     bool, /* other */
     bool, /* failed */
 )> {
-    let mut wayland_live = false;
-    let mut other_live = false;
-    let mut failed = false;
-
-    let entries = match fs::read_dir(instance_dir) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            // Raced away between listing and probing: nothing to see.
-            return Ok((false, false, false, false));
-        }
-        Err(e) => {
-            return Err(anyhow::Error::from(e))
-                .with_context(|| format!("reading {instance_dir:?}"));
-        }
-    };
-    for entry in entries {
-        let entry = match entry {
-            Ok(e) => e,
-            Err(_) => {
-                failed = true;
-                continue;
-            }
-        };
-        let file_name = entry.file_name().to_string_lossy().into_owned();
-        match probe(&entry.path()) {
-            Liveness::Live if file_name == WAYLAND_SOCKET_NAME => wayland_live = true,
-            Liveness::Live => other_live = true,
-            Liveness::Stale | Liveness::Absent => {}
-            Liveness::Failed => failed = true,
-        }
-    }
+    let mut scan = Scan::default();
+    scan.scan_dir(instance_dir);
 
     // The arm socket lives in the *parent* of the instance dir (the
     // app's in-sandbox XDG_RUNTIME_DIR must never reach it — see
@@ -217,13 +239,13 @@ fn probe_instance(
     let arm_live = match probe(&arm_path) {
         Liveness::Live => true,
         Liveness::Failed => {
-            failed = true;
+            scan.failed = true;
             false
         }
         Liveness::Stale | Liveness::Absent => false,
     };
 
-    Ok((wayland_live, arm_live, other_live, failed))
+    Ok((scan.wayland_live, arm_live, scan.other_live, scan.failed))
 }
 
 /// List every instance dir under `$XDG_RUNTIME_DIR/apse/`, sorted by
@@ -493,6 +515,55 @@ mod tests {
         assert_eq!(rows[0].state, State::Running);
         assert!(rows[0].other_live && !rows[0].wayland_live);
         assert_eq!(rows[0].roles(), vec!["other"]);
+    }
+
+    #[test]
+    fn sidecar_socket_in_a_subdir_reports_other() {
+        // sweep-B #16: the xwayland sidecar binds under `x/`
+        // (decision #47), so an instance whose only listener lives in
+        // a subdir must report `other` (live), not `stale`.
+        let tmp = TmpDir::new("subdir");
+        let inst = tmp.0.join("foot-1");
+        std::fs::create_dir_all(inst.join("x")).unwrap();
+        let _x = leave_live_socket(&inst.join("x").join("xwayland.sock"));
+
+        let rows = list_instances(&tmp.0).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].state, State::Running);
+        assert!(rows[0].other_live && !rows[0].wayland_live);
+        assert_eq!(rows[0].roles(), vec!["other"]);
+    }
+
+    #[test]
+    fn unreadable_dir_degrades_the_row_not_the_listing() {
+        // sweep-B #16: probe_instance must never return Err on an
+        // unreadable dir — the old code propagated read_dir errors
+        // and one bad dir aborted the whole listing. Call it
+        // directly on a *file* (read_dir fails with ENOTDIR): the
+        // row must come back degraded, not an Err.
+        let tmp = TmpDir::new("eacces");
+        let not_a_dir = tmp.0.join("bad-1");
+        std::fs::write(&not_a_dir, b"not a dir\n").unwrap();
+
+        let (wayland_live, arm_live, other_live, failed) =
+            probe_instance(&tmp.0, &not_a_dir, "bad-1").unwrap();
+        assert!(failed, "a read_dir error must degrade the row");
+        assert!(!wayland_live && !arm_live && !other_live);
+
+        // The listing itself survives: a real, live instance next to
+        // it still renders.
+        let good = tmp.0.join("good-1");
+        std::fs::create_dir_all(&good).unwrap();
+        let _wl = leave_live_socket(&good.join("wayland-1"));
+        let rows = list_instances(&tmp.0).unwrap();
+        assert!(
+            rows.iter()
+                .any(|r| r.name == "good-1" && r.state == State::Running)
+        );
+        // The file is skipped by list_instances (not a dir), so it
+        // never even reaches probe_instance — the degradation path
+        // above is what guards the *raced-away* or *EACCES* cases.
+        assert!(!rows.iter().any(|r| r.name == "bad-1"));
     }
 
     #[test]

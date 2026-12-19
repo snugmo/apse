@@ -1,11 +1,11 @@
 # Quality sweep B — December 2026
 
 **Status: open — trivial items fixed, the security-relevant and
-correctness findings remain.** Fixed so far (2026-12-18/19): #2, #15
-(both halves: the `kill(-1)` sentinel + waitpid-error→0, and the
-pre-exec `/dev/null` detach clobbering the spec stdio fds), #21, #22,
-#23, #25 (the Vulkan skip and the example-profile parse), #26, #28,
-and the whole Nits section except the keyringd teardown sleeps. A second sweep, run the evening of
+correctness findings remain.** Fixed so far (2026-12-18/19): #2, #14,
+#15 (both halves: the `kill(-1)` sentinel + waitpid-error→0, and the
+pre-exec `/dev/null` detach clobbering the spec stdio fds), #16, #21,
+#22, #23, #25 (the Vulkan skip and the example-profile parse), #26,
+#28, and the whole Nits section except the keyringd teardown sleeps. A second sweep, run the evening of
 2026-12-18 after the morning sweep (`docs/quality-sweep-2026-12.md`)
 and the 6.5.9 work landed. Same shape: four parallel read-only review
 passes (`src/proxy/`+`src/wayland/`; `src/sandbox/`+`src/profile/`;
@@ -149,6 +149,15 @@ verify before fixing.
     direct children**, missing the `x/` and `bus/` sockets (such instances
     show `stale`; the module doc says `other`), and one `EACCES` aborts
     the whole listing despite the documented per-row degradation.
+    **FIXED** — `probe_instance`'s scan moved into a `Scan` helper that
+    recurses one level into subdirs (so an instance whose only listener
+    is a sidecar's `x/` socket reports `other`, not `stale`), and a
+    `read_dir` failure now degrades the row (`probe_failed`) instead of
+    returning `Err` that aborted the whole listing. Regression tests
+    `sidecar_socket_in_a_subdir_reports_other` and
+    `unreadable_dir_degrades_the_row_not_the_listing`. Note: the bus
+    sidecar's socket is a direct child (`bus.sock`), already probed;
+    the subdir gap was the `x/` one.
 17. **`src/xwayland.rs:641-686`, `src/dbus_proxy.rs:251` — startup
     readiness reads have no deadline while `SIGTERM` is blocked**; a child
     that hangs before its handshake makes the sidecar deaf to
