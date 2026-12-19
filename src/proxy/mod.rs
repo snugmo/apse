@@ -118,6 +118,13 @@ const MAX_FDS: usize = 28;
 /// large (str/array arguments); the per-direction reassembly buffer
 /// handles whatever exceeds a chunk.
 const READ_SIZE: usize = 4096;
+/// Cap on fds received but not yet consumed by a parsed message
+/// (quality-sweep-B #12). A well-behaved peer consumes every fd it
+/// sends within a few messages, so the queue never approaches this;
+/// a malicious one can drive the proxy process into `EMFILE` with
+/// unconsumed `SCM_RIGHTS` fds otherwise. Exceeding the cap fails
+/// the relay closed (the fds are dropped as the queue is cleared).
+const MAX_QUEUED_FDS: usize = 256;
 
 // ------------------------------------------------------------------------
 // Socket I/O
@@ -889,6 +896,15 @@ impl Relay {
             Dir::ClientToServer => (&self.down, &mut self.down_buf, &mut self.down_fds),
             Dir::ServerToClient => (&self.up, &mut self.up_buf, &mut self.up_fds),
         };
+        // Quality-sweep-B #12: the cap is checked BEFORE the recv —
+        // a peer that never consumes its fds would otherwise grow
+        // the queue (and the process's fd table) without bound.
+        if fds.len() > MAX_QUEUED_FDS {
+            return Err(RelayEnd::Protocol(format!(
+                "{} fds received but never consumed (cap {MAX_QUEUED_FDS})",
+                fds.len()
+            )));
+        }
         let mut chunk = [0u8; READ_SIZE];
         let n = sock.recv(&mut chunk, fds).map_err(RelayEnd::Io)?;
         if n == 0 {
@@ -1868,6 +1884,20 @@ fn spawn_relay(app: UnixStream, cfg: &RelayConfig) -> io::Result<()> {
     Ok(())
 }
 
+/// Whether an `accept` failure is transient — the proxy must keep
+/// running instead of dying on it (quality-sweep-B #12): the kernel
+/// was out of fds (`EMFILE`/`ENFILE`), the connection was aborted in
+/// flight (`ECONNABORTED`), a signal interrupted the call (`EINTR`),
+/// or the listener was momentarily not ready (`EAGAIN`/`EWOULDBLOCK`).
+fn accept_is_transient(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted
+    ) || e
+        .raw_os_error()
+        .is_some_and(|c| matches!(c, libc::EAGAIN | libc::EMFILE | libc::ENFILE))
+}
+
 /// The proxy event loop: accept app connections on `public`, spawn a
 /// relay per connection (each upstream-connects to `tagged_path`).
 ///
@@ -1940,7 +1970,13 @@ pub fn event_loop(
                             warn!("arm socket: {e}");
                         }
                     }
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                    Err(e) if accept_is_transient(&e) => {
+                        // Quality-sweep-B #12: a transient accept
+                        // failure (EMFILE/ENFILE/ECONNABORTED/EINTR/
+                        // EAGAIN/EWOULDBLOCK) must not end the whole
+                        // proxy — log and keep the loop running.
+                        warn!("arm socket: transient accept failure: {e}");
+                    }
                     Err(e) => return Err(e),
                 }
             } else {
@@ -1950,7 +1986,12 @@ pub fn event_loop(
                             warn!("dropping app connection: {e}");
                         }
                     }
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                    Err(e) if accept_is_transient(&e) => {
+                        // Quality-sweep-B #12: as above — the proxy
+                        // outlives a transient accept failure (the
+                        // client simply reconnects).
+                        warn!("app connection: transient accept failure: {e}");
+                    }
                     Err(e) => return Err(e),
                 }
             }
@@ -2296,6 +2337,74 @@ mod tests {
             "expected a gate=expired record, got {lines:?}"
         );
         assert!(!lines.iter().any(|l| l.contains("gate=released")));
+    }
+
+    // ----------------------------------------------------------------
+    // The accept loop: transient failures (quality-sweep-B #12)
+    // ----------------------------------------------------------------
+
+    /// A transient `accept` failure must not end the event loop: the
+    /// loop logs it and keeps accepting (the client reconnects). The
+    /// classification itself is a pure function; the loop's handling
+    /// is the `accept_is_transient` arm in `event_loop`.
+    #[test]
+    fn accept_transient_classification() {
+        let emfile = io::Error::from_raw_os_error(libc::EMFILE);
+        let enfile = io::Error::from_raw_os_error(libc::ENFILE);
+        let aborted = io::Error::from_raw_os_error(libc::ECONNABORTED);
+        let intr = io::Error::from_raw_os_error(libc::EINTR);
+        let again = io::Error::from_raw_os_error(libc::EAGAIN);
+        assert!(accept_is_transient(&emfile));
+        assert!(accept_is_transient(&enfile));
+        assert!(accept_is_transient(&aborted));
+        assert!(accept_is_transient(&intr));
+        assert!(accept_is_transient(&again));
+        // A genuine failure (e.g. the listener fd was closed under
+        // us) still ends the loop.
+        let bad = io::Error::from_raw_os_error(libc::EBADF);
+        assert!(!accept_is_transient(&bad));
+    }
+
+    /// The fd-queue cap (quality-sweep-B #12): a peer that sends fds
+    /// but never consumes them must not be able to grow the relay's
+    /// queue without bound. The cap fails the relay closed once the
+    /// queue exceeds `MAX_QUEUED_FDS`.
+    #[test]
+    fn pump_caps_the_queued_fds() {
+        let (down_a, down_b) = UnixStream::pair().unwrap();
+        let (up_a, up_b) = UnixStream::pair().unwrap();
+        let (audit, _lines) = recording_audit();
+        let mut relay = Relay::new(
+            down_a,
+            up_a,
+            RelayConfig {
+                tagged_path: PathBuf::from("/tmp/unused"),
+                policy: Arc::new(Policy::default()),
+                clipboard: ClipboardPolicy::Deny,
+                audit,
+                broker: None,
+                copy_out_gate: false,
+                release_map: None,
+            },
+            None,
+        );
+        // Seed the queue past the cap (the check fires before any
+        // message can drain it).
+        for _ in 0..=MAX_QUEUED_FDS {
+            let fd = rustix::fs::memfd_create("f", rustix::fs::MemfdFlags::empty()).unwrap();
+            relay.down_fds.push_back(fd);
+        }
+        // Keep the peer ends alive (a dropped Relay would close the
+        // sockets the test still reads).
+        std::mem::forget((down_b, up_b));
+        let end = relay.pump(Dir::ClientToServer).unwrap_err();
+        match end {
+            RelayEnd::Protocol(p) => assert!(
+                p.contains("never consumed"),
+                "unexpected protocol error: {p}"
+            ),
+            other => panic!("expected a Protocol error, got {other:?}"),
+        }
     }
 
     // ----------------------------------------------------------------

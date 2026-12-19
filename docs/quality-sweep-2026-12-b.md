@@ -4,7 +4,7 @@
 correctness findings remain.** Fixed so far (2026-12-18/19): #2, #14,
 #15 (both halves: the `kill(-1)` sentinel + waitpid-error→0, and the
 pre-exec `/dev/null` detach clobbering the spec stdio fds), #16, #17, #18 (the thread-join half),
-#10, #11, #21, #22, #23, #25 (the Vulkan skip and the example-profile parse),
+#10, #11, #12, #21, #22, #23, #25 (the Vulkan skip and the example-profile parse),
 #26, #28, and the whole Nits section except the keyringd teardown
 sleeps. A second sweep, run the evening of
 2026-12-18 after the morning sweep (`docs/quality-sweep-2026-12.md`)
@@ -127,11 +127,20 @@ verify before fixing.
     copy. Tests: `release_held_rechecks_the_device_object` +
     `destroy_of_the_device_object_expires_the_hold` + the two
     `gate_expire_device_*` gate tests.)*
-12. **`src/proxy/mod.rs:1848,1858` — any non-`WouldBlock` `accept` error
+12. **✔ `src/proxy/mod.rs:1848,1858` — any non-`WouldBlock` `accept` error
     ends the whole proxy**, and fds received but never consumed pile up in
     `down_fds` without bound, so a client can drive it into `EMFILE`. Fix:
     log-and-continue on `EMFILE`/`ENFILE`/`ECONNABORTED`/`EINTR`; cap
-    queued fds per relay and fail that relay closed.
+    queued fds per relay and fail that relay closed. *(fixed — both
+    halves: a new `accept_is_transient` classification (`WouldBlock`/
+    `Interrupted`/`ConnectionAborted` kinds, plus raw `EAGAIN`/`EMFILE`/
+    `ENFILE`; on this toolchain `ErrorKind::TooManyOpenFiles` is
+    unstable, so the errno is matched raw) makes both accept arms
+    log-and-continue instead of returning; and `pump` now checks the
+    per-direction fd queue against `MAX_QUEUED_FDS` (256) *before* the
+    `recvmsg`, failing that relay closed with a protocol error — the
+    fds drop with the relay. Tests: `accept_transient_classification` +
+    `pump_caps_the_queued_fds`.)*
 13. **`src/proxy/mod.rs:1442` (`intercept_registry`) — a `bind` racing a
     `global_remove` gets a fatal injected error**; libwayland makes this
     harmless. Fix: keep a removed-but-shown set and forward those binds.
