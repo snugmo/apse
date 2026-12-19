@@ -194,7 +194,11 @@ pending canonicalization; when editing one, update the other.)*
   filter, so children of the app that inherit the seccomp filter are
   served with the same capability set, and a failed verdict answers
   EPERM rather than hanging (decision #32, resolved — the Firefox e2e
-  ran a real multi-process GUI app to a clean SIGTERM shutdown).
+  ran a real multi-process GUI app to a clean SIGTERM shutdown). A
+  `recv_notif` error is *not* fatal on its own: `ENOENT` (the trapped
+  thread died between `poll` and `recv` — routine in signal-heavy
+  apps) and `EINTR` just `continue` the loop; only a genuinely broken
+  listener ends it (sweep-B #8).
 - SIGTERM/SIGINT are **forwarded to the app** (SIGTERM, then SIGKILL
   after 2 s, since pidns-init ignores default-action signals, #13/#33);
   SIGHUP also terminates the app and exits 129. S sends `READY=1` to
@@ -219,10 +223,13 @@ pending canonicalization; when editing one, update the other.)*
   `gate=armed`; the arm is atomic one-shot, key `(app, instance)`,
   expired arms are swept on each operation, and `--auto-decide` mode
   refuses it, decision #53) and `clipboard-write` (one-way, Phase 6 — the
-  daemon fires `notify-send` and closes with no reply). The write
-  notification
+  daemon fires `notify-send` and closes with no reply; the child is
+  reaped on a detached thread, so no zombie accumulates — sweep-B #14).
+  The write notification
   is fire-and-forget and fails open: the relay's `notify_write` uses a 2
-  s deadline and never blocks or alters the write. The *user's* answer
+  s deadline and never blocks or alters the write. The notice no longer
+  claims the data is "placed" (it says the app "copied" it and names
+  `apse arm --out` — the wire note carries no held/released flag). The *user's* answer
   travels over a second, session-scoped socket
   (`$XDG_RUNTIME_DIR/apse/decision.sock`): `apse decide` lists the
   pending prompts (oldest first, each with an id) or resolves the oldest
@@ -251,9 +258,9 @@ pending canonicalization; when editing one, update the other.)*
   decision #53), 6.5.9 (the per-instance copy-out gate — the
   `--copy-out-gate` hold-and-release in the relay and the `arm --out`
   per-instance arm socket; implemented `c7fd3b9`/`de263d9`/`5038dcf`/
-  `4981768`, tested `84287fd` — remaining: live-desktop field
-  verification and the confined-mode arm-socket labeling, cf. decision
-  #48), 8.2 (the SELinux
+  `4981768`, tested `84287fd` — **field-verified on the dev VM
+  2026-12-18, enforcing, zero AVCs**; the confined-mode arm-socket
+  labeling needs no new grant (cf. decision #48)), 8.2 (the SELinux
   module — see the "Per-instance MCS" fact above for what it actually
   isolates),
   8.4 (the integration test suite), 8.5 (the threat-model

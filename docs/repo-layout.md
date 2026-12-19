@@ -42,7 +42,9 @@ things are**; behavior lives in README.md, decisions in PLAN.md.)*
     copy-out notification), the copy-out gate (6.5.9, `copy_out_gate.rs`:
     `CopyOutGate` —
     the app's `set_selection` is held per selection, audited
-    `gate=held`, replaced/expired (source destroy, 30 s TTL), and
+    `gate=held`, replaced/expired (source or device destroy, a clear,
+    the 30 s TTL; the release re-checks the device object against the
+    connection's tables before replaying), and
     released on a poke over the per-relay release socketpair — the
     event loop serves the per-instance arm socket
     (`$XDG_RUNTIME_DIR/apse/arm-<app>-<inst>.sock`, parent level of
@@ -91,8 +93,9 @@ things are**; behavior lives in README.md, decisions in PLAN.md.)*
     TERM/INT/HUP); the child's lifetime is a private socketpair handed
     over as `--fd=3` (**non**-CLOEXEC — `execve` closes CLOEXEC fds), so
     even a SIGKILL'd sidecar tears the proxy down (decision #36);
-    sync-byte readiness gate; public `bus.sock` in the per-instance
-    runtime dir, owner-only
+    sync-byte readiness gate — `fds::poll_readable_until_stop`,
+    bounded and stop-wakeable (sweep-B #17, LESSONS #134); public
+    `bus.sock` in the per-instance runtime dir, owner-only
 - `mcs.rs` — per-instance MCS categories (phase 8.2, confined mode
   only): one category `cN` of the user's `s0-s0:c0.c1023` range per
   (app-id, instance-id) via a stable FNV-1a hash; the one-time
@@ -131,7 +134,9 @@ things are**; behavior lives in README.md, decisions in PLAN.md.)*
   must `listen` — Xwayland's `-listenfd` path adopts the fd as-is) and
   hands it over as `-listenfd` (non-CLOEXEC); a socketpair as
   `-displayfd` is the readiness gate (display number cross-checked
-  against `--display`); the X socket and MIT auth file live in the
+  against `--display`; `fds::poll_readable_until_stop`, bounded and
+  stop-wakeable — sweep-B #17, LESSONS #134); the X socket and MIT
+  auth file live in the
   instance dir's `x/` subdir (decision #47 — `apse_xsocket_t` in
   confined mode; the socket file itself stays `apse_t` via the kernel's
   `selinux_sock_graft`); `-auth` (MIT cookie), `-nolisten tcp`,
@@ -191,6 +196,8 @@ things are**; behavior lives in README.md, decisions in PLAN.md.)*
   `mod` (S→A→B pipeline,
   `run_sandboxed`, the S-side signal forwarder / `terminate_app`, the
   `waitpid_retry` + `AppKillGuard` orphan backstop, #41, the
+  supervisor/forwarder threads `stop`+`join` on *every* reap path —
+  including the error ones, sweep-B #18 — the
   decision-#42 `PR_SET_PDEATHSIG` cascade — A sets `SIGUSR1` after the
   first fork and installs its handler after the second (B does not
   inherit it); the handler only sets a flag, and the delivery's `EINTR`
@@ -214,7 +221,11 @@ things are**; behavior lives in README.md, decisions in PLAN.md.)*
   #58): one row per per-instance runtime dir under
   `$XDG_RUNTIME_DIR/apse/`, probed with decision #40's own liveness
   rule (accepted → live, `ECONNREFUSED` → stale, anything else →
-  `unknown`), the STATE/NAME/ROLES/MODIFIED table, and the
+  `unknown`; the probe recurses one level into subdirs so a
+  sidecar's nested socket — e.g. `x/` — is found, and a `read_dir`
+  failure degrades just that row to `probe_failed` instead of
+  aborting the listing — sweep-B #16), the STATE/NAME/ROLES/MODIFIED
+  table, and the
   `wayland-1` / `arm-<name>.sock` / `other` role split
 - `src/keyring.rs` — the task-6.6 private-bus + Secret Service
   sidecar: `dbus-daemon --session --address=… --print-address=1
@@ -222,8 +233,11 @@ things are**; behavior lives in README.md, decisions in PLAN.md.)*
   `gnome-keyring-daemon --components=secrets --unlock` on it
   (passphrase fed on stdin from the host desktop keyring via
   `secret-tool` or a 0600 file — the **default** file is auto-created
-  on first run (32 random bytes hex, atomic, 0600; an explicit
-  `--passphrase-file` that is missing stays an error); never derived,
+  on first run (32 random bytes hex, atomic via a `<path>.tmp` that is
+  self-healed on entry and unlinked on any failure, 0600; an explicit
+  `--passphrase-file` that is missing stays an error); the passphrase
+  is carried as a `SecretString` (zeroize's `ZeroizeOnDrop`; no
+  Debug/Display/Deref) so it zeroizes on drop; never derived,
   never entering the sandbox; the daemon has no `--dir` — it is steered by
   `XDG_DATA_HOME`, and the keyring store lives in a dedicated
   `$XDG_DATA_HOME/apse-keyring/<app>` tree, **not** the per-app state

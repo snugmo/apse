@@ -312,8 +312,10 @@ for both ends. On the way *in* from the app it can apply:
   receive-gate) — the app's *publication* of the clipboard or primary
   selection is **held** by the relay instead of forwarded: the
   `set_selection` is stored per selection (a new copy **replaces** the
-  pending one, the app **destroying** its source **expires** it, and a
-  30 s TTL bounds it — the hold is never auto-released) and audited
+  pending one, a **clear** cancels it, the app **destroying** its source
+  or its device **expires** it, and a
+  30 s TTL bounds it — the hold is never auto-released, and a release
+  re-checks the device object still exists before replaying) and audited
   `gate=held`, so the host selection stays what it was and the data
   never leaves the sandbox. The copy-out tripwire still fires. The hold
   is released by `apse arm --out`, which connects to the relay's
@@ -342,8 +344,9 @@ for both ends. On the way *in* from the app it can apply:
   `fstat`s the fd it already holds; a pipe/socket reports no size, a
   dropped read records 0). Under `--copy-out-gate` a gated `set` is
   audited `gate=held` when the relay stores it, and again `gate=released`
-  (forwarded by an `arm --out`) or `gate=expired` (the TTL or the
-  source's destroy), so the hold's whole life is in the log.
+  (forwarded by an `arm --out`) or `gate=expired` (the TTL, the
+  source's or the device's destroy, or a clear), so the hold's whole
+  life is in the log.
 
 In deployment the relay's stderr reaches the **host** journal
 (`StandardError=journal` / `LogDriver=passthrough` in whatever unit you

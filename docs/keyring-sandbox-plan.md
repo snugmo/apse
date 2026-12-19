@@ -60,7 +60,10 @@ Stays (all field-verified on the dev VM, 2026-12-14):
   `sockets::prepare_bind_path` → host-side passphrase resolution →
   `spawn_bus`/`spawn_keyring` → `poll(signalfd, bus pidfd, keyring
   pidfd)` with TERM→2 s→KILL teardown and the `PR_SET_PDEATHSIG`
-  backstop.
+  backstop — since 2026-12-19 the sidecar-death leg is decision #42's
+  (sidecar arms `SIGUSR1` on A; A's handler sets a flag; on `EINTR`
+  A explicitly `kill(B, SIGKILL)` — a `pdeathsig` cannot reach B,
+  pid-ns init; decision #66, LESSONS #132).
 - The per-instance private bus socket in the instance runtime dir
   (`bus-priv.sock`, 0600), the app's `DBUS_SESSION_BUS_ADDRESS`
   redirect, the `run --keyring` env wiring — all now under the
