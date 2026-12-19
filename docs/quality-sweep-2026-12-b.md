@@ -4,7 +4,7 @@
 correctness findings remain.** Fixed so far (2026-12-18/19): #2, #14,
 #15 (both halves: the `kill(-1)` sentinel + waitpid-error→0, and the
 pre-exec `/dev/null` detach clobbering the spec stdio fds), #16, #17, #18 (the thread-join half),
-#10, #11, #12, #21, #22, #23, #25 (the Vulkan skip and the example-profile parse),
+#10, #11, #12, #13, #21, #22, #23, #25 (the Vulkan skip and the example-profile parse),
 #26, #28, and the whole Nits section except the keyringd teardown
 sleeps. A second sweep, run the evening of
 2026-12-18 after the morning sweep (`docs/quality-sweep-2026-12.md`)
@@ -141,9 +141,16 @@ verify before fixing.
     `recvmsg`, failing that relay closed with a protocol error — the
     fds drop with the relay. Tests: `accept_transient_classification` +
     `pump_caps_the_queued_fds`.)*
-13. **`src/proxy/mod.rs:1442` (`intercept_registry`) — a `bind` racing a
+13. **✔ `src/proxy/mod.rs:1442` (`intercept_registry`) — a `bind` racing a
     `global_remove` gets a fatal injected error**; libwayland makes this
     harmless. Fix: keep a removed-but-shown set and forward those binds.
+    *(fixed: `GlobalInterceptor` gained a `removed_but_shown` set — a
+    `global_remove` of a *shown* global moves its id there instead of
+    dropping it entirely, and a `bind` of such an id is forwarded (the
+    compositor rejects it harmlessly) rather than answered with a fatal
+    injected `wl_display.error`. Test:
+    `bind_racing_a_global_remove_is_forwarded`, driven through the real
+    `RelayContext::intercept` path.)*
 14. **`src/broker.rs:925,947` — every `notify-send` child is dropped
     unwaited**, a zombie per prompt/notice for the session. And the
     copy-out notice is worded as "placed data on your clipboard" even for

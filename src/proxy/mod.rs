@@ -278,6 +278,14 @@ struct GlobalInterceptor {
     /// from the client (not allowlisted). Tracked so the matching
     /// `global_remove` can be dropped (the client never saw it).
     hidden: HashSet<u32>,
+    /// Globals that were shown but whose `global_remove` already
+    /// arrived (quality-sweep-B #13): the client may still have a
+    /// `bind` in flight for one — the race window between the
+    /// compositor removing the global and the client processing the
+    /// removal. A `bind` of one of these is forwarded (libwayland
+    /// makes the bind fail harmlessly on the compositor side), not
+    /// rejected with a fatal injected error.
+    removed_but_shown: HashSet<u32>,
 }
 
 /// How often a pending size probe is re-measured (and the relay's
@@ -575,6 +583,7 @@ impl Relay {
                 policy,
                 shown: HashSet::new(),
                 hidden: HashSet::new(),
+                removed_but_shown: HashSet::new(),
             },
             clipboard: ClipboardGate::new(clipboard),
             audit,
@@ -1552,9 +1561,15 @@ impl<'a> RelayContext<'a> {
                     debug!("dropping global_remove {name} (the global was hidden)");
                     ForwardAction::Drop
                 } else {
-                    // Shown (the client must be told to drop its binding)
-                    // or a stray removal the client will ignore.
-                    self.globals.shown.remove(&name);
+                    // Shown (the client must be told to drop its
+                    // binding) or a stray removal the client will
+                    // ignore. The id moves to `removed_but_shown`: a
+                    // `bind` racing this removal (quality-sweep-B
+                    // #13) must not get a fatal injected error —
+                    // libwayland makes it fail harmlessly.
+                    if self.globals.shown.remove(&name) {
+                        self.globals.removed_but_shown.insert(name);
+                    }
                     ForwardAction::Forward
                 }
             }
@@ -1567,7 +1582,13 @@ impl<'a> RelayContext<'a> {
                         ));
                     }
                 };
-                if self.globals.shown.contains(&name) {
+                if self.globals.shown.contains(&name)
+                    // A bind racing a global_remove: the client may
+                    // not have processed the removal yet (quality-
+                    // sweep-B #13). Forward it — the compositor
+                    // rejects the bind harmlessly.
+                    || self.globals.removed_but_shown.contains(&name)
+                {
                     ForwardAction::Forward
                 } else {
                     let what =
@@ -2093,6 +2114,108 @@ mod tests {
             release_map: relay.release_map.as_ref(),
         };
         RelayContext::observe_selection_write(&mut ctx, parsed)
+    }
+
+    /// Quality-sweep-B #13: a `bind` racing a `global_remove` must be
+    /// forwarded, not answered with a fatal injected error. The client
+    /// may not have processed the removal yet; libwayland makes the
+    /// bind fail harmlessly on the compositor side. Driven through the
+    /// real `RelayContext::intercept` (the same call `forward` makes).
+    #[test]
+    fn bind_racing_a_global_remove_is_forwarded() {
+        let reg = crate::proxy::interfaces::lookup("wl_registry").unwrap();
+        // A relay whose policy allowlists `wl_compositor` (the global
+        // the bind targets must be allowlisted for it to be shown).
+        let (down_a, down_b) = UnixStream::pair().unwrap();
+        let (up_a, up_b) = UnixStream::pair().unwrap();
+        let (audit, _lines) = recording_audit();
+        let mut relay = Relay::new(
+            down_a,
+            up_a,
+            RelayConfig {
+                tagged_path: PathBuf::from("/tmp/unused"),
+                policy: Arc::new(Policy::from_csv("wl_compositor")),
+                clipboard: ClipboardPolicy::Deny,
+                audit,
+                broker: None,
+                copy_out_gate: false,
+                release_map: None,
+            },
+            None,
+        );
+        // Keep the peer ends alive for the test's lifetime.
+        std::mem::forget((down_b, up_b));
+
+        // The global is announced (shown) ...
+        relay.g.shown.insert(7);
+
+        // ... then removed before the client binds.
+        let rm_desc = reg
+            .events
+            .iter()
+            .find(|d| d.name == "global_remove")
+            .unwrap();
+        let rm_op = u16::try_from(
+            reg.events
+                .iter()
+                .position(|d| d.name == "global_remove")
+                .unwrap(),
+        )
+        .unwrap();
+        let rm_msg = Message {
+            sender_id: 1,
+            opcode: rm_op,
+            args: vec![Argument::Uint(7)].into(),
+        };
+        let parsed = ParsedMessage {
+            dir: Dir::ServerToClient,
+            sender: reg,
+            desc: rm_desc,
+            msg: &rm_msg,
+            raw: b"global_remove",
+        };
+        let mut ctx = RelayContext {
+            tables: &mut relay.tables,
+            globals: &mut relay.g,
+            clipboard: &mut relay.clipboard,
+            broker: relay.broker.as_ref(),
+            audit: &relay.audit,
+            probes: &mut relay.probes,
+            gate: relay.gate.as_mut(),
+            release_map: relay.release_map.as_ref(),
+        };
+        let action = ctx.intercept(&relay.down, &parsed).unwrap();
+        assert_eq!(action, ForwardAction::Forward);
+        assert!(relay.g.removed_but_shown.contains(&7));
+
+        // The app's bind arrives: forwarded, NOT a fatal error.
+        let bind_desc = reg.requests.iter().find(|d| d.name == "bind").unwrap();
+        let bind_op =
+            u16::try_from(reg.requests.iter().position(|d| d.name == "bind").unwrap()).unwrap();
+        let bind_msg = Message {
+            sender_id: 2,
+            opcode: bind_op,
+            args: vec![Argument::Uint(7), Argument::Uint(1), Argument::NewId(3)].into(),
+        };
+        let parsed = ParsedMessage {
+            dir: Dir::ClientToServer,
+            sender: reg,
+            desc: bind_desc,
+            msg: &bind_msg,
+            raw: b"bind",
+        };
+        let mut ctx = RelayContext {
+            tables: &mut relay.tables,
+            globals: &mut relay.g,
+            clipboard: &mut relay.clipboard,
+            broker: relay.broker.as_ref(),
+            audit: &relay.audit,
+            probes: &mut relay.probes,
+            gate: relay.gate.as_mut(),
+            release_map: relay.release_map.as_ref(),
+        };
+        let action = ctx.intercept(&relay.down, &parsed).unwrap();
+        assert_eq!(action, ForwardAction::Forward);
     }
 
     /// Quality-sweep-B #10: a `set_selection` with a NULL source (a
