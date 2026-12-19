@@ -51,6 +51,11 @@ use log::{debug, info};
 use nix::sys::signal::{SigSet, SigmaskHow, Signal};
 use rustix::event::{PollFd, PollFlags, poll};
 
+/// How long the readiness gate waits for the proxy's sync byte
+/// before giving up (quality-sweep-B #17 — a proxy that hangs before
+/// its handshake must not make the sidecar deaf to `systemctl stop`).
+const SYNC_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// One forwarding rule passed to `xdg-dbus-proxy` verbatim.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rule {
@@ -246,23 +251,60 @@ pub fn run(cfg: Config) -> Result<()> {
     // Readiness gate: the proxy writes a single `x` to its fd 3 on
     // startup. Consuming it proves the exec succeeded and the proxy
     // reached its main loop; a peer that died before writing gives
-    // EOF (0 bytes) and we bail.
+    // EOF (0 bytes) and we bail. The wait is bounded and wakeable by
+    // a stop signal: the sidecar blocks signals (the event-loop mask)
+    // from birth, so a proxy that hangs before its handshake would
+    // otherwise make the sidecar deaf to `systemctl stop`
+    // (quality-sweep-B #17).
     const SYNC_BYTE: u8 = b'x';
     let mut sync = [0u8; 1];
-    // SAFETY: our own fd; a one-byte read into a valid buffer.
-    let n = unsafe { libc::read(side_end.as_fd().as_raw_fd(), sync.as_mut_ptr().cast(), 1) };
-    match n {
-        0 => anyhow::bail!("the D-Bus proxy exited before its sync handshake"),
-        1 if sync[0] == SYNC_BYTE => {}
-        1 => anyhow::bail!(
-            "unexpected sync byte from the proxy ({:#04x}, expected {SYNC_BYTE:#04x})",
-            sync[0]
-        ),
-        _ => {
-            return Err(anyhow::anyhow!(
-                "reading the proxy's sync byte: {}",
-                io::Error::last_os_error()
-            ));
+    let deadline = std::time::Instant::now() + SYNC_DEADLINE;
+    // The side end must be nonblocking for the gate's poll/read
+    // dance (a blocking read would hang past the deadline; the child
+    // holds its own copy of the end, so this flag dies at its exec).
+    // SAFETY: our own fd; O_NONBLOCK is a safe flag combination.
+    let flags = unsafe { libc::fcntl(side_end.as_fd().as_raw_fd(), libc::F_GETFL, 0) };
+    if flags < 0 {
+        return Err(io::Error::last_os_error()).context("F_GETFL on the sync-byte side end");
+    }
+    // SAFETY: as above; keep every existing flag.
+    let _ = unsafe {
+        libc::fcntl(
+            side_end.as_fd().as_raw_fd(),
+            libc::F_SETFL,
+            flags | libc::O_NONBLOCK,
+        )
+    };
+    loop {
+        // SAFETY: our own fd; a one-byte read into a valid buffer.
+        let n = unsafe { libc::read(side_end.as_fd().as_raw_fd(), sync.as_mut_ptr().cast(), 1) };
+        match n {
+            0 => anyhow::bail!("the D-Bus proxy exited before its sync handshake"),
+            1 if sync[0] == SYNC_BYTE => break,
+            1 => anyhow::bail!(
+                "unexpected sync byte from the proxy ({:#04x}, expected {SYNC_BYTE:#04x})",
+                sync[0]
+            ),
+            _ => {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::WouldBlock {
+                    // Not yet: park until the fd is readable, a stop
+                    // signal arrives, or the deadline passes.
+                    match crate::fds::poll_readable_until_stop(&side_end, &sigfd, deadline) {
+                        Ok(()) => continue,
+                        Err(e) if e.kind() == io::ErrorKind::TimedOut => {
+                            anyhow::bail!(
+                                "the D-Bus proxy did not complete its sync handshake within {}s",
+                                SYNC_DEADLINE.as_secs()
+                            );
+                        }
+                        Err(_) => {
+                            anyhow::bail!("stop signal while waiting for the proxy's sync byte");
+                        }
+                    }
+                }
+                return Err(anyhow::anyhow!("reading the proxy's sync byte: {err}"));
+            }
         }
     }
 

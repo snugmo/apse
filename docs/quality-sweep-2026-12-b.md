@@ -3,9 +3,10 @@
 **Status: open — trivial items fixed, the security-relevant and
 correctness findings remain.** Fixed so far (2026-12-18/19): #2, #14,
 #15 (both halves: the `kill(-1)` sentinel + waitpid-error→0, and the
-pre-exec `/dev/null` detach clobbering the spec stdio fds), #16, #21,
-#22, #23, #25 (the Vulkan skip and the example-profile parse), #26,
-#28, and the whole Nits section except the keyringd teardown sleeps. A second sweep, run the evening of
+pre-exec `/dev/null` detach clobbering the spec stdio fds), #16, #17,
+#21, #22, #23, #25 (the Vulkan skip and the example-profile parse),
+#26, #28, and the whole Nits section except the keyringd teardown
+sleeps. A second sweep, run the evening of
 2026-12-18 after the morning sweep (`docs/quality-sweep-2026-12.md`)
 and the 6.5.9 work landed. Same shape: four parallel read-only review
 passes (`src/proxy/`+`src/wayland/`; `src/sandbox/`+`src/profile/`;
@@ -162,6 +163,17 @@ verify before fixing.
     readiness reads have no deadline while `SIGTERM` is blocked**; a child
     that hangs before its handshake makes the sidecar deaf to
     `systemctl stop`. Fix: poll `[readiness fd, sigfd]` with a deadline.
+    **FIXED** — new shared gate `fds::poll_readable_until_stop` polls
+    `[readiness fd, sigfd]` with the remaining time as the poll
+    timeout (a `None` timeout would block forever on a fd that never
+    becomes readable), bounded by a 30 s deadline, and drains the
+    signalfd record before returning (a pending stop signal would be
+    delivered the moment the caller's mask changes). Both sidecars'
+    readiness reads now go through it: `xwayland`'s `read_to_eof` and
+    `dbus-proxy`'s sync byte (the side end made `O_NONBLOCK` for the
+    poll/read dance). Regression tests `readiness_gate_*` in
+    `src/fds.rs` (readable → Ok; timeout → Err + mask restored;
+    stop signal → Err + record drained, mask left in place).
 18. **`src/sandbox/mod.rs:923-931` — S's early returns** (`waitpid_retry`
     error, unexpected status) skip stopping the supervisor/forwarder
     threads and the scratch/cgroup/runtime-dir teardown.

@@ -1885,3 +1885,20 @@ write-up.
     a stat-only floor that blocks `rm -rf` is a bug users hit first.
     — *keyring-store management, 2026-12-19; `selinux/apse.cil`, see
     #91 for the diagnosis method.*
+134. **A `poll` with no timeout on a never-ready fd blocks forever —
+    the deadline check never runs.** The readiness gate for the
+    sidecars (quality-sweep-B #17) first polled `[readiness fd,
+    sigfd]` with `None` as the timeout and checked the deadline each
+    iteration; on a child that hangs before its handshake the fd never
+    becomes readable and the poll parks indefinitely — the deadline is
+    only consulted *between* polls, so it never bounds anything. Fix:
+    pass the *remaining* time as the poll timeout and recompute it per
+    iteration (`EINTR` just loops; the deadline still bounds the whole
+    wait). Second half of the same lesson: **drain the signalfd record
+    before returning on a stop signal** — leaving SIGTERM *pending*
+    means it is delivered the moment the caller's signal mask changes
+    (the test harness's `MaskGuard` restore, in production any
+    unblock), and the default disposition terminates the process. The
+    gate reads the record (EAGAIN → re-poll) before returning, exactly
+    like the supervision loops already do.
+    — *sidecar readiness gates, 2026-12-19; `src/fds.rs`.*

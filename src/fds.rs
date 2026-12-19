@@ -132,6 +132,93 @@ pub fn create_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
     Ok((read, write))
 }
 
+/// The satellites' readiness gate: wait until `fd` is readable or
+/// the stop signalfd fires, at most until `deadline`. The sidecars
+/// block signals (the event-loop mask) from birth, so a blocking
+/// `read` of the readiness fd would be deaf to `systemctl stop`
+/// while a child hangs before its handshake (quality-sweep-B #17).
+///
+/// Returns `Ok(())` when `fd` is readable (the caller reads — the
+/// readiness fds are `O_NONBLOCK`, so the read cannot block),
+/// `Err` when the stop signalfd fires first (the caller tears the
+/// child down and exits — the event-loop mask stays in place, as
+/// the rest of the sidecar expects), or `Err` on timeout or a poll
+/// error (the mask is restored to what it was on entry, since the
+/// caller's error handling may unblock signals).
+pub fn poll_readable_until_stop(
+    fd: &OwnedFd,
+    sigfd: &SignalFd,
+    deadline: std::time::Instant,
+) -> io::Result<()> {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+
+    // The sidecar's event-loop mask must stay in place while we poll
+    // (a delivered stop signal would kill the sidecar before it can
+    // tear the child down); remember it so a timeout/error path can
+    // put it back.
+    let saved_mask = SigSet::thread_get_mask().map_err(io::Error::other)?;
+
+    loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            let _ = saved_mask.thread_set_mask();
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "the child never became ready",
+            ));
+        }
+        // The poll carries the *remaining* time as its timeout: a
+        // `None` timeout would block forever on a readiness fd that
+        // never becomes readable (the deadline check below would
+        // never run). `EINTR` just loops — the deadline still
+        // bounds the whole wait.
+        let ts = Timespec {
+            tv_sec: remaining.as_secs() as i64,
+            tv_nsec: remaining.as_nanos() as i64 % 1_000_000_000,
+        };
+        let mut pfds = [
+            PollFd::new(fd, PollFlags::IN),
+            PollFd::new(sigfd, PollFlags::IN),
+        ];
+        match poll(&mut pfds, Some(&ts)) {
+            Ok(_) => {}
+            Err(e) if e == rustix::io::Errno::INTR => continue,
+            Err(e) => {
+                let _ = saved_mask.thread_set_mask();
+                return Err(io::Error::from(e));
+            }
+        }
+        let sig_revents = pfds[1].revents();
+        if sig_revents != PollFlags::empty() {
+            // Drain the signalfd record before returning: leaving a
+            // stop signal *pending* would have it delivered the
+            // moment the caller's mask changes (the default
+            // disposition of SIGTERM is terminate). The poll/read
+            // race (record consumed between poll and read) returns
+            // EAGAIN → `None`: nothing to act on, re-poll.
+            match sigfd.read_signal() {
+                Ok(Some(_)) => {}
+                Ok(None) => continue,
+                Err(e) => {
+                    let _ = saved_mask.thread_set_mask();
+                    return Err(io::Error::from(e));
+                }
+            }
+            // A stop signal: leave the mask as-is — the caller
+            // exits through the normal path.
+            return Err(io::Error::other("stop signal"));
+        }
+        if pfds[0].revents() & PollFlags::IN != PollFlags::empty() {
+            return Ok(());
+        }
+        // A timeout tick (nothing ready, deadline not yet reached):
+        // loop and recompute the remaining time. POLLHUP/POLLERR
+        // with no IN also lands here — the deadline bounds it, and
+        // an hup'd readiness fd reads 0/EOF, which the caller
+        // treats as the child dying before the handshake.
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -151,4 +238,105 @@ mod tests {
             assert!(mask.contains(sig), "{sig:?} must be blocked");
         }
     }
+
+    // The readiness gate's three outcomes (quality-sweep-B #17): a
+    // readable fd returns Ok, a stop signal on the signalfd returns
+    // Err with the mask left in place, and a quiet fd times out with
+    // the mask restored.
+
+    /// A signalfd carrying the event-loop mask, like the sidecars'.
+    fn test_signalfd() -> SignalFd {
+        let mask = signal_mask();
+        mask.thread_block().expect("thread_block");
+        SignalFd::with_flags(&mask, SfdFlags::SFD_CLOEXEC | SfdFlags::SFD_NONBLOCK)
+            .expect("signalfd builds")
+    }
+
+    /// Run one gate case on a fresh thread with a clean mask, so a
+    /// test's signal-mask edits never leak into the harness's other
+    /// threads (the suite runs single-threaded, but the mask is
+    /// per-thread state the harness relies on).
+    fn with_clean_mask(f: impl FnOnce() + Send + 'static) {
+        let saved = crate::testutil::save_mask();
+        let h = std::thread::spawn(move || {
+            f();
+            crate::testutil::restore_mask(&saved);
+        });
+        h.join().expect("the gate test thread panicked");
+    }
+
+    #[test]
+    fn readiness_gate_returns_when_the_fd_is_readable() {
+        with_clean_mask(|| {
+            let (side, peer) = create_socketpair().unwrap();
+            // The byte must arrive on the *peer's* end: writing to
+            // `side` and polling `side` is a self-pipe that never
+            // reads readable (a socketpair's ends are peers — data
+            // written to one is only readable on the other).
+            // SAFETY: our own fd; one-byte write into a valid buffer.
+            let n = unsafe { libc::write(peer.as_fd().as_raw_fd(), b"x".as_ptr().cast(), 1) };
+            assert_eq!(n, 1);
+            let sigfd = test_signalfd();
+            let r = poll_readable_until_stop(&side, &sigfd, std::time::Instant::now() + SECS_5);
+            assert!(r.is_ok(), "{r:?}");
+            // The mask must be untouched on the success path (the
+            // caller keeps polling with it).
+            assert!(SigSet::thread_get_mask().unwrap().contains(SIGTERM));
+        });
+    }
+
+    #[test]
+    fn readiness_gate_times_out_and_restores_the_mask() {
+        with_clean_mask(|| {
+            let (side, _child) = create_socketpair().unwrap();
+            let sigfd = test_signalfd();
+            // Block everything except the fatal faults (the
+            // event-loop mask) so the gate starts from a known
+            // state.
+            signal_mask().thread_block().unwrap();
+            let r = poll_readable_until_stop(&side, &sigfd, std::time::Instant::now() + MS_50);
+
+            assert!(r.is_err());
+            assert_eq!(r.unwrap_err().kind(), io::ErrorKind::TimedOut);
+            // The timeout path restores the entry mask: SIGTERM
+            // blocked again (the gate saved it on entry).
+            assert!(SigSet::thread_get_mask().unwrap().contains(SIGTERM));
+        });
+    }
+
+    #[test]
+    fn readiness_gate_wakes_on_a_stop_signal() {
+        // The signal must be queued *before* the gate polls, and
+        // thread-directed (`tgkill`): a racing sender thread could
+        // fire after the gate returned and the mask was restored,
+        // delivering SIGTERM to an unblocked thread (default
+        // disposition: terminate the test binary). SIGTERM is
+        // blocked on this thread (the event-loop mask), so it
+        // queues pending and the signalfd reports it on the first
+        // poll — the gate must return the "stop signal" error.
+        let _lock = crate::testutil::SANDBOX_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _mask = crate::testutil::MaskGuard::arm();
+        let (side, _child) = create_socketpair().unwrap();
+        let sigfd = test_signalfd();
+        // Block the event-loop mask on *this* thread (the gate's
+        // caller), so the tgkill'd SIGTERM queues here.
+        signal_mask().thread_block().unwrap();
+        let tid = unsafe { libc::syscall(libc::SYS_gettid) as libc::pid_t };
+        // SAFETY: tgkill(tgid, tid, sig) with both ids from this
+        // process; SIGTERM to this thread, blocked on it and queued
+        // on the signalfd. Done synchronously so there is no race.
+        let rc = unsafe { libc::tgkill(libc::getpid(), tid, libc::SIGTERM) };
+        assert_eq!(rc, 0, "tgkill failed: {}", io::Error::last_os_error());
+        let r = poll_readable_until_stop(&side, &sigfd, std::time::Instant::now() + SECS_5);
+        assert!(r.is_err());
+        assert_ne!(r.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        // The stop path leaves the mask in place (the caller exits
+        // through the normal path with it).
+        assert!(SigSet::thread_get_mask().unwrap().contains(SIGTERM));
+    }
+
+    const SECS_5: std::time::Duration = std::time::Duration::from_secs(5);
+    const MS_50: std::time::Duration = std::time::Duration::from_millis(50);
 }

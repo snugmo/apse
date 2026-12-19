@@ -422,7 +422,7 @@ pub fn run(cfg: Config) -> Result<()> {
     // Consuming through to EOF proves the exec succeeded and Xwayland
     // reached the listener; a peer that died before writing gives EOF
     // with nothing and we bail.
-    let raw = read_to_eof(&df_side)?;
+    let raw = read_to_eof(&df_side, &sigfd)?;
     // The number may be followed by a newline/whitespace.
     let num: String = raw
         .iter()
@@ -634,14 +634,25 @@ fn xsocket_level(cfg: &Config) -> String {
     )
 }
 
-/// Read `fd` until EOF (or 256 bytes, whatever comes first).
+/// How long the readiness gate waits for Xwayland's displayfd before
+/// giving up. Xwayland writes the display number within milliseconds
+/// of exec; a child that hangs before its handshake (a wedged GPU
+/// driver, a blocked exec) would otherwise make the sidecar deaf to
+/// `systemctl stop` — the stop signals are blocked (the event-loop
+/// mask) until the gate is done (quality-sweep-B #17).
+const READINESS_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Read `fd` until EOF (or 256 bytes, whatever comes first), bounded
+/// by `deadline` and wakeable by a stop signal on `sigfd`.
 ///
 /// Xwayland's displayfd payload is a few ASCII digits; a blocking
 /// read loop would hang forever if the child wrote but never closed,
 /// so the side read is made non-blocking first, and on `EAGAIN` the
-/// loop parks on `poll(2)` until the fd is readable (or hangs up)
-/// instead of spinning.
-fn read_to_eof(fd: &OwnedFd) -> Result<Vec<u8>> {
+/// loop parks on `poll(2)` — jointly on the displayfd *and* the stop
+/// signalfd, with a deadline — instead of spinning (quality-sweep-B
+/// #17: a child that hangs before its handshake must not make the
+/// sidecar deaf to `systemctl stop`).
+fn read_to_eof(fd: &OwnedFd, sigfd: &nix::sys::signalfd::SignalFd) -> Result<Vec<u8>> {
     let raw = fd.as_fd().as_raw_fd();
     // SAFETY: our own fd; O_NONBLOCK is a safe flag combination.
     let flags = unsafe { libc::fcntl(raw, libc::F_GETFL, 0) };
@@ -651,6 +662,7 @@ fn read_to_eof(fd: &OwnedFd) -> Result<Vec<u8>> {
     // SAFETY: as above; keep every existing flag.
     let _ = unsafe { libc::fcntl(raw, libc::F_SETFL, flags | libc::O_NONBLOCK) };
 
+    let deadline = std::time::Instant::now() + READINESS_DEADLINE;
     let mut buf = Vec::new();
     loop {
         let mut b = [0u8; 64];
@@ -669,16 +681,22 @@ fn read_to_eof(fd: &OwnedFd) -> Result<Vec<u8>> {
                 || err.raw_os_error() == Some(libc::EWOULDBLOCK)
             {
                 // Not all of it yet: park until the fd is readable
-                // again (or the child died), don't spin.
-                let mut pfd = [PollFd::new(fd, PollFlags::IN)];
-                match poll(&mut pfd, None) {
-                    Ok(1) => continue,
-                    Ok(_) => {
-                        // HUP or error: fall through to the read,
-                        // which reports the real errno (EOF here).
+                // again, the child died, a stop signal arrived, or
+                // the deadline passed — don't spin, don't hang.
+                match crate::fds::poll_readable_until_stop(fd, sigfd, deadline) {
+                    Ok(()) => continue,
+                    Err(e) if e.kind() == io::ErrorKind::TimedOut => {
+                        anyhow::bail!(
+                            "Xwayland did not report its display number within {}s \
+                             (read {buf:?})",
+                            READINESS_DEADLINE.as_secs()
+                        );
                     }
-                    Err(e) => {
-                        return Err(io::Error::from(e)).context("polling Xwayland's displayfd");
+                    Err(_) => {
+                        // A stop signal: the caller tears the child
+                        // down and exits (the sidecar is single-
+                        // threaded; nothing else can be mid-startup).
+                        anyhow::bail!("stop signal while waiting for Xwayland's display number");
                     }
                 }
             } else {
