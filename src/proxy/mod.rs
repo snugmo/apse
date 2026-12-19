@@ -1027,7 +1027,7 @@ impl<'a> RelayContext<'a> {
             msg: &msg,
             raw,
         };
-        if self.observe_selection_write(&parsed) {
+        if RelayContext::observe_selection_write(self, &parsed) {
             return Ok(());
         }
 
@@ -1060,7 +1060,7 @@ impl<'a> RelayContext<'a> {
 
     // ---- Phase 6 + 9: a selection write or clear (the app's
     // `set_selection`). ----
-    fn observe_selection_write(&mut self, parsed: &ParsedMessage) -> bool {
+    fn observe_selection_write(ctx: &mut RelayContext<'_>, parsed: &ParsedMessage) -> bool {
         if let Some((selection, write)) =
             ClipboardGate::set_selection(parsed.dir, parsed.sender, parsed.desc, parsed.msg)
         {
@@ -1079,7 +1079,7 @@ impl<'a> RelayContext<'a> {
                     // one. A `drag` `set` stays pass-through.
                     let mut held = false;
                     if !matches!(selection, "drag")
-                        && let Some(g) = self.gate.as_mut()
+                        && let Some(g) = ctx.gate.as_mut()
                     {
                         let now = Instant::now();
                         *g.slot_mut(selection).unwrap() = Some(HeldWrite {
@@ -1087,7 +1087,7 @@ impl<'a> RelayContext<'a> {
                             source_id,
                             expires_at: now + g.ttl,
                         });
-                        self.audit.audit(&AuditRecord {
+                        ctx.audit.audit(&AuditRecord {
                             selection,
                             action: "set",
                             origin: Some("own"),
@@ -1099,7 +1099,7 @@ impl<'a> RelayContext<'a> {
                         held = true;
                     }
                     if !held {
-                        self.audit.audit(&AuditRecord {
+                        ctx.audit.audit(&AuditRecord {
                             selection,
                             action: "set",
                             origin: Some("own"),
@@ -1109,7 +1109,7 @@ impl<'a> RelayContext<'a> {
                             payload_bytes: None,
                         });
                     }
-                    fire_copy_out_notification(self.clipboard, self.broker, selection);
+                    fire_copy_out_notification(ctx.clipboard, ctx.broker, selection);
                     if held {
                         // The held write is not forwarded, so undo
                         // the pending attribution `observe` set:
@@ -1117,14 +1117,42 @@ impl<'a> RelayContext<'a> {
                         // (foreign) `data_offer` own — a read-gate
                         // bypass. And point the release map's entry
                         // at this relay's release end.
-                        self.clipboard.cancel_pending(selection);
-                        if let (Some(map), Some(g)) = (self.release_map, self.gate.as_ref()) {
+                        ctx.clipboard.cancel_pending(selection);
+                        if let (Some(map), Some(g)) = (ctx.release_map, ctx.gate.as_ref()) {
                             lock_release_map(map).insert(selection, g.release_write.clone());
                         }
                         return true;
                     }
                 }
                 SelectionWrite::Clear => {
+                    // A clear *replaces* the selection with nothing:
+                    // a held write for it must not survive to be
+                    // released later (quality-sweep-B #10 — "a new
+                    // copy replaces the pending one" applies to a
+                    // clear too). Drop the hold and its release-map
+                    // entry (guarded on identity, so a newer relay's
+                    // replace survives) and audit it as expired.
+                    let mut cleared_hold = false;
+                    if let Some(g) = ctx.gate.as_mut()
+                        && let Some(slot) = g.slot_mut(selection)
+                        && slot.take().is_some()
+                    {
+                        cleared_hold = true;
+                    }
+                    if cleared_hold {
+                        if let (Some(map), Some(g)) = (ctx.release_map, ctx.gate.as_ref()) {
+                            Relay::clear_release_map_entry(Some(map), &g.release_write, selection);
+                        }
+                        ctx.audit.audit(&AuditRecord {
+                            selection,
+                            action: "set",
+                            origin: Some("own"),
+                            mime: None,
+                            gate: Some("expired"),
+                            fd_kind: None,
+                            payload_bytes: None,
+                        });
+                    }
                     // The origin removed is whatever the gate last
                     // attributed to this selection. `observe` (run
                     // before this) leaves that state untouched by the
@@ -1133,11 +1161,11 @@ impl<'a> RelayContext<'a> {
                     // so this is the origin of the selection that is
                     // about to be cleared.
                     let origin = if selection == "primary" {
-                        self.clipboard.primary_selection_origin()
+                        ctx.clipboard.primary_selection_origin()
                     } else {
-                        self.clipboard.selection_origin()
+                        ctx.clipboard.selection_origin()
                     };
-                    self.audit.audit(&AuditRecord {
+                    ctx.audit.audit(&AuditRecord {
                         selection,
                         action: "clear",
                         origin: origin.map(|o| o.as_str()),
@@ -1156,14 +1184,14 @@ impl<'a> RelayContext<'a> {
                 parsed.sender.name,
                 "wl_data_source" | "zwp_primary_selection_source_v1"
             )
-            && let Some(g) = self.gate.as_mut()
+            && let Some(g) = ctx.gate.as_mut()
             && let Some(selection) = g.expire_source(parsed.msg.sender_id)
         {
             debug!(
                 "{selection} gate: the app destroyed the source of the held write; \
                  the hold is expired"
             );
-            self.audit.audit(&AuditRecord {
+            ctx.audit.audit(&AuditRecord {
                 selection,
                 action: "set",
                 origin: Some("own"),
@@ -1177,7 +1205,7 @@ impl<'a> RelayContext<'a> {
             // cancelled at the hold (see above); an expiry keeps it
             // cancelled. Drop the release-map entry (guarded on
             // identity, so a newer relay's replace survives).
-            Relay::clear_release_map_entry(self.release_map, &g.release_write, selection);
+            Relay::clear_release_map_entry(ctx.release_map, &g.release_write, selection);
         }
         false
     }
@@ -1869,6 +1897,189 @@ mod tests {
         drain_socket, far_future, fresh_gate, held, recording_audit,
     };
     use super::*;
+    use wayland_client::protocol::__interfaces::WL_DATA_DEVICE_INTERFACE;
+
+    /// The `set_selection` request's opcode and descriptor on
+    /// `wl_data_device` (the clipboard protocol).
+    fn set_selection_req() -> (u16, &'static MessageDesc) {
+        let d = WL_DATA_DEVICE_INTERFACE
+            .requests
+            .iter()
+            .find(|d| d.name == "set_selection")
+            .unwrap();
+        (
+            u16::try_from(
+                WL_DATA_DEVICE_INTERFACE
+                    .requests
+                    .iter()
+                    .position(|d| d.name == "set_selection")
+                    .unwrap(),
+            )
+            .expect("opcode fits a u16"),
+            d,
+        )
+    }
+
+    fn client_msg(
+        sender: u32,
+        opcode: u16,
+        args: Vec<Argument<u32, OwnedFd>>,
+    ) -> Message<u32, OwnedFd> {
+        Message {
+            sender_id: sender,
+            opcode,
+            args: args.into(),
+        }
+    }
+
+    // ----------------------------------------------------------------
+    // The copy-out gate: a clear cancels a held write (#10)
+    // ----------------------------------------------------------------
+
+    /// Build a [`Relay`] wired to a real socketpair on each side (the
+    /// sockets stay open, so a dropped `Relay` never sends FIN on
+    /// anything the test still uses) plus a capture audit. Returns the
+    /// relay and the recorded audit lines.
+    fn relay_for_gate_test(
+        gate: Option<CopyOutGate>,
+        release_map: ReleaseMap,
+    ) -> (Relay, Arc<Mutex<Vec<String>>>) {
+        let (down_a, down_b) = UnixStream::pair().unwrap();
+        let (up_a, up_b) = UnixStream::pair().unwrap();
+        let (audit, lines) = recording_audit();
+        let relay = Relay::new(
+            down_a,
+            up_a,
+            RelayConfig {
+                tagged_path: PathBuf::from("/tmp/unused"),
+                policy: Arc::new(Policy::default()),
+                clipboard: ClipboardPolicy::Deny,
+                audit,
+                broker: None,
+                copy_out_gate: gate.is_some(),
+                release_map: Some(release_map),
+            },
+            gate,
+        );
+        // Keep the peer ends alive for the lifetime of the test.
+        std::mem::forget((down_b, up_b));
+        (relay, lines)
+    }
+
+    /// Drive the real selection-write/clear path (`observe_selection_write`,
+    /// the same function `RelayContext::forward` calls) with a parsed
+    /// `set_selection` message, returning whether it was handled.
+    fn observe(relay: &mut Relay, parsed: &ParsedMessage) -> bool {
+        let mut ctx = RelayContext {
+            tables: &mut relay.tables,
+            globals: &mut relay.g,
+            clipboard: &mut relay.clipboard,
+            broker: relay.broker.as_ref(),
+            audit: &relay.audit,
+            probes: &mut relay.probes,
+            gate: relay.gate.as_mut(),
+            release_map: relay.release_map.as_ref(),
+        };
+        RelayContext::observe_selection_write(&mut ctx, parsed)
+    }
+
+    /// Quality-sweep-B #10: a `set_selection` with a NULL source (a
+    /// clear) must cancel a held write for that selection — the same
+    /// "a new copy replaces the pending one" rule the `Set` arm
+    /// applies. Before the fix the hold survived the clear and a later
+    /// `apse arm --out` would release data the app had withdrawn.
+    ///
+    /// Exercises the real message path (`observe_selection_write`,
+    /// the same function `forward` calls): the `set` is held (and its
+    /// release-map entry written), the clear runs, and the hold is
+    /// gone — the slot emptied, the release map cleared, and the audit
+    /// carrying both the `gate=expired` record and the normal `clear`
+    /// record.
+    #[test]
+    fn relay_clear_cancels_a_held_write() {
+        let (gate, _release_write) = fresh_gate();
+        let map: ReleaseMap = Arc::new(Mutex::new(HashMap::new()));
+        let (mut relay, lines) = relay_for_gate_test(Some(gate), map.clone());
+
+        // ---- The `set`: held, audited, release map written. ----
+        let (op, desc) = set_selection_req();
+        let set_msg = client_msg(2, op, vec![Argument::Object(30)]);
+        let parsed = ParsedMessage {
+            dir: Dir::ClientToServer,
+            sender: &WL_DATA_DEVICE_INTERFACE,
+            desc,
+            msg: &set_msg,
+            raw: b"held set_selection bytes",
+        };
+        assert!(observe(&mut relay, &parsed));
+        assert!(relay.gate.as_ref().unwrap().held_clipboard.is_some());
+        assert!(map.lock().unwrap().contains_key("clipboard"));
+        assert_eq!(
+            *lines.lock().unwrap(),
+            vec!["app=testapp instance=inst selection=clipboard action=set origin=own gate=held"]
+        );
+
+        // ---- The `clear` (NULL source): the hold is cancelled. ----
+        let (op, desc) = set_selection_req();
+        let clear_msg = client_msg(2, op, vec![Argument::Object(0)]);
+        let parsed = ParsedMessage {
+            dir: Dir::ClientToServer,
+            sender: &WL_DATA_DEVICE_INTERFACE,
+            desc,
+            msg: &clear_msg,
+            raw: b"clear set_selection bytes",
+        };
+        assert!(!observe(&mut relay, &parsed));
+        // The hold is gone: nothing for a later arm to release.
+        assert!(relay.gate.as_ref().unwrap().held_clipboard.is_none());
+        // The release map no longer points at this relay for it.
+        assert!(!map.lock().unwrap().contains_key("clipboard"));
+        // Both records: the cancelled hold (audited as expired, like
+        // every other non-release exit) and the clear itself.
+        assert_eq!(
+            *lines.lock().unwrap(),
+            vec![
+                "app=testapp instance=inst selection=clipboard action=set origin=own gate=held",
+                "app=testapp instance=inst selection=clipboard action=set origin=own gate=expired",
+                "app=testapp instance=inst selection=clipboard action=clear",
+            ]
+        );
+    }
+
+    /// The clear only touches *its* selection: a held primary write
+    /// survives a clipboard clear (and vice versa — the other slot is
+    /// left exactly as the `Set` arm left it).
+    #[test]
+    fn relay_clear_leaves_the_other_selections_hold_alone() {
+        let (mut gate, _release_write) = fresh_gate();
+        gate.held_clipboard = Some(held(b"c".into(), 30, far_future()));
+        gate.held_primary = Some(held(b"p".into(), 50, far_future()));
+        let map: ReleaseMap = Arc::new(Mutex::new(HashMap::new()));
+        let (mut relay, lines) = relay_for_gate_test(Some(gate), map);
+
+        // A clipboard clear.
+        let (op, desc) = set_selection_req();
+        let clear_msg = client_msg(2, op, vec![Argument::Object(0)]);
+        let parsed = ParsedMessage {
+            dir: Dir::ClientToServer,
+            sender: &WL_DATA_DEVICE_INTERFACE,
+            desc,
+            msg: &clear_msg,
+            raw: b"clear",
+        };
+        assert!(!observe(&mut relay, &parsed));
+        // The clipboard hold is gone; the primary hold survives.
+        let gate = relay.gate.as_ref().unwrap();
+        assert!(gate.held_clipboard.is_none());
+        assert!(gate.held_primary.is_some());
+        assert_eq!(
+            *lines.lock().unwrap(),
+            vec![
+                "app=testapp instance=inst selection=clipboard action=set origin=own gate=expired",
+                "app=testapp instance=inst selection=clipboard action=clear",
+            ]
+        );
+    }
 
     // ----------------------------------------------------------------
     // Reassembly: malformed declared length fails closed

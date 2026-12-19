@@ -4,7 +4,7 @@
 correctness findings remain.** Fixed so far (2026-12-18/19): #2, #14,
 #15 (both halves: the `kill(-1)` sentinel + waitpid-error→0, and the
 pre-exec `/dev/null` detach clobbering the spec stdio fds), #16, #17, #18 (the thread-join half),
-#21, #22, #23, #25 (the Vulkan skip and the example-profile parse),
+#10, #21, #22, #23, #25 (the Vulkan skip and the example-profile parse),
 #26, #28, and the whole Nits section except the keyringd teardown
 sleeps. A second sweep, run the evening of
 2026-12-18 after the morning sweep (`docs/quality-sweep-2026-12.md`)
@@ -103,9 +103,15 @@ verify before fixing.
    (✔, latent): the second `recv` writes into `frame[..2 - got]` rather
    than `frame[got..]`, overwriting the first byte on a split read — today
    the relay sends both bytes in one `send`.
-10. **`src/proxy/mod.rs:1127` — a selection clear does not cancel a held
+10. **✔ `src/proxy/mod.rs:1127` — a selection clear does not cancel a held
     write**: `set(A)` held → `set(NULL)` → arm releases A anyway,
     contradicting "a new copy replaces the pending one".
+    *(fixed: the `Clear` arm of `observe_selection_write` takes the
+    gate slot, clears the identity-guarded release-map entry, and
+    audits `gate=expired` before the normal `clear` record; the method
+    moved to a `RelayContext`-taking form so the tests drive the real
+    message path — `relay_clear_cancels_a_held_write` +
+    `relay_clear_leaves_the_other_selections_hold_alone`.)*
 11. **`src/proxy/copy_out_gate.rs:170` — release replays the held
     `set_selection` without re-checking the `wl_data_device`** still
     exists with that id; a released/reused device gets the compositor to
