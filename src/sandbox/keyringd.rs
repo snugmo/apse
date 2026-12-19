@@ -47,10 +47,12 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process;
+use std::sync::atomic::{AtomicI32, Ordering};
 
 use anyhow::{Context, Result, bail};
 use log::{debug, info, warn};
-use nix::sys::signal::{SigSet, SigmaskHow, Signal};
+use nix::errno::Errno;
+use nix::sys::signal::{SaFlags, SigAction, SigHandler, SigSet, SigmaskHow, Signal, sigaction};
 use nix::unistd::{ForkResult, fork};
 use rustix::event::{PollFd, PollFlags, poll};
 
@@ -92,6 +94,25 @@ pub(crate) fn run(cfg: &Config, passphrase: &str) -> Result<i32> {
     // enters namespaces, forks B and waits — it never returns.
     match unsafe { fork() }.context("forking the keyring-daemon host")? {
         ForkResult::Child => {
+            // The lifetime backstop, first link (sidecar→A), mirroring the run
+            // pipeline's decision #42: whenever *this* process (the sidecar)
+            // dies — by any cause, TERM/INT/HUP, SIGKILL, crash — the kernel
+            // queues SIGUSR1 at A. SIGUSR1, deliberately not SIGTERM/SIGKILL:
+            // it means exactly "the sidecar is gone", nothing else sends it,
+            // and it wakes A's blocking `waitpid` with `EINTR` so A can tear B
+            // down in normal context (a pdeathsig *cannot* reach B directly —
+            // B is a pid-ns init, which ignores default-action signals from
+            // outside its namespace, decision #13; field-verified: a pdeathsig
+            // SIGKILL does not cascade to it either). A's SIGUSR1 handler only
+            // sets a flag; the SIGKILL of B happens in normal context. `fork`
+            // resets the value to 0, so A arms nothing of its own here.
+            if !apse::pdeathsig::set(libc::SIGUSR1) {
+                warn!(
+                    "keyringd: the sidecar->A pdeathsig failed ({}); a killed \
+                     sidecar would orphan the daemons",
+                    std::io::Error::last_os_error()
+                );
+            }
             let code = match DaemonHost::new(cfg).and_then(|mut host| host.run(&passphrase)) {
                 Ok(code) => code,
                 Err(e) => {
@@ -118,6 +139,43 @@ pub(crate) fn run(cfg: &Config, passphrase: &str) -> Result<i32> {
             }
         }
     }
+}
+
+/// decision #42 (keyringd port): set by A's SIGUSR1 handler (the
+/// sidecar's pdeathsig: the sidecar has died), consumed by A's blocking
+/// `waitpid` loop. A plain `i32` is a `sig_atomic_t` on this platform: the
+/// handler's single-word store is atomic, which is the whole of its
+/// async-signal-safe work. A is single-threaded, so there is no other
+/// writer and no synchronization beyond that.
+static KEYRING_A_S_GONE: AtomicI32 = AtomicI32::new(0);
+
+/// A's pdeathsig handler (decision #42): set the flag and return. The
+/// teardown deliberately does *not* run here — a signal handler may only
+/// do async-signal-safe work, and the `kill` + logging belongs in normal
+/// context. The delivery interrupts A's blocking `waitpid` with `EINTR`,
+/// and that is the wake-up.
+extern "C" fn keyring_a_s_gone_handler(_sig: i32) {
+    KEYRING_A_S_GONE.store(1, Ordering::Relaxed);
+}
+
+/// decision #42: A's answer to "the sidecar is gone": SIGKILL B and exit
+/// 137 (128+`SIGKILL`).
+///
+/// A SIGKILL from A reaches B both pre- and post-exec (decision #13: a
+/// pid-ns init ignores *default-action* signals from outside its
+/// namespace, but SIGKILL from an ancestor namespace is delivered); B's
+/// two daemons die with the pid namespace (`zap_pid_ns_processes`), and
+/// each daemon's own pdeathsig SIGTERM (armed in
+/// [`daemon_child_pre_exec`]) is the belt to that braces.
+fn keyring_a_tear_down(b_host_pid: i32) -> ! {
+    warn!(
+        "keyringd: A: the sidecar is gone (pdeathsig) — killing the \
+         daemon host (pid {b_host_pid}) and exiting"
+    );
+    // SAFETY: signalling a pid that was valid at the second fork; a
+    // failure (ESRCH: B died meanwhile) is the desired state.
+    let _ = unsafe { libc::kill(b_host_pid, libc::SIGKILL) };
+    std::process::exit(137);
 }
 
 /// The forked daemon host ("A"): enters the user/mount/pid(/cgroup)
@@ -207,6 +265,15 @@ impl DaemonHost {
                 warn!("keyringd: cgroup namespace unavailable ({e:#}); continuing without it")
             }
         }
+        // The lifetime backstop, second link (A→B), is *not* a pdeathsig:
+        // B is PID 1 of the new pidns and a pdeathsig cannot be delivered to
+        // it (field-verified: neither a SIGTERM nor a SIGKILL pdeathsig
+        // reaches a pid-ns init from an ancestor namespace — decision #13).
+        // Instead A arms a SIGUSR1 handler (below, after this fork) and, when
+        // the sidecar's pdeathsig wakes it, A explicitly SIGKILLs B — a
+        // SIGKILL from an ancestor namespace *is* delivered to a pid-ns init
+        // (decision #13), and B's two daemons die with the pid namespace
+        // (`zap_pid_ns_processes`).
         // The second fork, after the pid-ns unshare: B is PID 1 of the
         // new pidns, and the procfs mount inside `build_rootfs` is keyed
         // on the *mounter's* active pidns (`fs/proc/root.c`).
@@ -224,12 +291,40 @@ impl DaemonHost {
                 std::process::exit(code);
             }
             ForkResult::Parent { child } => {
+                // decision #42: install the pdeathsig handler *after* the
+                // second fork, so B does not inherit it (B's USR1 stays at its
+                // default disposition). The handler only sets a flag; the
+                // teardown runs in normal context below, woken by the EINTR the
+                // delivery causes.
+                let act = SigAction::new(
+                    SigHandler::Handler(keyring_a_s_gone_handler),
+                    SaFlags::empty(),
+                    SigSet::empty(),
+                );
+                // SAFETY: a valid handler and an empty mask; no SA_SIGINFO.
+                if let Err(e) = unsafe { sigaction(Signal::SIGUSR1, &act) } {
+                    warn!(
+                        "keyringd: A: installing the pdeathsig handler failed \
+                         ({e}); the sidecar-death backstop is off for this run"
+                    );
+                }
                 use nix::sys::wait::{WaitStatus, waitpid};
-                let code = match waitpid(Some(child), None) {
-                    Ok(WaitStatus::Exited(_, code)) => code,
-                    Ok(WaitStatus::Signaled(_, sig, _)) => 128 + sig as i32,
-                    Ok(other) => bail!("unexpected wait status for the pid-1 child: {other:?}"),
-                    Err(e) => bail!("waitpid for the pid-1 child: {e}"),
+                // decision #42: a pdeathsig delivered while A is in this
+                // blocking wait surfaces as EINTR; retry everything else, but
+                // on EINTR check the flag and tear B down if the sidecar is
+                // gone.
+                let code = loop {
+                    match waitpid(Some(child), None) {
+                        Ok(WaitStatus::Exited(_, code)) => break code,
+                        Ok(WaitStatus::Signaled(_, sig, _)) => break 128 + sig as i32,
+                        Ok(other) => bail!("unexpected wait status for the pid-1 child: {other:?}"),
+                        Err(Errno::EINTR) => {
+                            if KEYRING_A_S_GONE.load(Ordering::Relaxed) != 0 {
+                                keyring_a_tear_down(child.as_raw());
+                            }
+                        }
+                        Err(e) => bail!("waitpid for the pid-1 child: {e}"),
+                    }
                 };
                 // Scratch teardown lives here, in A, *after* the reap:
                 // B has chrooted, so the host-side path no longer
@@ -855,6 +950,25 @@ fn daemon_child_pre_exec(spec: &DaemonChildSpec<'_>) -> Result<(), String> {
     //    blocked could still be killed.
     nix::sys::signal::sigprocmask(SigmaskHow::SIG_SETMASK, Some(&SigSet::empty()), None)
         .map_err(|e| format!("the signal-mask reset failed: {e}"))?;
+
+    // 3b) The lifetime backstop, last link (B→daemons): the daemons'
+    //    parent is B (the pid-ns init / supervisor). When B dies — by any
+    //    cause, including A's SIGKILL of B when the sidecar is gone
+    //    (decision #42, above) — the kernel delivers this signal to each
+    //    daemon, so a dead supervisor never leaves a bus + keyring daemon
+    //    holding the instance socket. The daemons are B's ordinary
+    //    children (not pid-ns inits), so a pdeathsig SIGTERM *is*
+    //    delivered to them. Armed here (after the fork's reset, before
+    //    the exec) per the `xwayland`/`45a8ee1` pattern; no `LD_PRELOAD`
+    //    shim is needed — the daemons exec across a SID change, but the
+    //    SID-changing exec is what *delivers* the parent-death signal,
+    //    and a same-domain re-exec keeps it.
+    if !apse::pdeathsig::set(libc::SIGTERM) {
+        return Err(format!(
+            "the PR_SET_PDEATHSIG arming failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
 
     // 4) Detach from the sidecar's terminal: the inherited fds 1/2 are
     //    the controlling PTY; redirect both to `/dev/null`. A failed
