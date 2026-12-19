@@ -3,7 +3,7 @@
 **Status: open — trivial items fixed, the security-relevant and
 correctness findings remain.** Fixed so far (2026-12-18/19): #2, #14,
 #15 (both halves: the `kill(-1)` sentinel + waitpid-error→0, and the
-pre-exec `/dev/null` detach clobbering the spec stdio fds), #16, #17,
+pre-exec `/dev/null` detach clobbering the spec stdio fds), #16, #17, #18 (the thread-join half),
 #21, #22, #23, #25 (the Vulkan skip and the example-profile parse),
 #26, #28, and the whole Nits section except the keyringd teardown
 sleeps. A second sweep, run the evening of
@@ -177,6 +177,14 @@ verify before fixing.
 18. **`src/sandbox/mod.rs:923-931` — S's early returns** (`waitpid_retry`
     error, unexpected status) skip stopping the supervisor/forwarder
     threads and the scratch/cgroup/runtime-dir teardown.
+    **FIXED (threads)** — the reap result is now bound first and the
+    supervisor/forwarder `stop`+`join` run on *every* path, before the
+    status is matched; a failed reap or unexpected status returns only
+    after both threads are joined (the kill guard still sweeps the app
+    lineage on the error path). The filesystem teardown (scratch/
+    cgroup/runtime-dir) is deliberately left on the success path only:
+    an error reap means the child's state is unknown, and the scratch
+    dir is per-instance and reused by the next run.
 
 ## Cleanup
 

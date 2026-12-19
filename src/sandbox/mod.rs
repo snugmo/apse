@@ -921,20 +921,13 @@ fn s_branch(state: RunState, child: Pid) -> Result<i32> {
 
     // Reap A, which carries B's status; `EINTR` retried, never
     // fatal (decision #41 — see `waitpid_retry`).
-    let code = match waitpid_retry(child, "the sandbox child", None)? {
-        WaitStatus::Exited(_, code) => code,
-        // 128+signal, the shell convention.
-        WaitStatus::Signaled(_, sig, _) => 128 + sig as i32,
-        other => {
-            return Err(anyhow!(
-                "unexpected wait status for the sandbox child: {other:?}"
-            ));
-        }
-    };
-    // The app (and A) are gone: tell the supervisor and the
-    // forwarder to stop and join them (each exits within one
-    // poll tick; the forwarder's signalfd closes with its
-    // thread).
+    let reap = waitpid_retry(child, "the sandbox child", None);
+    // The supervisor and the forwarder threads stop and join on
+    // *every* path, including the error paths below (quality-sweep-B
+    // #18): a failed reap or an unexpected status must not leave
+    // them parked — the supervisor would keep servicing a dead
+    // app's notification fd and the forwarder would keep a blocked
+    // signal mask alive past the run.
     stop.store(true, Ordering::Relaxed);
     if let Some(t) = supervisor {
         let _ = t.join();
@@ -942,6 +935,22 @@ fn s_branch(state: RunState, child: Pid) -> Result<i32> {
     if let Some(t) = forwarder {
         let _ = t.join();
     }
+    let code = match reap {
+        Ok(WaitStatus::Exited(_, code)) => code,
+        // 128+signal, the shell convention.
+        Ok(WaitStatus::Signaled(_, sig, _)) => 128 + sig as i32,
+        Ok(other) => {
+            return Err(anyhow!(
+                "unexpected wait status for the sandbox child: {other:?}"
+            ));
+        }
+        Err(e) => {
+            // A failed reap: the app's lineage is still cleaned by
+            // the kill guard (decision #41) when this function
+            // returns; the threads are already joined above.
+            return Err(e);
+        }
+    };
     // 5.2/5.4: the tagged Wayland socket closes exactly now
     // that the app is dead: dropping S's listener copy and
     // the reference pipe is what triggers the compositor's
