@@ -598,14 +598,19 @@ impl DaemonHost {
                 return self.wait_without_signals(bus, keyring);
             }
         };
-        let bus_pidfd = match apse::fds::pidfd_open(bus.pid().as_raw(), true) {
-            Ok(fd) => fd,
-            Err(e) => {
-                warn!("keyringd: pidfd for the bus unavailable ({e})");
-                return self.wait_without_signals(bus, keyring);
-            }
-        };
-        let kr_pidfd = match apse::fds::pidfd_open(keyring.pid().as_raw(), true) {
+        let bus_pidfd =
+            match apse::fds::pidfd_open(bus.pid().expect("the bus handle is fresh").as_raw(), true)
+            {
+                Ok(fd) => fd,
+                Err(e) => {
+                    warn!("keyringd: pidfd for the bus unavailable ({e})");
+                    return self.wait_without_signals(bus, keyring);
+                }
+            };
+        let kr_pidfd = match apse::fds::pidfd_open(
+            keyring.pid().expect("the keyring handle is fresh").as_raw(),
+            true,
+        ) {
             Ok(fd) => fd,
             Err(e) => {
                 warn!("keyringd: pidfd for the keyring unavailable ({e})");
@@ -627,8 +632,8 @@ impl DaemonHost {
     /// exit, or by the sidecar's TERM).
     fn wait_without_signals(&self, bus: &mut DaemonChild, keyring: &mut DaemonChild) -> i32 {
         let code = reap(bus);
-        terminate_pid(keyring.pid());
-        code
+        terminate_pid(keyring);
+        code.unwrap_or(0)
     }
 }
 
@@ -700,8 +705,8 @@ fn supervise_fds(
             };
             if action == "stop" {
                 info!("keyringd: stop signal; tearing down the bus and keyring");
-                terminate_pid(keyring.pid());
-                terminate_pid(bus.pid());
+                terminate_pid(keyring);
+                terminate_pid(bus);
                 return 0;
             }
         }
@@ -712,22 +717,22 @@ fn supervise_fds(
         // exited one leak).
         if polls[1].revents().intersects(PollFlags::IN) {
             let code = reap(bus);
-            warn!("keyringd: the private bus exited ({code}); tearing down");
-            terminate_pid(keyring.pid());
+            warn!("keyringd: the private bus exited ({code:?}); tearing down");
+            terminate_pid(keyring);
             let _ = std::fs::remove_file(bus_socket);
-            return code;
+            return code.unwrap_or(0);
         }
         if polls[2].revents().intersects(PollFlags::IN) {
             let code = reap(keyring);
-            warn!("keyringd: the keyring daemon exited ({code}); tearing down");
-            terminate_pid(bus.pid());
+            warn!("keyringd: the keyring daemon exited ({code:?}); tearing down");
+            terminate_pid(bus);
             let _ = std::fs::remove_file(bus_socket);
-            return code;
+            return code.unwrap_or(0);
         }
     }
     // Fell out of the loop: tear both down.
-    terminate_pid(keyring.pid());
-    terminate_pid(bus.pid());
+    terminate_pid(keyring);
+    terminate_pid(bus);
     0
 }
 
@@ -788,7 +793,11 @@ fn read_signalfd_record(fd: RawFd) -> io::Result<Option<libc::signalfd_siginfo>>
 /// own exec path, and that runs *after* the floor (the floor only
 /// gates file access and signals; execve needs neither).
 struct DaemonChild {
-    pid: nix::unistd::Pid,
+    /// `None` once reaped (the loop's `reap`): a handle with no pid
+    /// must never reach a `kill`/`waitpid` — an earlier `-1` sentinel
+    /// would have made `terminate_pid`'s `kill(-1, …)` signal every
+    /// process the caller can (quality-sweep-2026-12-b.md #15).
+    pid: Option<nix::unistd::Pid>,
 }
 
 /// What a [`DaemonChild`] fork hands the child before its exec.
@@ -950,11 +959,13 @@ impl DaemonChild {
             }
             ForkResult::Parent { child } => child,
         };
-        Ok(Self { pid })
+        Ok(Self { pid: Some(pid) })
     }
 
-    /// The child's pid (the supervise loop's handle).
-    fn pid(&self) -> nix::unistd::Pid {
+    /// The child's pid (the supervise loop's handle) — `None` once
+    /// reaped; every consumer must treat that as "no handle left"
+    /// (never a `kill`/`waitpid` target).
+    fn pid(&self) -> Option<nix::unistd::Pid> {
         self.pid
     }
 }
@@ -969,39 +980,48 @@ fn pipe() -> Result<(std::fs::File, std::fs::File)> {
     Ok((std::fs::File::from(rd), std::fs::File::from(wr)))
 }
 
-/// TERM → 2 s → KILL on a raw pid, then reap it (the
+/// TERM → 2 s → KILL on a child, then reap it (the
 /// `sidecar::terminate_child` shape for the pid-based children).
-fn terminate_pid(pid: nix::unistd::Pid) {
+/// A reaped child (`pid == None`) is a no-op: there is no handle
+/// left to signal or wait for — the old `-1` sentinel made the
+/// `kill` here `kill(-1, …)`, signalling every process the caller
+/// can (quality-sweep-2026-12-b.md #15).
+fn terminate_pid(child: &mut DaemonChild) {
     use nix::sys::signal::Signal;
+    let Some(pid) = child.pid else {
+        return; // already reaped — nothing to terminate
+    };
     // SAFETY: a valid pid B owns; kill(2) of our own child.
     let _ = unsafe { libc::kill(pid.as_raw(), Signal::SIGTERM as libc::c_int) };
     std::thread::sleep(std::time::Duration::from_secs(2));
     // SAFETY: as above.
     let _ = unsafe { libc::kill(pid.as_raw(), Signal::SIGKILL as libc::c_int) };
-    reap_by_pid(pid);
+    reap(child);
 }
 
-/// Reap a child by pid (blocking `waitpid`), returning its exit code.
-fn reap(child: &mut DaemonChild) -> i32 {
-    let code = reap_by_pid(child.pid());
-    // Mark the handle reaped so a second call does not double-wait.
-    child.pid = nix::unistd::Pid::from_raw(-1);
-    code
-}
-
-/// The blocking `waitpid` behind [`reap`]/[`terminate_pid`].
-fn reap_by_pid(pid: nix::unistd::Pid) -> i32 {
+/// Reap a child (blocking `waitpid`), returning its exit code, and
+/// clear the handle so a second call does not double-wait (and a
+/// later [`terminate_pid`] is a no-op, not a `kill(-1, …)`).
+///
+/// A `waitpid` **error** maps to `None` (unknown status), not exit
+/// code 0: a 0 here would read as "the daemon exited cleanly" and
+/// defeat any `Restart=on-failure`-style consumer (the sweep-B #15
+/// finding — the old code returned 0 on both an unexpected status
+/// and an error).
+fn reap(child: &mut DaemonChild) -> Option<i32> {
+    let pid = child.pid?;
+    child.pid = None;
     use nix::sys::wait::{WaitStatus, waitpid};
     match waitpid(Some(pid), None) {
-        Ok(WaitStatus::Exited(_, code)) => code,
-        Ok(WaitStatus::Signaled(_, sig, _)) => 128 + sig as i32,
+        Ok(WaitStatus::Exited(_, code)) => Some(code),
+        Ok(WaitStatus::Signaled(_, sig, _)) => Some(128 + sig as i32),
         Ok(other) => {
             warn!("keyringd: unexpected wait status for {pid:?}: {other:?}");
-            0
+            None
         }
         Err(e) => {
             warn!("keyringd: waitpid for {pid:?} failed: {e}");
-            0
+            None
         }
     }
 }
@@ -1333,7 +1353,7 @@ mod tests {
             ForkResult::Parent { child } => child,
         };
         crate::testutil::restore_mask(&saved);
-        DaemonChild { pid }
+        DaemonChild { pid: Some(pid) }
     }
 
     /// This thread's tid (`gettid(2)`) — the `tgkill` target for
@@ -1371,8 +1391,17 @@ mod tests {
         std::os::fd::OwnedFd,
     )> {
         let sigfd = apse::fds::setup_signalfd()?;
-        let bus_pidfd = apse::fds::pidfd_open(bus.pid().as_raw(), true)?;
-        let kr_pidfd = apse::fds::pidfd_open(keyring.pid().as_raw(), true)?;
+        let bus_pidfd = apse::fds::pidfd_open(
+            bus.pid().expect("the test bus handle is fresh").as_raw(),
+            true,
+        )?;
+        let kr_pidfd = apse::fds::pidfd_open(
+            keyring
+                .pid()
+                .expect("the test keyring handle is fresh")
+                .as_raw(),
+            true,
+        )?;
         Ok((sigfd, bus_pidfd, kr_pidfd))
     }
 
@@ -1411,7 +1440,10 @@ mod tests {
         let _mask = crate::testutil::MaskGuard::arm();
         let mut bus = fork_fake("exit 3");
         let mut keyring = fork_fake("sleep 30");
-        let _wd = crate::testutil::Watchdog::arm(&[bus.pid().as_raw(), keyring.pid().as_raw()]);
+        let _wd = crate::testutil::Watchdog::arm(&[
+            bus.pid().expect("fresh handle").as_raw(),
+            keyring.pid().expect("fresh handle").as_raw(),
+        ]);
 
         let (sigfd, bus_pidfd, kr_pidfd) = loop_fds(&bus, &keyring).unwrap();
         let code = supervise_fds(
@@ -1430,23 +1462,14 @@ mod tests {
         // keyring's (a signal code, or nothing: the hang the
         // watchdog turns into a failure).
         assert_eq!(code, 3, "the bus's exit code must be returned");
-        // `reap` marks the reaped child `-1`: the bus is the one
-        // reaped; the keyring handle is untouched.
-        assert_eq!(bus.pid().as_raw(), -1, "the bus was reaped by the loop");
+        // `reap` clears the reaped child's handle (`pid: None`). The
+        // survivor is torn down (TERM→KILL+reap) too, so *both*
+        // handles end cleared — the keyring's was reaped by the
+        // teardown, not by the loop's reap.
+        assert!(bus.pid().is_none(), "the bus was reaped by the loop");
         assert!(
-            keyring.pid().as_raw() > 0,
-            "the keyring handle is untouched"
-        );
-        // The keyring was torn down: its pid no longer exists
-        // (teardown's TERM→KILL+reap ran; a second waitpid is
-        // ECHILD).
-        assert!(
-            nix::sys::wait::waitpid(
-                Some(keyring.pid()),
-                Some(nix::sys::wait::WaitPidFlag::WNOHANG)
-            )
-            .is_err(),
-            "teardown reaped the keyring"
+            keyring.pid().is_none(),
+            "the keyring was reaped by the teardown"
         );
     }
 
@@ -1465,7 +1488,10 @@ mod tests {
         let _mask = crate::testutil::MaskGuard::arm();
         let mut bus = fork_fake("sleep 30");
         let mut keyring = fork_fake("exit 7");
-        let _wd = crate::testutil::Watchdog::arm(&[bus.pid().as_raw(), keyring.pid().as_raw()]);
+        let _wd = crate::testutil::Watchdog::arm(&[
+            bus.pid().expect("fresh handle").as_raw(),
+            keyring.pid().expect("fresh handle").as_raw(),
+        ]);
 
         let (sigfd, bus_pidfd, kr_pidfd) = loop_fds(&bus, &keyring).unwrap();
         let code = supervise_fds(
@@ -1481,13 +1507,11 @@ mod tests {
         drop(kr_pidfd);
 
         assert_eq!(code, 7, "the keyring's exit code must be returned");
-        assert_eq!(keyring.pid().as_raw(), -1, "the keyring was reaped");
-        assert!(bus.pid().as_raw() > 0, "the bus handle is untouched");
-        assert!(
-            nix::sys::wait::waitpid(Some(bus.pid()), Some(nix::sys::wait::WaitPidFlag::WNOHANG))
-                .is_err(),
-            "the bus was already reaped by teardown"
-        );
+        // The keyring was reaped by the loop; the bus survivor is
+        // torn down (TERM→KILL+reap), so its handle is cleared too —
+        // both handles end `None`.
+        assert!(keyring.pid().is_none(), "the keyring was reaped");
+        assert!(bus.pid().is_none(), "the bus was reaped by the teardown");
     }
 
     /// Case (c): a stop signal (SIGTERM to the test process, routed
@@ -1504,7 +1528,10 @@ mod tests {
         let _mask = crate::testutil::MaskGuard::arm();
         let mut bus = fork_fake("sleep 30");
         let mut keyring = fork_fake("sleep 30");
-        let _wd = crate::testutil::Watchdog::arm(&[bus.pid().as_raw(), keyring.pid().as_raw()]);
+        let _wd = crate::testutil::Watchdog::arm(&[
+            bus.pid().expect("fresh handle").as_raw(),
+            keyring.pid().expect("fresh handle").as_raw(),
+        ]);
 
         let (sigfd, bus_pidfd, kr_pidfd) = loop_fds(&bus, &keyring).unwrap();
         // The signal lands while the loop is in `poll` — the loop
@@ -1536,16 +1563,10 @@ mod tests {
         drop(kr_pidfd);
 
         assert_eq!(code, 0, "the stop path returns 0");
-        // Teardown TERM→KILLs and reaps both: neither pid is
-        // re-findable.
-        for c in [&mut bus, &mut keyring] {
-            assert!(
-                nix::sys::wait::waitpid(Some(c.pid()), Some(nix::sys::wait::WaitPidFlag::WNOHANG))
-                    .is_err(),
-                "teardown reaped {:?}",
-                c.pid()
-            );
-        }
+        // Teardown TERM→KILLs and reaps both: both handles are
+        // cleared (no handle left to signal or wait for).
+        assert!(bus.pid().is_none(), "teardown reaped the bus");
+        assert!(keyring.pid().is_none(), "teardown reaped the keyring");
     }
 
     /// Case (d): a child killed by a signal — the returned code is
@@ -1566,7 +1587,10 @@ mod tests {
         let _mask = crate::testutil::MaskGuard::arm();
         let mut bus = fork_fake("kill -SEGV $$; exit");
         let mut keyring = fork_fake("sleep 30");
-        let _wd = crate::testutil::Watchdog::arm(&[bus.pid().as_raw(), keyring.pid().as_raw()]);
+        let _wd = crate::testutil::Watchdog::arm(&[
+            bus.pid().expect("fresh handle").as_raw(),
+            keyring.pid().expect("fresh handle").as_raw(),
+        ]);
 
         let (sigfd, bus_pidfd, kr_pidfd) = loop_fds(&bus, &keyring).unwrap();
         let code = supervise_fds(
@@ -1602,19 +1626,17 @@ mod tests {
         let host = test_host();
         let mut bus = fork_fake("exit 9");
         let mut keyring = fork_fake("sleep 30");
-        let _wd = crate::testutil::Watchdog::arm(&[bus.pid().as_raw(), keyring.pid().as_raw()]);
+        let _wd = crate::testutil::Watchdog::arm(&[
+            bus.pid().expect("fresh handle").as_raw(),
+            keyring.pid().expect("fresh handle").as_raw(),
+        ]);
 
         let code = host.wait_without_signals(&mut bus, &mut keyring);
         assert_eq!(code, 9);
-        assert_eq!(bus.pid().as_raw(), -1, "the bus was reaped");
-        assert!(
-            nix::sys::wait::waitpid(
-                Some(keyring.pid()),
-                Some(nix::sys::wait::WaitPidFlag::WNOHANG)
-            )
-            .is_err(),
-            "teardown reaped the keyring"
-        );
+        assert!(bus.pid().is_none(), "the bus was reaped");
+        // Teardown TERM→KILLs and reaps the keyring: its handle is
+        // cleared.
+        assert!(keyring.pid().is_none(), "teardown reaped the keyring");
     }
 
     /// The pidfd branch of [`DaemonHost::supervise`] reaps the child
@@ -1656,11 +1678,11 @@ mod tests {
             "the keyring-pidfd branch must reap the keyring"
         );
         assert!(
-            bus_branch.contains("terminate_pid(keyring.pid())"),
+            bus_branch.contains("terminate_pid(keyring)"),
             "the bus branch tears the keyring down"
         );
         assert!(
-            kr_branch.contains("terminate_pid(bus.pid())"),
+            kr_branch.contains("terminate_pid(bus)"),
             "the keyring branch tears the bus down"
         );
         // Order: each branch reaps its own (already-exited) child
