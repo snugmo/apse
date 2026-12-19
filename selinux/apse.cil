@@ -1060,11 +1060,26 @@
 (allow apse_keyring_t fs_t (filesystem (associate)))
 (allow apse_keyring_t data_home_t (dir (relabelfrom)))
 (allow apse_keyring_t data_home_t (file (getattr relabelfrom)))
-; the user's own inspection (the same floor every apse object type
-; gets): the passphrase file is 0600 and the keyring file is
-; daemon-written, so the floor is stat/unlink only — no read.
-(allow unconfined_t apse_keyring_t (dir (getattr open read search)))
+; the user's own **management** of the store (the same floor every apse
+; object type gets, extended so a user can actually operate on it): a
+; user must be able to create an app's store dir and delete it when
+; done. Creating needs `dir` `add_name`+`create` on the root; `rm -rf
+; ~/.local/share/apse-keyring/<app-id>` needs `dir` `remove_name` (to
+; unlink a member), `rmdir`+`write` on the dir itself, and `file`/
+; `lnk_file` `unlink`. The 2026-12-19 field run hit exactly this: even
+; root (`unconfined_t`) was denied `write`/`add_name` on the dir, so
+; neither creating nor `rm -rf`-ing a non-empty store worked. **No
+; access to the keyring material itself** — the passphrase file is 0600
+; and the keyring file is daemon-written, and the "uses the keyring but
+; cannot extract it" boundary is the whole point of the dedicated type,
+; so the floor is dir-manage + stat + unlink only: no `file open/read/
+; write/create` (the files are the sidecar's/daemon's to make and the
+; daemon's to write; the user neither reads nor creates them — contrast
+; `apse_state_t`, whose floor does carry file read/write, the state tree
+; is not secret).
+(allow unconfined_t apse_keyring_t (dir (add_name create getattr open read remove_name rmdir search setattr unlink write)))
 (allow unconfined_t apse_keyring_t (file (getattr unlink)))
+(allow unconfined_t apse_keyring_t (lnk_file (getattr unlink)))
 ; the walk's `relabelfrom` on the old labels of the stragglers it
 ; relabels (a pre-module tree is `gconf_home_t`; a custom
 ; `XDG_STATE_HOME` parent carries the home-family label of the

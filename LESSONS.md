@@ -1861,3 +1861,27 @@ write-up.
     SIGKILL from the ancestor namespace.
     — *keyringd lifetime backstop, 2026-12-19; PLAN.md decision #66,
     `src/sandbox/keyringd.rs`.*
+
+133. **A dedicated type's "user inspection" floor must cover the actions
+    users actually take — `rm -rf` of a non-empty store needs the dir
+    write-side perms, not just `getattr`.** The `apse_keyring_t`
+    (per-app keyring store, `~/.local/share/apse-keyring/<app-id>`)
+    floor for `unconfined_t` was `dir (getattr open read search)` +
+    `file (getattr unlink)` — "inspection" only. But a user who is done
+    with an app expects to delete its store, and `rm -rf` of a
+    **non-empty** dir needs `dir remove_name` (unlink a member),
+    `rmdir`+`write` on the dir itself, and `file`/`lnk_file unlink`;
+    creating the store needs `dir add_name`+`create`. Field-confirmed
+    2026-12-19: even root (`unconfined_t`) was denied `write`/`add_name`
+    on the dir, so neither creating nor deleting worked — the same
+    creator-scoped-filetrans-label-is-unwritable-to-unconfined family as
+    #91, just on the keyring store. Fix: extend the floor to the full dir
+    management set + `file`/`lnk_file` unlink, **still no file
+    read/write/create of the keyring material** (the "uses the keyring
+    but cannot extract it" boundary is the point of the dedicated type —
+    contrast `apse_state_t`, whose floor does carry file read/write).
+    Durable rule: when a type gets a "user floor", enumerate the user's
+    real lifecycle actions (create, inspect, **delete**) and grant each;
+    a stat-only floor that blocks `rm -rf` is a bug users hit first.
+    — *keyring-store management, 2026-12-19; `selinux/apse.cil`, see
+    #91 for the diagnosis method.*

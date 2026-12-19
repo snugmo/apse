@@ -201,7 +201,9 @@ table alone (the filetrans is invisible to them); without one, a
   chmod, the one-time migration relabel walk from a pre-module
   `data_home_t` tree, teardown), `apse_keyringd_t` (the daemon's
   create/read/write of the keyring file), `unconfined_t` (the user's own
-  inspection). **`apse_app_t` gets no rule** — the boundary: the app
+  inspection **and deletion** — stat/unlink plus the dir write-side perms
+  `remove_name`/`rmdir`/`write`, so `rm -rf` of a non-empty store works;
+  still no read of the keyring material). **`apse_app_t` gets no rule** — the boundary: the app
   *uses* the unlocked keyring over the private bus but cannot reach the
   store's files (the "use but cannot extract" boundary, `29aecca`).
 - `apse_tmp_t` — the sandbox's own `/tmp` (decision #60's sibling,
