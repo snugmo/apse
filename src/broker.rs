@@ -910,6 +910,30 @@ fn prompt_body(req: &ClipboardRead, prompt_id: u32) -> String {
     )
 }
 
+/// Fire-and-forget a desktop notification via `notify-send`, reaping
+/// the child on a detached thread so it does not linger as a zombie
+/// for the broker's (long-lived, socket-activated) lifetime. Dropping
+/// the `Child` unwaited would leave one zombie per prompt/notice
+/// (quality-sweep-2026-12-b.md #14): the broker has no SIGCHLD reaper,
+/// and `std::process::Child`'s `Drop` does not `wait`. `notify-send`
+/// exits promptly (it only enqueues a notification on the session bus),
+/// so the reaper thread is short-lived; a missing `notify-send` or an
+/// unreachable session bus just loses the notice — the caller's own
+/// work is unaffected (it never waited on this).
+fn notify(summary: &str, body: &str) -> io::Result<()> {
+    let mut child = process::Command::new("notify-send")
+        .args(["--app-name", "apse", summary, body])
+        .spawn()?;
+    // Fire-and-forget: reap on a detached thread. `Child` is `Send`
+    // (it owns the pid); the thread ends when `notify-send` does. If
+    // the broker exits first, the thread is killed and the orphaned
+    // `notify-send` is reaped by init — no zombie either way.
+    thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
 /// Tell the desktop about the pending prompt (carrying its id, so a
 /// busy session can be answered without a prior listing).
 /// Fire-and-forget: if `notify-send` is missing or the session bus is
@@ -922,36 +946,38 @@ fn announce(req: &ClipboardRead, prompt_id: u32, decision_path: &Path) {
     info!(
         "waiting for the user's decision (prompt #{prompt_id}; the decider answers on {decision_path:?})"
     );
-    match process::Command::new("notify-send")
-        .args(["--app-name", "apse", summary, &body])
-        .spawn()
-    {
-        Ok(_) => {}
-        Err(e) => warn!("notify-send failed ({e}); the prompt is on the decision socket only"),
+    if let Err(e) = notify(summary, &body) {
+        warn!("notify-send failed ({e}); the prompt is on the decision socket only");
     }
 }
 
-/// Tell the desktop that a sandboxed app just wrote to a selection
+/// The copy-out notice's body. The wording matters: the note fires on
+/// **every** `set_selection` path — the ungated forward, the **hold**
+/// (the gated default), and the expiry — and the wire note carries no
+/// held/released flag, so the broker cannot tell which happened. It
+/// must therefore not claim the data is already on the clipboard (it
+/// may be held), and it must mention `apse arm --out`, the release
+/// mechanism (quality-sweep-2026-12-b.md #14).
+fn copy_out_body(note: &ClipboardWrite) -> String {
+    format!(
+        "The sandboxed app {}/{} copied data to your {}.\n\
+         (copy-out only — it was not asked to read anything from the host. \
+         A gated copy is held until released with `apse arm --out`.)",
+        note.app,
+        note.instance,
+        selection_name(&note.selection)
+    )
+}
+
+/// Tell the desktop that a sandboxed app wrote to a selection
 /// (Phase 6, copy-*out*). Fire-and-forget: a missing `notify-send` or
 /// an unreachable session bus simply loses the notice; the write
 /// itself is unaffected (it never waited on this).
 fn announce_write(note: &ClipboardWrite) {
     let summary = "apse: clipboard write (copy-out)";
-    let body = format!(
-        "The sandboxed app {}/{} just placed data on your {}.\n\
-         (copy-out only — it was not asked to read anything from the host)",
-        note.app,
-        note.instance,
-        selection_name(&note.selection)
-    );
-    match process::Command::new("notify-send")
-        .args(["--app-name", "apse", summary, &body])
-        .spawn()
-    {
-        Ok(_) => {}
-        Err(e) => {
-            warn!("notify-send failed ({e}); the copy-out notice is lost (the write is unaffected)")
-        }
+    let body = copy_out_body(note);
+    if let Err(e) = notify(summary, &body) {
+        warn!("notify-send failed ({e}); the copy-out notice is lost (the write is unaffected)");
     }
 }
 
@@ -1261,6 +1287,30 @@ mod tests {
             reply.trim().is_empty(),
             "a notification must not produce a reply, got: {reply:?}"
         );
+    }
+
+    /// The copy-out notice must not claim the data is already on the
+    /// clipboard (a gated copy is **held**, not placed) and must
+    /// mention the release mechanism, `apse arm --out`
+    /// (quality-sweep-2026-12-b.md #14). The wire note carries no
+    /// held/released flag, so the wording has to be accurate for both.
+    #[test]
+    fn copy_out_notice_is_accurate_for_a_held_write() {
+        let body = copy_out_body(&sample_notification());
+        // Not the old "just placed data on your clipboard" claim.
+        assert!(
+            !body.contains("just placed"),
+            "the notice must not claim the data is already placed: {body}"
+        );
+        // It names the release mechanism.
+        assert!(
+            body.contains("apse arm --out"),
+            "the notice must mention `apse arm --out`: {body}"
+        );
+        // It still carries the app/instance/selection facts.
+        assert!(body.contains("jetbrains"), "{body}");
+        assert!(body.contains("rustrover"), "{body}");
+        assert!(body.contains("primary"), "{body}");
     }
 
     #[test]

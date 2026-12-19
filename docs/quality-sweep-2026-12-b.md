@@ -120,7 +120,15 @@ verify before fixing.
 14. **`src/broker.rs:925,947` — every `notify-send` child is dropped
     unwaited**, a zombie per prompt/notice for the session. And the
     copy-out notice is worded as "placed data on your clipboard" even for
-    a *held* write, never mentioning `apse arm --out`.
+    a *held* write, never mentioning `apse arm --out`. *(fixed — both
+    halves: a shared `notify` helper spawns `notify-send` and reaps it on
+    a detached thread (`Child` is `Send`; `notify-send` exits in ~8 ms,
+    so the thread is short-lived; a missing binary just loses the
+    notice), so no zombie accumulates over the broker's long life; and
+    the copy-out body no longer claims the data is "placed" — it says the
+    app "copied" it and names the release mechanism, `apse arm --out`,
+    since the wire note carries no held/released flag. Test
+    `copy_out_notice_is_accurate_for_a_held_write`.)*
 15. **`src/sandbox/keyringd.rs:848-947` — daemon stdout/stderr go to
     `/dev/null` before exec**, so the `stderr_fd`/`stdout_fd` spec values
     are no-ops and an exec failure shows only as "exited (126)".
