@@ -409,9 +409,21 @@ pub(crate) fn supervisor(
                 }
             }
             Err(e) => {
-                // The app (or a thread of it) died and its pending
-                // notification was dropped; the fd stays open but
-                // never becomes readable again. Stop servicing.
+                // `SECCOMP_IOCTL_NOTIF_RECV` returns `ENOENT` when
+                // the trapped thread died (or was interrupted between
+                // `poll` and `recv`) and its pending notification was
+                // dropped — routine in signal-heavy apps, and NOT a
+                // reason to stop servicing: the fd stays open and a
+                // later notification can still arrive (quality-sweep-B
+                // #8; the old comment claiming it "never becomes
+                // readable again" was wrong). `EINTR` is likewise
+                // transient. Only a genuinely broken listener (any
+                // other error) ends the loop.
+                let msg = e.to_string();
+                if msg.contains("ENOENT") || msg.contains("EINTR") || msg.contains("Interrupted") {
+                    log::debug!("supervisor: recv_notif transient ({e}); continuing");
+                    continue;
+                }
                 log::debug!("supervisor: notification queue drained ({e}); stopping");
                 break;
             }

@@ -4,7 +4,7 @@
 correctness findings remain.** Fixed so far (2026-12-18/19): #2, #14,
 #15 (both halves: the `kill(-1)` sentinel + waitpid-error→0, and the
 pre-exec `/dev/null` detach clobbering the spec stdio fds), #16, #17, #18 (the thread-join half),
-#10, #11, #12, #13, #21, #22, #23, #25 (the Vulkan skip and the example-profile parse),
+#8 (re-verified: it was NOT actually fixed), #9 (both halves), #10, #11, #12, #13, #21, #22, #23, #25 (the Vulkan skip and the example-profile parse),
 #26, #28, and the whole Nits section except the keyringd teardown
 sleeps. A second sweep, run the evening of
 2026-12-18 after the morning sweep (`docs/quality-sweep-2026-12.md`)
@@ -93,7 +93,13 @@ verify before fixing.
    thread is interrupted between `poll` and `recv` — routine in
    signal-heavy apps. The comment ("never becomes readable again") is
    wrong. Fix: `continue` on `ENOENT`/`EINTR`; stop only on `POLLHUP`
-   without `POLLIN` or other errors.
+   without `POLLIN` or other errors. *(verified NOT fixed — the code
+   still `break`s on any `recv_notif` error with the wrong comment;
+   fixed now: the error arm `continue`s on `ENOENT`/`EINTR`/
+   "Interrupted" (matched on the `NonoError` string, which is all
+   `recv_notif`'s `SandboxInit` carries — the errno is not otherwise
+   exposed) and only a genuinely broken listener ends the loop; the
+   comment now states the truth.)*
 9. **✔ `src/proxy/mod.rs:1652-1690` — late arm replies desync the arm
    socket.** While a relay sits in `broker.ask` (up to 30 s), an `apse arm
    --out` poke times out after 2 s (`released:false`), but the relay still
@@ -102,7 +108,13 @@ verify before fixing.
    each poke, or tag pokes with a sequence byte the relay echoes. Also
    (✔, latent): the second `recv` writes into `frame[..2 - got]` rather
    than `frame[got..]`, overwriting the first byte on a split read — today
-   the relay sends both bytes in one `send`.
+   the relay sends both bytes in one `send`. *(fixed — both halves:
+   `handle_arm_request` drains any reply a previous request's relay
+   left behind (best-effort, nonblocking) before poking, so a late
+   reply from a relay that timed out in `broker.ask` can never be
+   read as the next request's answer; and the reply read now targets
+   `frame[got..]`, the unfilled tail, so a split read cannot
+   overwrite the first byte.)*
 10. **✔ `src/proxy/mod.rs:1127` — a selection clear does not cancel a held
     write**: `set(A)` held → `set(NULL)` → arm releases A anyway,
     contradicting "a new copy replaces the pending one".

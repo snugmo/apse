@@ -1769,6 +1769,21 @@ fn handle_arm_request(mut stream: UnixStream, release_map: Option<&ReleaseMap>) 
                 } else {
                     POKE_CLIPBOARD
                 };
+                // Drain any reply a *previous* request's relay left
+                // behind before poking: while a relay sits in
+                // `broker.ask` (up to 30 s) an arm poke times out
+                // (released: false), but the relay still releases
+                // later — its late reply would otherwise be read as
+                // THIS request's answer (quality-sweep-B #9). The
+                // drain is best-effort and nonblocking: whatever is
+                // queued now is stale by definition (this request
+                // has not poked yet).
+                let mut stale = [0u8; 8];
+                while let Ok((n, _)) = rustix::net::recv(&write, &mut stale, RecvFlags::DONTWAIT) {
+                    if n == 0 {
+                        break;
+                    }
+                }
                 let n = rustix::net::send(&write, &[poke], SendFlags::DONTWAIT)
                     .map_err(io::Error::other)?;
                 if n != 1 {
@@ -1802,7 +1817,13 @@ fn handle_arm_request(mut stream: UnixStream, release_map: Option<&ReleaseMap>) 
                         Err(Errno::INTR) => continue,
                         Err(e) => return Err(e.into()),
                     }
-                    match rustix::net::recv(&write, &mut frame[..2 - got], RecvFlags::DONTWAIT) {
+                    // Read into the *unfilled* tail (`frame[got..]`):
+                    // `frame[..2 - got]` would overwrite the bytes
+                    // already read on a split read (quality-sweep-B
+                    // #9; latent today — the relay sends both bytes
+                    // in one `send` — but wrong, and the arm socket's
+                    // reply is the one place a split read matters).
+                    match rustix::net::recv(&write, &mut frame[got..], RecvFlags::DONTWAIT) {
                         // EOF (the holding relay died): the answer
                         // never comes; poll would stay ready on a
                         // closed stream and spin, so give up now.
