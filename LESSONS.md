@@ -1827,3 +1827,18 @@ write-up.
     when docs change — and it scans `*.md` only, so grep `.yml`/`.rs`
     comments for backticked hashes too.
     — *quality sweep B, 2026-12-18.*
+
+131. **A `-1` "reaped" sentinel on a pid handle is a `kill(-1, …)`
+    waiting to happen.** `keyringd`'s `DaemonChild.pid` was marked
+    `Pid::from_raw(-1)` after `waitpid` so a second `reap` would not
+    double-wait, but `terminate_pid` `kill()`ed the handle's pid
+    unconditionally — a reaped-then-terminated handle signalled *every
+    process the caller can* (`kill(-1, …)` is a broadcast). The same
+    `reap` mapped a `waitpid` **error** to exit code 0, so a failed
+    reap read as "exited cleanly". Fix: `Option<Pid>`, `reap` returns
+    `Option<i32>` (None on error, clears the handle), `terminate_pid`
+    no-ops on a cleared handle. An "invalid" sentinel that is still a
+    *valid-looking* value (a pid, an fd, a length) is a bug magnet;
+    make absence representable (`Option`/`-1`→None), not encoded.
+    — *keyringd reap audit, 2026-12-19; `src/sandbox/keyringd.rs`,
+    quality-sweep-2026-12-b.md #15.*

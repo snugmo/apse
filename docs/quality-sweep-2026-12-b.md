@@ -1,9 +1,10 @@
 # Quality sweep B — December 2026
 
 **Status: open — trivial items fixed, the security-relevant and
-correctness findings remain.** Fixed so far (2026-12-18/19): #2, #21,
-#22, #23, #25 (the Vulkan skip and the example-profile parse), #26,
-#28, and the whole Nits section except the keyringd teardown sleeps. A second sweep, run the evening of
+correctness findings remain.** Fixed so far (2026-12-18/19): #2, #15
+(second half: the `kill(-1)` sentinel + waitpid-error→0), #21, #22,
+#23, #25 (the Vulkan skip and the example-profile parse), #26, #28,
+and the whole Nits section except the keyringd teardown sleeps. A second sweep, run the evening of
 2026-12-18 after the morning sweep (`docs/quality-sweep-2026-12.md`)
 and the 6.5.9 work landed. Same shape: four parallel read-only review
 passes (`src/proxy/`+`src/wayland/`; `src/sandbox/`+`src/profile/`;
@@ -122,10 +123,15 @@ verify before fixing.
 15. **`src/sandbox/keyringd.rs:848-947` — daemon stdout/stderr go to
     `/dev/null` before exec**, so the `stderr_fd`/`stdout_fd` spec values
     are no-ops and an exec failure shows only as "exited (126)".
-    **`:991-1004`** `reap_by_pid` maps a `waitpid` error to exit code 0
-    (`Restart=on-failure` never fires), and the `Pid(-1)` "reaped"
-    sentinel would make a later `terminate_pid` `kill(-1, …)`. Use
-    `Option<Pid>`.
+    **FIXED (second half)** — `reap_by_pid` mapped a `waitpid` error (and
+    an unexpected status) to exit code 0 (`Restart=on-failure` never
+    fires), and the `Pid(-1)` "reaped" sentinel would make a later
+    `terminate_pid` `kill(-1, …)`, signalling every process the caller can.
+    `DaemonChild.pid` is now `Option<Pid>`; `reap` returns `Option<i32>`
+    (`None` on error, clears the handle) and `terminate_pid` no-ops on a
+    reaped handle (0a380f3). **OPEN (first half)** — the pre-exec
+    `/dev/null` redirect still makes the `stdout_fd`/`stderr_fd` spec
+    values no-ops and swallows a child's `eprintln!` on exec failure.
 16. **`src/ps.rs:196,256` — `apse ps` only probes the instance dir's
     direct children**, missing the `x/` and `bus/` sockets (such instances
     show `stale`; the module doc says `other`), and one `EACCES` aborts
