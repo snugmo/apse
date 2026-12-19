@@ -861,7 +861,7 @@ fn run_keyring(args: &KeyringArgs) -> Result<()> {
         // RUST_LOG=warn would filter an info! away.
         println!("{}", apse::keyring::bus_address(&config));
     }
-    let code = sandbox::keyringd::run(&config, &passphrase)?;
+    let code = sandbox::keyringd::run(&config, passphrase)?;
     if code != 0 {
         std::process::exit(code);
     }

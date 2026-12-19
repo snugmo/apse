@@ -87,8 +87,12 @@ const DAEMON_RUNTIME_DIR: &str = "/run/apse-keyringd";
 /// instance/keyring dirs, the bus socket bind, the passphrase) is done
 /// by [`apse::keyring::provision`] *before* this is called; the socket
 /// file exists host-side and is dir-bound into the sandbox (§4).
-pub(crate) fn run(cfg: &Config, passphrase: &str) -> Result<i32> {
-    let passphrase = passphrase.to_string();
+pub(crate) fn run(cfg: &Config, passphrase: apse::keyring::SecretString) -> Result<i32> {
+    // The secret, cloned into the forked A (each copy zeroizes on its
+    // own drop — the sidecar's copy here and A's copy below are both
+    // wiped when they go out of scope). A `SecretString`, not a
+    // `String`, so the passphrase does not linger in freed heap memory.
+    let passphrase = passphrase.clone();
     // Fork A. A enters the namespaces and forks B; A only reaps.
     // SAFETY: fork(2) from a single-threaded point; the child only
     // enters namespaces, forks B and waits — it never returns.
@@ -113,7 +117,8 @@ pub(crate) fn run(cfg: &Config, passphrase: &str) -> Result<i32> {
                     std::io::Error::last_os_error()
                 );
             }
-            let code = match DaemonHost::new(cfg).and_then(|mut host| host.run(&passphrase)) {
+            let code = match DaemonHost::new(cfg).and_then(|mut host| host.run(passphrase.expose()))
+            {
                 Ok(code) => code,
                 Err(e) => {
                     // The host-side sidecar already provisioned

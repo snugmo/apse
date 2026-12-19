@@ -112,6 +112,7 @@ dependencies = [
  "wayland-server",
  "xdg",
  "zbus",
+ "zeroize",
 ]
 
 [[package]]

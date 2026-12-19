@@ -61,6 +61,62 @@ use std::process;
 use anyhow::{Context, Result, bail};
 use log::info;
 use rustix::fs::OpenOptionsExt as _;
+use zeroize::{Zeroize, ZeroizeOnDrop};
+
+/// A heap string that wipes itself on drop.
+///
+/// The keyring passphrase is the one secret this sidecar holds in
+/// memory across the sidecar → A → B → daemon-stdin flow (it is read
+/// host-side, written to the keyring daemon's stdin pipe, and never
+/// enters the sandbox). A plain [`String`] would leave it in
+/// freed-but-untouched heap memory for the process's lifetime; this
+/// wrapper zeroizes the buffer (and its spare capacity) when the last
+/// reference drops, so a secret that goes out of scope — on a normal
+/// return *or* an error path — does not linger.
+///
+/// Deliberately **not** `Deref`/`Display`/`Debug`: those would let the
+/// secret slip into `format!`, a log line, or a `{:?}` like an ordinary
+/// string. Access is explicit via [`SecretString::expose`] (and
+/// [`AsRef<str>`] for the read-only case), and [`Clone`] is provided
+/// because the sidecar → A → B fork chain copies the value — each copy
+/// zeroizes on its own drop.
+///
+/// Best-effort, like all of `zeroize`: copies made by `to_string`/
+/// `clone`/realloc, stack spills, swap, and core dumps are out of its
+/// reach (the sidecar's core-dump posture is a separate concern). It
+/// closes the "freed heap memory" window, which is the one this sidecar
+/// controls.
+#[derive(Zeroize, ZeroizeOnDrop)]
+pub struct SecretString(String);
+
+impl SecretString {
+    /// Wrap a plaintext string as a zeroizing secret.
+    pub fn new(s: String) -> Self {
+        Self(s)
+    }
+
+    /// The plaintext, for the one-shot write to the daemon's stdin.
+    /// Borrowed (no copy), so the caller does not create a second
+    /// non-zeroizing buffer of the secret.
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Clone for SecretString {
+    fn clone(&self) -> Self {
+        // A copy of the secret; it zeroizes on its own drop like the
+        // original. (The fork chain needs Clone — A and B each hold a
+        // copy — but every copy is wiped when it goes out of scope.)
+        Self(self.0.clone())
+    }
+}
+
+impl AsRef<str> for SecretString {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
 
 /// The private bus socket's file name in the instance runtime dir
 /// (default `bus-priv.sock`).
@@ -448,14 +504,14 @@ pub fn ensure_default_passphrase(cfg: &Config) -> Result<()> {
 /// Resolve the passphrase source to the actual bytes. The passphrase
 /// is read **here, host-side** — it is written to the keyring
 /// daemon's stdin and never enters the sandbox.
-pub fn read_passphrase(cfg: &Config) -> Result<String> {
+pub fn read_passphrase(cfg: &Config) -> Result<SecretString> {
     match &cfg.passphrase {
         PassphraseSource::DesktopKeyring {
             service,
             attribute,
             bin,
         } => {
-            let out = process::Command::new(bin)
+            let mut out = process::Command::new(bin)
                 .args(["lookup", attribute, service])
                 .output()
                 .with_context(|| format!("running {bin} lookup {service}={attribute}"))?;
@@ -467,6 +523,9 @@ pub fn read_passphrase(cfg: &Config) -> Result<String> {
                 // stderr. Point at the file source either way — it is
                 // the fallback by design.
                 if stderr.is_empty() {
+                    // The captured stdout may still hold the secret on
+                    // a partial-success edge; wipe it before bailing.
+                    out.stdout.zeroize();
                     bail!(
                         "{bin} lookup found no secret for service {service} \
                          (nothing stored — the desktop keyring may be locked or empty); \
@@ -474,6 +533,7 @@ pub fn read_passphrase(cfg: &Config) -> Result<String> {
                          created on first run)"
                     );
                 }
+                out.stdout.zeroize();
                 bail!(
                     "{bin} lookup failed for {service} (the desktop keyring may be \
                      locked; the passphrase file source is the fallback): {stderr}"
@@ -481,9 +541,19 @@ pub fn read_passphrase(cfg: &Config) -> Result<String> {
             }
             // secret-tool prints the secret + a newline; the daemon's
             // stdin wants the passphrase and a newline (pam_gnome_keyring
-            // writes the password then a '\n').
-            let s = String::from_utf8_lossy(&out.stdout).into_owned();
-            Ok(s.trim_end_matches('\n').to_string())
+            // writes the password then a '\n'). The captured stdout is
+            // the secret: copy it into a zeroizing wrapper, wipe the
+            // raw buffer, and drop the trailing newline in place (no
+            // second copy of the secret).
+            let mut s = String::from_utf8_lossy(&out.stdout).into_owned();
+            // `out.stdout` is the raw captured bytes (the secret); wipe
+            // it now that it is copied — `.into_owned()` copied, so the
+            // source buffer is redundant.
+            out.stdout.zeroize();
+            if s.ends_with('\n') {
+                s.pop();
+            }
+            Ok(SecretString::new(s))
         }
         PassphraseSource::File { path } => {
             let path = if path.is_empty() {
@@ -491,9 +561,12 @@ pub fn read_passphrase(cfg: &Config) -> Result<String> {
             } else {
                 path.clone()
             };
-            let s = std::fs::read_to_string(&path)
+            let mut s = std::fs::read_to_string(&path)
                 .with_context(|| format!("reading the passphrase file {path}"))?;
-            Ok(s.trim_end_matches('\n').to_string())
+            if s.ends_with('\n') {
+                s.pop();
+            }
+            Ok(SecretString::new(s))
         }
     }
 }
@@ -625,7 +698,7 @@ pub fn keyring_argv(cfg: &Config) -> Vec<String> {
 /// is single-file-bound into the daemon's rootfs (the §4 decision —
 /// docs/keyring-sandbox-plan.md). The umask is left as found: the
 /// socket's mode is set by the caller after the bind.
-pub fn provision(cfg: &Config) -> Result<(String, String)> {
+pub fn provision(cfg: &Config) -> Result<(String, SecretString)> {
     crate::sidecar::validate_id(&cfg.app_id, "--app-id")?;
     crate::sidecar::validate_id(&cfg.instance_id, "--instance-id")?;
 
@@ -743,7 +816,7 @@ mod tests {
             },
             ..Config::new("firefox".into(), "1".into())
         };
-        assert_eq!(read_passphrase(&cfg).unwrap(), "hunter2");
+        assert_eq!(read_passphrase(&cfg).unwrap().expose(), "hunter2");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -756,6 +829,25 @@ mod tests {
         // the shape check alone).
         let b = generate_passphrase().unwrap();
         assert_ne!(a, b);
+    }
+
+    /// `SecretString`: the accessors expose the plaintext, `Clone`
+    /// makes an independent copy (the fork chain needs it), and the
+    /// type deliberately implements no `Debug`/`Display`/`Deref` — so
+    /// it cannot be printed or interpolated like an ordinary string.
+    /// (The zeroize-on-drop itself is `zeroize`'s `ZeroizeOnDrop`
+    /// derive; that the buffer is wiped is the crate's contract, not
+    /// something observable here without reading freed memory.)
+    #[test]
+    fn secret_string_exposes_and_clones() {
+        let s = SecretString::new("hunter2".into());
+        assert_eq!(s.expose(), "hunter2");
+        assert_eq!(s.as_ref(), "hunter2");
+        // Clone is independent: mutating one does not touch the other
+        // (the fork chain copies the secret; each copy wipes itself).
+        let c = s.clone();
+        assert_eq!(c.expose(), "hunter2");
+        assert_eq!(s.expose(), c.expose());
     }
 
     #[test]
@@ -783,7 +875,7 @@ mod tests {
         let body = s.trim_end_matches('\n');
         assert_eq!(body.len(), 64);
         assert!(body.chars().all(|c| c.is_ascii_hexdigit()));
-        assert_eq!(read_passphrase(&cfg).unwrap(), body);
+        assert_eq!(read_passphrase(&cfg).unwrap().expose(), body);
 
         // Second run: untouched (no re-generation, no truncation).
         ensure_default_passphrase(&cfg).unwrap();

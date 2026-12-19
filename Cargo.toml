@@ -31,6 +31,13 @@ wayland-client = "0.31.15"
 wayland-protocols = { version = "0.32.13", features = ["client", "staging", "unstable"] }
 wayland-scanner = "0.31"
 xdg = "3.0.0"
+# The keyring passphrase is a secret held in memory across the
+# sidecar -> A -> B -> daemon-stdin flow; `zeroize` wipes it on drop so
+# it does not linger in freed-but-untouched heap memory for the
+# process's lifetime. Already in the tree transitively (nono ->
+# sigstore-verify -> der); pinned here as a direct dep. `derive` brings
+# the `#[derive(Zeroize)]`/`ZeroizeOnDrop` macros.
+zeroize = { version = "1.9.2", features = ["derive"] }
 
 [dev-dependencies]
 tempfile = "3"
