@@ -389,20 +389,58 @@ pub fn ensure_default_passphrase(cfg: &Config) -> Result<()> {
     std::fs::create_dir_all(dir).with_context(|| format!("creating the keyring dir {dir:?}"))?;
     let secret = generate_passphrase()?;
     let tmp = format!("{path}.tmp");
+    // A stale `.tmp` from an earlier run that died between the write
+    // and the rename (a crash, SIGKILL, ENOSPC/EIO mid-write) would
+    // otherwise brick provisioning: `create_new` below would fail
+    // EEXIST forever and the stale file — which holds a secret — would
+    // never be cleaned. The final path is absent (checked above), so a
+    // `.tmp` here can only be an orphan; unlink it and move on. A
+    // concurrent run's *live* `.tmp` is a narrow race window (the other
+    // run is mid-provision); unlinking it makes *this* run's
+    // `create_new` succeed and the loser's rename then fails cleanly —
+    // the same outcome as any lost race, and the secret is never left
+    // behind either way.
+    if std::fs::symlink_metadata(&tmp).is_ok() {
+        std::fs::remove_file(&tmp)
+            .with_context(|| format!("removing the stale passphrase temp file {tmp}"))?;
+    }
     // create_new so a concurrent run cannot clobber a just-created
     // file; the mode is set explicitly (not umask-dependent) before
     // the secret is written.
-    std::fs::OpenOptions::new()
+    let open = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
-        .open(&tmp)
-        .with_context(|| format!("creating the passphrase temp file {tmp}"))?;
-    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))
-        .with_context(|| "setting the passphrase file mode 0600".to_string())?;
-    std::fs::write(&tmp, format!("{secret}\n"))
-        .with_context(|| format!("writing the passphrase to {tmp}"))?;
-    std::fs::rename(&tmp, &path).with_context(|| format!("renaming {tmp} into place"))?;
+        .open(&tmp);
+    let mut f = match open {
+        Ok(f) => f,
+        // Any failure before the rename: make sure no secret file is
+        // left behind (the orphan this function also cleans on entry).
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e).with_context(|| format!("creating the passphrase temp file {tmp}"));
+        }
+    };
+    // set_permissions + write + rename, each cleaning the temp file on
+    // failure so a half-written secret never lingers on disk.
+    let res = (|| -> Result<()> {
+        use std::io::Write as _;
+        f.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .with_context(|| "setting the passphrase file mode 0600".to_string())?;
+        f.write_all(format!("{secret}\n").as_bytes())
+            .with_context(|| format!("writing the passphrase to {tmp}"))?;
+        f.flush()
+            .with_context(|| format!("flushing the passphrase to {tmp}"))?;
+        // Drop the handle before the rename so the rename does not race
+        // an open descriptor (and so a failure below cannot leave it open).
+        drop(f);
+        std::fs::rename(&tmp, &path).with_context(|| format!("renaming {tmp} into place"))?;
+        Ok(())
+    })();
+    if let Err(e) = res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
     info!("keyring: created the passphrase file {path} (first run)");
     Ok(())
 }
@@ -750,6 +788,49 @@ mod tests {
         // Second run: untouched (no re-generation, no truncation).
         ensure_default_passphrase(&cfg).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), s);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A stale `.tmp` from an earlier run that died between the write
+    /// and the rename must not brick provisioning: the final path is
+    /// absent, so the orphan is unlinked and a fresh passphrase is
+    /// provisioned (the old `create_new` would fail EEXIST forever and
+    /// leave the stale secret file behind).
+    #[test]
+    fn a_stale_passphrase_tmp_is_cleaned_and_replaced() {
+        let dir = std::env::temp_dir().join("apse-keyring-stale-tmp-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = Config {
+            state_dir: Some(dir.to_string_lossy().into_owned()),
+            ..Config::new("firefox".into(), "1".into())
+        };
+        let path = default_passphrase_file(&cfg).unwrap();
+        let tmp = format!("{path}.tmp");
+
+        // Plant a stale orphan: the final path absent, a `.tmp` present
+        // holding a (fake) secret — the state a crashed run leaves.
+        assert!(!std::path::Path::new(&path).exists());
+        std::fs::write(&tmp, "stale-secret\n").unwrap();
+
+        // Provisioning must succeed (self-heal), not fail EEXIST.
+        ensure_default_passphrase(&cfg).unwrap();
+
+        // The final path now exists, is owner-only, and is a fresh
+        // 64-hex passphrase — not the stale content.
+        let meta = std::fs::symlink_metadata(&path).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        let body = std::fs::read_to_string(&path).unwrap();
+        assert_ne!(body, "stale-secret\n", "the stale content is gone");
+        let body = body.trim_end_matches('\n');
+        assert_eq!(body.len(), 64);
+        assert!(body.chars().all(|c| c.is_ascii_hexdigit()));
+        // The orphan `.tmp` is gone (renamed into place, not left).
+        assert!(
+            !std::path::Path::new(&tmp).exists(),
+            "the stale .tmp must not remain"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
