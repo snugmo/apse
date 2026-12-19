@@ -1842,3 +1842,22 @@ write-up.
     make absence representable (`Option`/`-1`→None), not encoded.
     — *keyringd reap audit, 2026-12-19; `src/sandbox/keyringd.rs`,
     quality-sweep-2026-12-b.md #15.*
+
+132. **A `pdeathsig` is a wake-up, not a death guarantee — for a
+    pid-ns init.** `keyringd` tried a `pdeathsig` SIGKILL cascade
+    sidecar→A→B to reap the daemons when the sidecar died. Field-
+    disproved: the signal *is* delivered across the pidns boundary
+    (`si_code=SI_USER`, `si_pid=0` — decision #42's strace marker) but
+    B, being pid-ns init, **ignores the default-action signal**
+    (decision #13) and survives. Delivery and killability are two
+    separate kernel steps; pid-ns-init breaks the second. Fix: port
+    decision #42's A←S leg (sidecar `pdeathsig = SIGUSR1` on A →
+    flag-only handler → `EINTR` wake-up) and add the **explicit
+    `kill(B, SIGKILL)`** that the run pipeline gets from its
+    `AppKillGuard` — a SIGKILL from an ancestor namespace *is*
+    delivered to a pid-ns init. The daemons keep `pdeathsig = SIGTERM`
+    (they are ordinary children, so it does kill them). Never assume a
+    `pdeathsig` will *kill* a pid-ns init; pair it with an explicit
+    SIGKILL from the ancestor namespace.
+    — *keyringd lifetime backstop, 2026-12-19; PLAN.md decision #66,
+    `src/sandbox/keyringd.rs`.*
