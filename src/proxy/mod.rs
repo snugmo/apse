@@ -106,7 +106,7 @@ use self::copy_out_gate::{
     CopyOutGate, HeldWrite, POKE_CLIPBOARD, POKE_PRIMARY, REPLY_NONE, REPLY_RELEASED,
     fire_copy_out_notification, gate_socketpair,
 };
-use self::objects::{BookkeepingError, Dir, ObjectTables};
+use self::objects::{BookkeepingError, Dir, ObjectState, ObjectTables};
 pub use self::policy::Policy;
 use self::signals::handle_signal;
 pub use self::signals::{LoopEnd, SignalAction, interpret_signal, re_exec, run_signal_loop};
@@ -536,6 +536,10 @@ struct HeldCtx<'a> {
     /// This relay's release-socketpair end (Phase 6.5.9): the
     /// identity the release-map entries are guarded on.
     release_write: &'a Arc<OwnedFd>,
+    /// The connection's object tables (quality-sweep-B #11): the
+    /// release re-check validates the held write's device object
+    /// against them before forwarding.
+    tables: &'a ObjectTables,
 }
 
 impl Relay {
@@ -658,6 +662,7 @@ impl Relay {
                     broker: self.broker.as_ref(),
                     release_map: self.release_map.as_ref(),
                     release_write: &release_write,
+                    tables: &self.tables,
                 };
                 Self::expire_held(&mut ctx);
                 if gate_ready && let Err(end) = Self::release_held(&mut ctx, &self.up) {
@@ -734,6 +739,39 @@ impl Relay {
                     POKE_PRIMARY => "primary",
                     _ => "any",
                 };
+                // Quality-sweep-B #11: before replaying, the hold's
+                // device object must still exist and be live in the
+                // connection's tables — replaying a `set_selection`
+                // on a destroyed device gets the compositor to kill
+                // the app (use-after-free on its side). Drop the hold
+                // instead (the same outcome as an expiry: the app
+                // re-copies and re-arms).
+                let held_device = ctx
+                    .gate
+                    .slot_mut(selection)
+                    .and_then(|slot| slot.as_ref())
+                    .map(|h| h.device_id);
+                if let Some(device_id) = held_device
+                    && ctx.tables.object_state(device_id) != Some(ObjectState::Live)
+                {
+                    if let Some(h) = ctx.gate.slot_mut(selection).unwrap().take() {
+                        debug!(
+                            "{selection} gate: the device object {} of the held write is gone; \
+                             the hold is expired instead of released",
+                            h.device_id
+                        );
+                        ctx.audit.audit(&AuditRecord {
+                            selection,
+                            action: "set",
+                            origin: Some("own"),
+                            mime: None,
+                            gate: Some("expired"),
+                            fd_kind: None,
+                            payload_bytes: None,
+                        });
+                    }
+                    Self::clear_release_map_entry(ctx.release_map, ctx.release_write, selection);
+                }
                 let released = ctx.gate.release(selection, up, ctx.audit)?;
                 let reply = match released {
                     Some(which) => {
@@ -1085,6 +1123,10 @@ impl<'a> RelayContext<'a> {
                         *g.slot_mut(selection).unwrap() = Some(HeldWrite {
                             raw: parsed.raw.to_vec(),
                             source_id,
+                            // The device the request was sent on: the
+                            // release re-check (and the destroy path)
+                            // validate it against the object tables.
+                            device_id: parsed.msg.sender_id,
                             expires_at: now + g.ttl,
                         });
                         ctx.audit.audit(&AuditRecord {
@@ -1176,6 +1218,35 @@ impl<'a> RelayContext<'a> {
                     });
                 }
             }
+        }
+
+        // The app destroys a held write's device object: expire the
+        // hold (same reasoning as `expire_source` below — and the same
+        // id-reuse caveat: the worst case is a dropped pending copy,
+        // never a released one). Quality-sweep-B #11.
+        if parsed.dir == Dir::ClientToServer
+            && parsed.desc.is_destructor
+            && matches!(
+                parsed.sender.name,
+                "wl_data_device" | "zwp_primary_selection_device_v1"
+            )
+            && let Some(g) = ctx.gate.as_mut()
+            && let Some(selection) = g.expire_device(parsed.msg.sender_id)
+        {
+            debug!(
+                "{selection} gate: the app destroyed the device object of the held write; \
+                 the hold is expired"
+            );
+            ctx.audit.audit(&AuditRecord {
+                selection,
+                action: "set",
+                origin: Some("own"),
+                mime: None,
+                gate: Some("expired"),
+                fd_kind: None,
+                payload_bytes: None,
+            });
+            Relay::clear_release_map_entry(ctx.release_map, &g.release_write, selection);
         }
 
         if parsed.dir == Dir::ClientToServer
@@ -2082,6 +2153,152 @@ mod tests {
     }
 
     // ----------------------------------------------------------------
+    // The copy-out gate: the release re-check of the device object (#11)
+    // ----------------------------------------------------------------
+
+    /// A request descriptor of an interface by name (`wl_data_device`'s
+    /// destructor is `release`, not `destroy`).
+    fn device_destroy_req(iface: &'static Interface, name: &str) -> (u16, &'static MessageDesc) {
+        let d = iface.requests.iter().find(|d| d.name == name).unwrap();
+        (
+            u16::try_from(iface.requests.iter().position(|d| d.name == name).unwrap())
+                .expect("opcode fits a u16"),
+            d,
+        )
+    }
+
+    /// Quality-sweep-B #11, release side: a release whose held
+    /// write's device object is gone from the connection's tables
+    /// must not replay the `set_selection` — the compositor would
+    /// treat it as a use-after-free and kill the app. The hold is
+    /// expired instead (audited, release-map entry dropped).
+    #[test]
+    fn release_held_rechecks_the_device_object() {
+        let (gate, _release_write) = fresh_gate();
+        let map: ReleaseMap = Arc::new(Mutex::new(HashMap::new()));
+        let (mut relay, lines) = relay_for_gate_test(Some(gate), map.clone());
+
+        // A hold addressed on device object 5 — which the tables
+        // below do NOT track (the device is gone), so the release
+        // must expire it instead of forwarding.
+        relay.gate.as_mut().unwrap().held_clipboard = Some(HeldWrite {
+            raw: b"held bytes".to_vec(),
+            source_id: 30,
+            device_id: 5,
+            expires_at: far_future(),
+        });
+        map.lock().unwrap().insert(
+            "clipboard",
+            relay.gate.as_ref().unwrap().release_write.clone(),
+        );
+
+        // Poke the release channel as the event loop would: one byte
+        // on the gate's release-map end.
+        let release_write = relay.gate.as_ref().unwrap().release_write.clone();
+        assert_eq!(
+            rustix::net::send(release_write.as_ref(), b"c", SendFlags::DONTWAIT).unwrap(),
+            1
+        );
+        let mut ctx = HeldCtx {
+            gate: relay.gate.as_mut().unwrap(),
+            clipboard: &mut relay.clipboard,
+            audit: &relay.audit,
+            broker: None,
+            release_map: relay.release_map.as_ref(),
+            release_write: &release_write,
+            tables: &relay.tables,
+        };
+        Relay::release_held(&mut ctx, &relay.up).unwrap();
+
+        // The hold is gone, nothing was forwarded to the compositor,
+        // and the audit records the expiry — not a release.
+        assert!(relay.gate.as_ref().unwrap().held_clipboard.is_none());
+        assert!(!map.lock().unwrap().contains_key("clipboard"));
+        let lines = lines.lock().unwrap();
+        assert!(
+            lines.iter().any(|l| l.contains("gate=expired")),
+            "expected a gate=expired record, got {lines:?}"
+        );
+        assert!(!lines.iter().any(|l| l.contains("gate=released")));
+    }
+
+    /// Quality-sweep-B #11, destroy side: a client `destroy` of a
+    /// held write's device object expires the hold (the same
+    /// treatment a destroyed source gets), dropping its release-map
+    /// entry.
+    #[test]
+    fn destroy_of_the_device_object_expires_the_hold() {
+        let (gate, _release_write) = fresh_gate();
+        let map: ReleaseMap = Arc::new(Mutex::new(HashMap::new()));
+        let (mut relay, lines) = relay_for_gate_test(Some(gate), map.clone());
+        relay.gate.as_mut().unwrap().held_clipboard = Some(HeldWrite {
+            raw: b"held bytes".to_vec(),
+            source_id: 30,
+            device_id: 2,
+            expires_at: far_future(),
+        });
+        map.lock().unwrap().insert(
+            "clipboard",
+            relay.gate.as_ref().unwrap().release_write.clone(),
+        );
+
+        // The app destroys `wl_data_device` object 2 (the device the
+        // hold was sent on), through the real observe path. Pin the
+        // C convention first (the registry at client id 1) so the
+        // tables accept the destroy of the client object 2.
+        let reg = crate::proxy::interfaces::lookup("wl_registry").unwrap();
+        let bind_desc = reg.requests.iter().find(|d| d.name == "bind").unwrap();
+        let bind_op =
+            u16::try_from(reg.requests.iter().position(|d| d.name == "bind").unwrap()).unwrap();
+        let bind_msg = Message {
+            sender_id: 1,
+            opcode: bind_op,
+            args: vec![
+                Argument::Uint(1),
+                Argument::Str(Some(Box::new(
+                    std::ffi::CString::new("wl_data_device").unwrap(),
+                ))),
+                Argument::Uint(1),
+                Argument::NewId(2),
+            ]
+            .into(),
+        };
+        relay
+            .tables
+            .apply(Dir::ClientToServer, &bind_msg, bind_desc, reg)
+            .unwrap();
+        // wl_data_device's destructor request is `release` (since 2).
+        let (op, desc) = device_destroy_req(&WL_DATA_DEVICE_INTERFACE, "release");
+        let destroy_msg = client_msg(2, op, vec![]);
+        // The bookkeeping first (as `forward` does), then the gate's
+        // destroy path through the real observe.
+        relay
+            .tables
+            .apply(
+                Dir::ClientToServer,
+                &destroy_msg,
+                desc,
+                &WL_DATA_DEVICE_INTERFACE,
+            )
+            .unwrap();
+        let parsed = ParsedMessage {
+            dir: Dir::ClientToServer,
+            sender: &WL_DATA_DEVICE_INTERFACE,
+            desc,
+            msg: &destroy_msg,
+            raw: b"release",
+        };
+        assert!(!observe(&mut relay, &parsed));
+        assert!(!map.lock().unwrap().contains_key("clipboard"));
+        let lines = lines.lock().unwrap();
+        assert!(
+            lines.iter().any(|l| l.contains("gate=expired")),
+            "expected a gate=expired record, got {lines:?}"
+        );
+        assert!(!lines.iter().any(|l| l.contains("gate=released")));
+    }
+
+    // ----------------------------------------------------------------
     // Reassembly: malformed declared length fails closed
     // ----------------------------------------------------------------
 
@@ -2145,6 +2362,32 @@ mod tests {
         // The event loop's poke: one byte on the release end.
         rustix::net::send(release_write.as_ref(), b"c", SendFlags::DONTWAIT).unwrap();
 
+        // The #11 re-check passes only while the hold's device
+        // object is live in the tables: bind it as a client object
+        // (id 2, the testutil `held()` device id) over a real
+        // `wl_registry.bind`.
+        let mut tables = ObjectTables::new();
+        // Pin the C convention (display 0) with the registry request.
+        let reg = crate::proxy::interfaces::lookup("wl_registry").unwrap();
+        let bind_desc = reg.requests.iter().find(|d| d.name == "bind").unwrap();
+        let bind_op =
+            u16::try_from(reg.requests.iter().position(|d| d.name == "bind").unwrap()).unwrap();
+        let bind_msg = Message {
+            sender_id: 1,
+            opcode: bind_op,
+            args: vec![
+                Argument::Uint(1),
+                Argument::Str(Some(Box::new(
+                    std::ffi::CString::new("wl_data_device").unwrap(),
+                ))),
+                Argument::Uint(1),
+                Argument::NewId(2),
+            ]
+            .into(),
+        };
+        tables
+            .apply(Dir::ClientToServer, &bind_msg, bind_desc, reg)
+            .unwrap();
         let mut ctx = HeldCtx {
             gate: &mut gate,
             clipboard: &mut clipboard,
@@ -2152,6 +2395,7 @@ mod tests {
             broker: None,
             release_map: None,
             release_write: &release_write,
+            tables: &tables,
         };
         Relay::release_held(&mut ctx, &up).unwrap();
 
@@ -2182,6 +2426,7 @@ mod tests {
         let up = ProxySocket::new(a);
 
         rustix::net::send(release_write.as_ref(), b"c", SendFlags::DONTWAIT).unwrap();
+        let tables = ObjectTables::new();
         let mut ctx = HeldCtx {
             gate: &mut gate,
             clipboard: &mut clipboard,
@@ -2189,6 +2434,7 @@ mod tests {
             broker: None,
             release_map: None,
             release_write: &release_write,
+            tables: &tables,
         };
         Relay::release_held(&mut ctx, &up).unwrap();
         let mut reply = [0u8; 1];
@@ -2215,6 +2461,7 @@ mod tests {
             .unwrap()
             .insert("clipboard", release_write.clone());
 
+        let tables = ObjectTables::new();
         let mut ctx = HeldCtx {
             gate: &mut gate,
             clipboard: &mut clipboard,
@@ -2222,6 +2469,7 @@ mod tests {
             broker: None,
             release_map: Some(&map),
             release_write: &release_write,
+            tables: &tables,
         };
         Relay::expire_held(&mut ctx);
 

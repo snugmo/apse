@@ -4,7 +4,7 @@
 correctness findings remain.** Fixed so far (2026-12-18/19): #2, #14,
 #15 (both halves: the `kill(-1)` sentinel + waitpid-error→0, and the
 pre-exec `/dev/null` detach clobbering the spec stdio fds), #16, #17, #18 (the thread-join half),
-#10, #21, #22, #23, #25 (the Vulkan skip and the example-profile parse),
+#10, #11, #21, #22, #23, #25 (the Vulkan skip and the example-profile parse),
 #26, #28, and the whole Nits section except the keyringd teardown
 sleeps. A second sweep, run the evening of
 2026-12-18 after the morning sweep (`docs/quality-sweep-2026-12.md`)
@@ -112,10 +112,21 @@ verify before fixing.
     moved to a `RelayContext`-taking form so the tests drive the real
     message path — `relay_clear_cancels_a_held_write` +
     `relay_clear_leaves_the_other_selections_hold_alone`.)*
-11. **`src/proxy/copy_out_gate.rs:170` — release replays the held
+11. **✔ `src/proxy/copy_out_gate.rs:170` — release replays the held
     `set_selection` without re-checking the `wl_data_device`** still
     exists with that id; a released/reused device gets the compositor to
-    kill the app. Fix: check `sender_interface`, expire on device release.
+    kill the app. *(fixed: `HeldWrite` now carries the `device_id` the
+    write was sent on; `release_held` re-checks it against the
+    connection's `ObjectTables` (new `object_state`) before forwarding
+    and expires the hold — audited `gate=expired`, release-map entry
+    dropped — when the device is gone or client-destroyed; symmetrically
+    a client destructor request on the device (`release` for
+    `wl_data_device`, `destroy` for `zwp_primary_selection_device_v1`)
+    expires the hold via the new `CopyOutGate::expire_device`, same
+    id-reuse caveat as `expire_source` — worst case drops a pending
+    copy. Tests: `release_held_rechecks_the_device_object` +
+    `destroy_of_the_device_object_expires_the_hold` + the two
+    `gate_expire_device_*` gate tests.)*
 12. **`src/proxy/mod.rs:1848,1858` — any non-`WouldBlock` `accept` error
     ends the whole proxy**, and fds received but never consumed pile up in
     `down_fds` without bound, so a client can drive it into `EMFILE`. Fix:

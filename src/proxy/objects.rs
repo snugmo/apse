@@ -102,6 +102,19 @@ impl fmt::Display for BookkeepingError {
 
 impl std::error::Error for BookkeepingError {}
 
+/// The lifetime state of one object id, as the copy-out gate's
+/// release re-check needs it (quality-sweep-B #11).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ObjectState {
+    /// Not in the tables: never allocated (or long since freed).
+    Absent,
+    /// Live on both sides: replaying to it is safe.
+    Live,
+    /// The client destroyed it: replaying to it is a use-after-free
+    /// on the compositor.
+    Destroyed,
+}
+
 #[derive(Clone, Debug)]
 pub struct Entry {
     pub iface: &'static Interface,
@@ -168,6 +181,19 @@ impl ObjectTables {
             return Ok(&WL_DISPLAY_INTERFACE);
         }
         Err(BookkeepingError(format!("message on unknown object {id}")))
+    }
+
+    /// The lifetime state of one object id (`None` = not tracked at
+    /// all): the copy-out gate's release re-check asks this before
+    /// replaying a held `set_selection` on the device it was sent on.
+    pub fn object_state(&self, id: u32) -> Option<ObjectState> {
+        self.client
+            .get(&id)
+            .or_else(|| self.server.get(&id))
+            .map(|e| match (e.client_destroyed, e.server_destroyed) {
+                (false, false) => ObjectState::Live,
+                _ => ObjectState::Destroyed,
+            })
     }
 
     /// Apply the bookkeeping a relayed message implies, then check it is

@@ -54,6 +54,12 @@ pub(super) struct HeldWrite {
     /// The app's source object the selection is set to: a `destroy`
     /// of it (or its primary-selection counterpart) expires the hold.
     pub(super) source_id: u32,
+    /// The `wl_data_device` / `zwp_primary_selection_device_v1`
+    /// object the request was sent on: a `destroy` of it expires the
+    /// hold, and a release re-checks it against the object tables
+    /// before forwarding (quality-sweep-B #11 — replaying on a
+    /// destroyed device gets the compositor to kill the app).
+    pub(super) device_id: u32,
     /// The moment the hold expires without a release (held + the
     /// gate's TTL).
     pub(super) expires_at: Instant,
@@ -102,6 +108,31 @@ impl CopyOutGate {
             "primary" => Some(&mut self.held_primary),
             _ => None,
         }
+    }
+
+    /// Expire the hold whose *device* object the app just
+    /// destroyed. Same reasoning as [`Self::expire_source`] (and the
+    /// same id-reuse caveat): the error only drops a pending copy,
+    /// never releases one. Returns the selection whose slot was
+    /// cleared (the caller audits `gate=expired`).
+    pub(super) fn expire_device(&mut self, device_id: u32) -> Option<&'static str> {
+        if self
+            .held_clipboard
+            .as_ref()
+            .is_some_and(|h| h.device_id == device_id)
+        {
+            self.held_clipboard.take();
+            return Some("clipboard");
+        }
+        if self
+            .held_primary
+            .as_ref()
+            .is_some_and(|h| h.device_id == device_id)
+        {
+            self.held_primary.take();
+            return Some("primary");
+        }
+        None
     }
 
     /// Expire the hold whose source object the app just destroyed.
@@ -275,6 +306,7 @@ pub(in crate::proxy) mod testutil {
         HeldWrite {
             raw,
             source_id,
+            device_id: 2,
             expires_at,
         }
     }
@@ -366,6 +398,26 @@ mod tests {
         g.held_primary = Some(held(b"p".into(), 8, far_future()));
         assert_eq!(g.expire_source(8), Some("primary"));
         assert!(g.held_primary.is_none());
+    }
+
+    #[test]
+    fn gate_expire_device_cleared_slot() {
+        let (mut g, _) = fresh_gate();
+        g.held_clipboard = Some(held(b"raw".into(), 30, far_future()));
+        // The test helper's held writes sit on device id 2.
+        assert_eq!(g.expire_device(2), Some("clipboard"));
+        assert!(g.held_clipboard.is_none());
+        g.held_primary = Some(held(b"p".into(), 50, far_future()));
+        assert_eq!(g.expire_device(2), Some("primary"));
+        assert!(g.held_primary.is_none());
+    }
+
+    #[test]
+    fn gate_expire_device_wrong_id_is_a_noop() {
+        let (mut g, _) = fresh_gate();
+        g.held_clipboard = Some(held(b"raw".into(), 30, far_future()));
+        assert_eq!(g.expire_device(99), None);
+        assert!(g.held_clipboard.is_some());
     }
 
     #[test]
