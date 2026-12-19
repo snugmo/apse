@@ -2,7 +2,8 @@
 
 **Status: open — trivial items fixed, the security-relevant and
 correctness findings remain.** Fixed so far (2026-12-18/19): #2, #15
-(second half: the `kill(-1)` sentinel + waitpid-error→0), #21, #22,
+(both halves: the `kill(-1)` sentinel + waitpid-error→0, and the
+pre-exec `/dev/null` detach clobbering the spec stdio fds), #21, #22,
 #23, #25 (the Vulkan skip and the example-profile parse), #26, #28,
 and the whole Nits section except the keyringd teardown sleeps. A second sweep, run the evening of
 2026-12-18 after the morning sweep (`docs/quality-sweep-2026-12.md`)
@@ -129,9 +130,13 @@ verify before fixing.
     `terminate_pid` `kill(-1, …)`, signalling every process the caller can.
     `DaemonChild.pid` is now `Option<Pid>`; `reap` returns `Option<i32>`
     (`None` on error, clears the handle) and `terminate_pid` no-ops on a
-    reaped handle (0a380f3). **OPEN (first half)** — the pre-exec
-    `/dev/null` redirect still makes the `stdout_fd`/`stderr_fd` spec
-    values no-ops and swallows a child's `eprintln!` on exec failure.
+    reaped handle (0a380f3). **FIXED (first half)** — the ctty-detach
+    `/dev/null` fill moved out of `daemon_child_pre_exec` into
+    `DaemonChild::spawn`, applied *after* the spec's `stdout_fd`/
+    `stderr_fd` dup2s and gated on the slot being unset, so the spec
+    values are no longer clobbered and a child's exec-failure `eprintln!`
+    reaches the real stderr instead of `/dev/null`. Regression test
+    `spawn_applies_the_spec_stdio_fds_before_the_devnull_detach`.
 16. **`src/ps.rs:196,256` — `apse ps` only probes the instance dir's
     direct children**, missing the `x/` and `bus/` sockets (such instances
     show `stale`; the module doc says `other`), and one `EACCES` aborts

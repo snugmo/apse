@@ -970,28 +970,12 @@ fn daemon_child_pre_exec(spec: &DaemonChildSpec<'_>) -> Result<(), String> {
         ));
     }
 
-    // 4) Detach from the sidecar's terminal: the inherited fds 1/2 are
-    //    the controlling PTY; redirect both to `/dev/null`. A failed
-    //    redirect degrades to the old fd — the exec goes on. The bus's
-    //    fd 1 is the address pipe, dup2'd by `spawn` after this runs.
-    // SAFETY: the fds are this child's own (inherited by the fork);
-    // `dup2` replaces the PTY fds and the `close` after releases the
-    // originals. The `/dev/null` open is plain libc.
-    unsafe {
-        let null = libc::open(c"/dev/null".as_ptr(), libc::O_WRONLY | libc::O_NOCTTY, 0);
-        if null >= 0 {
-            // Both dup2s BEFORE the close: closing `null` after the
-            // first dup2 would leave the second one reading a closed fd.
-            for target in [libc::STDOUT_FILENO, libc::STDERR_FILENO] {
-                if libc::dup2(null, target) < 0 {
-                    // keep going: a failed redirect degrades, not aborts
-                }
-            }
-            if null != libc::STDOUT_FILENO && null != libc::STDERR_FILENO {
-                let _ = libc::close(null);
-            }
-        }
-    }
+    // (The stdio wiring — the ctty detach and the `stdout_fd`/
+    // `stderr_fd` dup2s — lives in [`DaemonChild::spawn`], not here:
+    // it is the same concern, and filling the unset stdio slots with a
+    // null device *before* the spec dup2s is what made the spec fields
+    // no-ops and swallowed the exec-failure `eprintln!` below.
+    // sweep-B #15 first half.)
     Ok(())
 }
 
@@ -1018,6 +1002,16 @@ impl DaemonChild {
                 // parent's pipe ends, copied into the child's fd table
                 // by the fork. Each dup2's return is checked — a failed
                 // dup2 would leave the daemon talking to the wrong fd.
+                //
+                // The ctty detach (sweep-B #15 first half): the inherited
+                // fds 1/2 are the sidecar's controlling PTY. The spec's
+                // `stdout_fd`/`stderr_fd` are applied **first** (they win);
+                // only a slot the spec leaves unset falls back to
+                // `/dev/null`. Doing the `/dev/null` fill *before* the spec
+                // dup2s (the old order) made those fields no-ops and
+                // swallowed the exec-failure `eprintln!` below. A failed
+                // `/dev/null` open degrades to the inherited fd — the exec
+                // goes on.
                 unsafe {
                     let stdin_src = match &spec.stdin {
                         Some(f) => f.as_raw_fd(),
@@ -1040,6 +1034,7 @@ impl DaemonChild {
                         eprintln!("apse: keyring-daemon child: dup2 stdin failed");
                         std::process::exit(126);
                     }
+                    // The requested fds first — they win over the detach.
                     match spec.stdout_fd {
                         Some(fd) if libc::dup2(fd, libc::STDOUT_FILENO) < 0 => {
                             eprintln!("apse: keyring-daemon child: dup2 stdout failed");
@@ -1053,6 +1048,28 @@ impl DaemonChild {
                             std::process::exit(126);
                         }
                         _ => {}
+                    }
+                    // Then the ctty detach for whichever slot the spec left
+                    // unset (both are set at both call sites today, so this
+                    // is belt-and-braces; it keeps the detach correct if a
+                    // future caller leaves one unset).
+                    let null = libc::open(
+                        CString::new("/dev/null").unwrap().as_ptr(),
+                        libc::O_WRONLY | libc::O_NOCTTY,
+                        0,
+                    );
+                    if null >= 0 {
+                        for (target, requested) in [
+                            (libc::STDOUT_FILENO, spec.stdout_fd),
+                            (libc::STDERR_FILENO, spec.stderr_fd),
+                        ] {
+                            if requested.is_none() && libc::dup2(null, target) < 0 {
+                                // keep going: a failed detach degrades
+                            }
+                        }
+                        if null != libc::STDOUT_FILENO && null != libc::STDERR_FILENO {
+                            let _ = libc::close(null);
+                        }
                     }
                 }
                 // The exec: `Command::exec()` (the `exec_app` pattern,
@@ -1820,6 +1837,73 @@ mod tests {
         let polls = &src[polls_start..][..200];
         assert!(polls.contains("&bus_pidfd"), "polls[1] is the bus pidfd");
         assert!(polls.contains("&kr_pidfd"), "polls[2] is the keyring pidfd");
+    }
+
+    /// The stdio wiring of [`DaemonChild::spawn`] applies the spec's
+    /// `stdout_fd`/`stderr_fd` **before** the `/dev/null` ctty-detach
+    /// fill, and the detach only touches a slot the spec left unset.
+    /// The old order (detach first, in `daemon_child_pre_exec`) made
+    /// the spec fields no-ops and swallowed the exec-failure
+    /// `eprintln!` (quality-sweep-2026-12-b.md #15 first half). The
+    /// check is on the source itself — `spawn` hardcodes the Landlock
+    /// floor + exec-context write, too heavy for a bare fork test.
+    #[test]
+    fn spawn_applies_the_spec_stdio_fds_before_the_devnull_detach() {
+        let src = include_str!("keyringd.rs");
+        // Isolate `spawn` (from its signature to the `pid()` accessor
+        // that follows it).
+        let start = src
+            .find("fn spawn(spec: DaemonChildSpec<'_>)")
+            .expect("spawn exists");
+        let end = src[start..]
+            .find("fn pid(&self)")
+            .map(|i| start + i)
+            .expect("pid() follows spawn");
+        let spawn = &src[start..end];
+
+        // The spec dup2s live in `spawn`, not in `daemon_child_pre_exec`
+        // (the detach moved out of there with the fix).
+        assert!(
+            spawn.contains("match spec.stdout_fd"),
+            "the stdout spec fd is applied in spawn"
+        );
+        assert!(
+            spawn.contains("match spec.stderr_fd"),
+            "the stderr spec fd is applied in spawn"
+        );
+        let pre_exec_start = src
+            .find("fn daemon_child_pre_exec")
+            .expect("daemon_child_pre_exec exists");
+        let pre_exec_end = src[pre_exec_start..]
+            .find("impl DaemonChild")
+            .map(|i| pre_exec_start + i)
+            .expect("DaemonChild follows daemon_child_pre_exec");
+        let pre_exec = &src[pre_exec_start..pre_exec_end];
+        assert!(
+            !pre_exec.contains("/dev/null"),
+            "the /dev/null detach is no longer in daemon_child_pre_exec"
+        );
+
+        // Order within `spawn`: each spec dup2 comes before the
+        // `/dev/null` fill, and the fill is gated on the slot being
+        // unset (`requested.is_none()`).
+        let stdout_dup = spawn
+            .find("match spec.stdout_fd")
+            .expect("the stdout dup2 exists");
+        let stderr_dup = spawn
+            .find("match spec.stderr_fd")
+            .expect("the stderr dup2 exists");
+        let null_fill = spawn
+            .find("let null = libc::open")
+            .expect("the /dev/null fill exists");
+        assert!(
+            stdout_dup < null_fill && stderr_dup < null_fill,
+            "the spec dup2s precede the /dev/null fill (the #15 order)"
+        );
+        assert!(
+            spawn.contains("requested.is_none()"),
+            "the detach only fills a slot the spec left unset"
+        );
     }
 
     /// The machine-id write produces a 32-hex-char id (the sd-id128
