@@ -718,23 +718,95 @@ fn proc_target(fd: &OwnedFd) -> Result<String, String> {
         .map_err(|t| format!("non-UTF8 /proc entry for the fd: {t:?}"))
 }
 
+/// The `/proc/self/fd/<n>` target that names an anonymous in-memory
+/// channel by its *type* rather than a path: `memfd:…` (older
+/// kernels) or `/memfd:…` (newer kernels, often with a
+/// ` (deleted)` suffix). A path-shaped target never matches.
+fn target_names_channel(target: &str) -> Option<FdKind> {
+    if target.starts_with("memfd:") || target.starts_with("/memfd:") {
+        Some(FdKind::Memfd)
+    } else if target.starts_with("pipe:[") {
+        Some(FdKind::Pipe)
+    } else if target.starts_with("socket:[") {
+        Some(FdKind::Socket)
+    } else {
+        None
+    }
+}
+
+/// Whether `fd`'s `/proc/self/fd` target names an anonymous
+/// in-memory channel — and, when the name says `memfd:`, whether
+/// `fstat` backs that up (quality-sweep-B #6).
+///
+/// The prefix check alone is spoofable: a *regular file* named
+/// `memfd:…` (or `/memfd:…`) at the root of a mount the proxy
+/// cannot resolve reads back through `/proc/self/fd/<n>` with
+/// exactly that name, and the old code classified it as a memfd —
+/// letting a sandboxed app direct clipboard data to a file the
+/// audit would then report as in-memory. The fix is the `st_dev`
+/// probe: every memfd lives on the kernel's anonymous
+/// `tmpfs` (its `st_dev` is the probe memfd's — all memfds share
+/// one device number), while a regular file on a real filesystem
+/// carries that filesystem's own device number. The probe memfd
+/// is created once, lazily, and kept for the process's lifetime.
+/// Pipes and sockets are unaffected: their targets are
+/// `pipe:[…]`/`socket:[…]` and carry no file semantics to spoof.
+fn is_memfd(fd: &OwnedFd, target: &str) -> bool {
+    let probe = memfd_probe_dev();
+    match (probe, rustix::fs::fstat(fd)) {
+        (Some(probe_dev), Ok(st)) => st.st_dev == probe_dev,
+        // No probe (memfd_create unavailable): fall back to the
+        // name alone, as before. An fstat failure on a named
+        // memfd is treated as "not a memfd" — fail closed.
+        (None, _) => target.starts_with("memfd:") || target.starts_with("/memfd:"),
+        (Some(_), Err(_)) => false,
+    }
+}
+
+/// The `st_dev` of a throwaway memfd, created once and kept for the
+/// process's lifetime (the relay's threads share it). `None` when
+/// `memfd_create` is unavailable (the name-only fallback applies).
+fn memfd_probe_dev() -> Option<rustix::fs::Dev> {
+    use std::sync::OnceLock;
+    static PROBE: OnceLock<Option<rustix::fs::Dev>> = OnceLock::new();
+    PROBE
+        .get_or_init(|| {
+            let fd =
+                rustix::fs::memfd_create("apse-fd-probe", rustix::fs::MemfdFlags::empty()).ok()?;
+            rustix::fs::fstat(&fd).map(|st| st.st_dev).ok()
+        })
+        .as_ref()
+        .copied()
+}
+
 /// The class of an in-memory channel `fd` refers to — an error
 /// (the message the relay fails the connection with) for anything
 /// else.
 fn fd_kind(fd: &OwnedFd) -> Result<FdKind, String> {
-    let target = proc_target(fd)?;
-    if target.starts_with("memfd:") || target.starts_with("/memfd:") {
-        Ok(FdKind::Memfd)
-    } else if target.starts_with("pipe:[") {
-        Ok(FdKind::Pipe)
-    } else if target.starts_with("socket:[") {
-        Ok(FdKind::Socket)
-    } else {
-        Err(format!(
-            "the receive fd ({target:?}) is not an in-memory channel (memfd/pipe/socket): \
-             a sandboxed app must not direct clipboard data to a file"
-        ))
+    fd_kind_named(fd, &proc_target(fd)?)
+}
+
+/// [`fd_kind`] with the `/proc` target supplied by the caller (the
+/// spoof test drives this with a synthetic `memfd:`-named target;
+/// the production path always reads it from `/proc/self/fd`).
+fn fd_kind_named(fd: &OwnedFd, target: &str) -> Result<FdKind, String> {
+    if let Some(kind) = target_names_channel(target) {
+        if kind == FdKind::Memfd && !is_memfd(fd, target) {
+            // The name says memfd but fstat says otherwise: a
+            // spoofed `memfd:…` path (quality-sweep-B #6). Treat
+            // it as the file it is and fail closed.
+            return Err(format!(
+                "the receive fd ({target:?}) claims to be a memfd but fstat says it is \
+                 not an anonymous file: a sandboxed app must not direct clipboard data \
+                 to a file"
+            ));
+        }
+        return Ok(kind);
     }
+    Err(format!(
+        "the receive fd ({target:?}) is not an in-memory channel (memfd/pipe/socket): \
+         a sandboxed app must not direct clipboard data to a file"
+    ))
 }
 
 /// Best-effort class of *any* fd (no error): `Some` of the class
@@ -743,20 +815,20 @@ fn fd_kind(fd: &OwnedFd) -> Result<FdKind, String> {
 /// a `send` event, which the (trusted) compositor handed over, not
 /// the app (Phase 9).
 pub(crate) fn fd_class(fd: &OwnedFd) -> Option<FdKind> {
-    match proc_target(fd) {
-        Ok(target) => {
-            if target.starts_with("memfd:") || target.starts_with("/memfd:") {
-                Some(FdKind::Memfd)
-            } else if target.starts_with("pipe:[") {
-                Some(FdKind::Pipe)
-            } else if target.starts_with("socket:[") {
-                Some(FdKind::Socket)
-            } else {
-                None
-            }
-        }
-        Err(_) => None,
+    fd_class_named(fd, &proc_target(fd).ok()?)
+}
+
+/// [`fd_class`] with the `/proc` target supplied by the caller (see
+/// [`fd_kind_named`]).
+fn fd_class_named(fd: &OwnedFd, target: &str) -> Option<FdKind> {
+    let kind = target_names_channel(target)?;
+    if kind == FdKind::Memfd && !is_memfd(fd, target) {
+        // A spoofed `memfd:…` path is not a memfd (sweep-B #6):
+        // it is not measurable either (the probe would report a
+        // regular file's size), so classify it as nothing.
+        return None;
     }
+    Some(kind)
 }
 
 #[cfg(test)]
@@ -1203,6 +1275,59 @@ mod tests {
         assert!(err.contains("not an in-memory channel"), "{err}");
         drop(file_fd);
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// Quality-sweep-B #6: a regular file *named* `memfd:…` must
+    /// not classify as a memfd. The `/proc/self/fd/<n>` symlink of
+    /// such a file reads back with exactly the `memfd:` prefix when
+    /// the file sits at the root of a mount the proxy cannot
+    /// resolve (the kernel prints the file's own name), so the old
+    /// prefix-only check was spoofable — a sandboxed app could
+    /// direct clipboard data to a file the audit would then report
+    /// as in-memory. The `st_dev` probe (every memfd shares the
+    /// kernel's anonymous tmpfs device; a regular file carries its
+    /// filesystem's own) catches it.
+    ///
+    /// The test drives the classification core (`fd_kind_named` /
+    /// `fd_class_named`) with the synthetic `memfd:`-shaped target
+    /// the spoof produces, on a real regular file — the same
+    /// decision the production path makes, minus the `/proc` read
+    /// (whose shape depends on mount-namespace privileges the test
+    /// process may not have). The honest negative (a path-shaped
+    /// target) is covered by `fd_kind_classifies_each_channel`.
+    #[test]
+    fn fd_kind_rejects_a_file_named_memfd() {
+        let dir = std::env::temp_dir().join(format!("apse-fdtest-spoof-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("memfd:spoofed");
+        let file = std::fs::File::create(&path).unwrap();
+        let file_fd = OwnedFd::from(file);
+
+        // The spoof's target shape: a bare `memfd:` prefix (the
+        // kernel prints the file's own name for a file at a
+        // mount's root).
+        let spoof = format!(
+            "/memfd:{} (deleted)",
+            path.file_name().unwrap().to_string_lossy()
+        );
+        assert!(spoof.starts_with("/memfd:"));
+        // ...but fstat says it is a regular file on a real fs.
+        assert!(!is_memfd(&file_fd, &spoof));
+        // `fd_kind` fails closed with the memfd-specific message.
+        let err = fd_kind_named(&file_fd, &spoof).unwrap_err();
+        assert!(err.contains("claims to be a memfd but fstat says"), "{err}");
+        // `fd_class` (the measure-only path) reports nothing.
+        assert_eq!(fd_class_named(&file_fd, &spoof), None);
+        // A genuine memfd is still a memfd (the probe passes it).
+        let real = memfd();
+        assert!(is_memfd(&real, "memfd:test (deleted)"));
+        assert_eq!(
+            fd_kind_named(&real, "memfd:test (deleted)").unwrap(),
+            FdKind::Memfd
+        );
+        drop(file_fd);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir(&dir);
     }
 
     /// One `wl_data_offer.receive` on `offer`, exactly as the relay

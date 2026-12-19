@@ -4,7 +4,7 @@
 correctness findings remain.** Fixed so far (2026-12-18/19): #2, #14,
 #15 (both halves: the `kill(-1)` sentinel + waitpid-error→0, and the
 pre-exec `/dev/null` detach clobbering the spec stdio fds), #16, #17, #18 (the thread-join half),
-#8 (re-verified: it was NOT actually fixed), #9 (both halves), #10, #11, #12, #13, #21, #22, #23, #25 (the Vulkan skip and the example-profile parse),
+#6, #8 (re-verified: it was NOT actually fixed), #9 (both halves), #10, #11, #12, #13, #21, #22, #23, #25 (the Vulkan skip and the example-profile parse),
 #26, #28, and the whole Nits section except the keyringd teardown
 sleeps. A second sweep, run the evening of
 2026-12-18 after the morning sweep (`docs/quality-sweep-2026-12.md`)
@@ -75,10 +75,20 @@ verify before fixing.
    into audit lines unescaped** (and shown raw in the broker prompt);
    spaces/newlines can forge `key=value` fields or whole records. Fix:
    escape everything outside `[!-~]` and `=`.
-6. **`src/proxy/clipboard.rs:726` (`fd_kind`) — the `/memfd:` prefix check
+6. **✔ `src/proxy/clipboard.rs:726` (`fd_kind`) — the `/memfd:` prefix check
    can be satisfied by a regular file named `memfd:…`** at the root of a
    mount the proxy cannot resolve. Fix: classify via `fstat`
    (`S_ISFIFO`/`S_ISSOCK`; memfd by `st_dev` against a startup probe memfd).
+   *(fixed: the prefix check is kept for pipes/sockets (their targets
+   carry no file semantics to spoof) but a `memfd:`-named target is
+   now backed by `fstat`: every memfd lives on the kernel's anonymous
+   tmpfs, so its `st_dev` equals a once-created probe memfd's (kept in
+   a `OnceLock`); a regular file carries its filesystem's own device
+   and is rejected — `fd_kind` fails closed with a memfd-specific
+   message, `fd_class` (the measure-only path) reports nothing. The
+   classification core split into `fd_kind_named`/`fd_class_named` so
+   the test drives it with the synthetic `memfd:`-shaped target on a
+   real regular file. Test: `fd_kind_rejects_a_file_named_memfd`.)*
 7. **Minor, unranked (sandbox reviewer):** the supervisor never calls
    nono's `notif_id_valid` after reading target memory (TOCTOU on
    pathname `AF_UNIX` mediation, which Landlock does not back for
