@@ -1,12 +1,18 @@
 # Quality sweep B — December 2026
 
-**Status: open — trivial items fixed, the security-relevant and
-correctness findings remain.** Fixed so far (2026-12-18/19): #2, #14,
+**Status: open — the security-relevant and correctness findings are
+fixed; what remains is #1 (the shim-plant escape — architectural) and
+the cleanup/test-hygiene items.** Fixed so far (2026-12-18/20): #2, #3
+(proposal C — the split `pivot_root` swap + the userns-deny seccomp
+filter, `73afba7`), #4, #5, #6, #7, #8 (re-verified: it was NOT actually
+fixed), #9 (both halves), #10, #11, #12, #13, #14,
 #15 (both halves: the `kill(-1)` sentinel + waitpid-error→0, and the
 pre-exec `/dev/null` detach clobbering the spec stdio fds), #16, #17, #18 (the thread-join half),
-#4, #5, #6, #7, #8 (re-verified: it was NOT actually fixed), #9 (both halves), #10, #11, #12, #13, #21, #22, #23, #25 (the Vulkan skip and the example-profile parse),
+#21, #22, #23, #25 (the Vulkan skip and the example-profile parse),
 #26, #28, and the whole Nits section except the keyringd teardown
-sleeps. A second sweep, run the evening of
+sleeps. **Open:** #1, #19, #20, #24 (stale line cites — re-verified,
+see the item), #25 (the arm-EOF test's coverage claim and the
+forked-helper halves), #27, and the keyringd teardown-sleep nit. A second sweep, run the evening of
 2026-12-18 after the morning sweep (`docs/quality-sweep-2026-12.md`)
 and the 6.5.9 work landed. Same shape: four parallel read-only review
 passes (`src/proxy/`+`src/wayland/`; `src/sandbox/`+`src/profile/`;
@@ -319,7 +325,13 @@ verify before fixing.
     :1500,1539,2042,2191,2879,4309,4346 and `tests/chain_sandboxed.rs:812`
     wait 700–800 ms for probe records that need ≥500 ms
     (`PROBE_STABLE`×`PROBE_TICK`), then assert exact audit order. Use
-    `wait_until` on the capture sink.
+    `wait_until` on the capture sink. *(Re-verified 2026-12-20: still
+    open, but the cites moved — the 800 ms probe-settle sleeps are now
+    `tests/proxy_integration.rs:2042` and `:2191` plus
+    `tests/chain_sandboxed.rs:812` (the 500 ms one at :1987 is a
+    negative wait — "give a wrong follow-up a chance to show up" —
+    which `wait_until` can't replace; the cited :1500/:1539/:2879/
+    :4309/:4346 sleeps are gone.)*
 25. **Tests that skip or miss their branch:** the Vulkan test still skips
     on `render`-group membership (`tests/sandbox_integration.rs:1290`;
     obsolete since `bb4cab6`, same stale claim at `src/sandbox/mod.rs:253`);
@@ -332,6 +344,20 @@ verify before fixing.
     and `policy.rs:625-650` (panics unwind into a copy of libtest; child
     never reaped). *(The Vulkan-skip and example-profile bits fixed in
     `4c1c351`/`57c9470`; the arm-EOF and forked-helper bits remain.)*
+    *(Re-verified 2026-12-20: the forked-helper bits are unchanged —
+    `userns.rs` still waits before draining; `policy.rs`'s fork test
+    (`deny_filter_blocks_ptrace_and_userns_in_a_child`) still reaps
+    nothing and unwinds panics into the copy. The arm-EOF half has
+    MOVED: `c08f1f6` rewrote the test and `630b95e` fixed the underlying
+    spin — the poke and reply sends are `DONTWAIT`+`NOSIGNAL` (no
+    `MSG_NOSIGNAL` gap), the reply read breaks on EOF (no spin), and
+    the test now drives the real entry point (`event_loop` + arm
+    listener) and asserts no-ack + <1 s. But it still misses its stated
+    branch: it drops the relay's end *before* the poke, so the poke
+    itself is rejected (`ConnectionAborted`, logged as "the holding
+    relay's release end rejected the poke") — it never exercises the
+    EOF-on-reply-read path it documents. The nit now is the test's
+    coverage claim, not the handler's spin.)*
 26. **CI and gates:** `release.yml` publishes on a tag without tests or
     clippy *(fixed in `93e6615` — CI triggers on tags and a
     release-gate job calls release.yml after the checks pass)*; nothing
@@ -350,7 +376,8 @@ verify before fixing.
     `506cd0c`.)*
 
 ## Nits (comments that contradict code) — *(fixed in `adb2bd1` and
-`1d61bb9`, except the keyringd teardown-sleep bullet)*
+`1d61bb9`, except the keyringd teardown-sleep and duplicated-doc-comment
+bullets)*
 
 - "fall through to the pidfd branch" where the code `continue`s:
   `dbus_proxy.rs` ~:334, `xwayland.rs` ~:479, `keyringd.rs:682`.
@@ -369,12 +396,17 @@ verify before fixing.
   only the `ErrorKind`.
 - `rust-toolchain.toml:10` (only `release.yml` checks the MSRV floor);
   `ci.yml:75-77` (actionlint config declares `ubuntu-26.04`).
-- `docs/repo-layout.md` lacks `tests/chain_sandboxed.rs`,
-  `scripts/diag_vulkan.sh`, `scripts/diag_gpu_ioctl.sh`.
+- ~~`docs/repo-layout.md` lacks `tests/chain_sandboxed.rs`,
+  `scripts/diag_vulkan.sh`, `scripts/diag_gpu_ioctl.sh`.~~ *(stale —
+  all three are now documented: `chain_sandboxed.rs` at
+  `docs/repo-layout.md:294`, the diag scripts at `:319`.)*
 - `protocol::read_line` has no length cap (trusted local peers; low risk)
   *(fixed in `1d61bb9` — a 64 KiB `MAX_LINE`, `InvalidData` past it.)*
 - `keyringd.rs:972-979` teardown always sleeps 2 s per child (~4 s);
   wait on the pidfd instead.
+- `tests/proxy_integration.rs:4909-4926` — the arm-EOF test's doc
+  comment is duplicated verbatim (two copies of the same `///` block,
+  introduced by `c08f1f6`).
 
 ## Suggested triage order
 

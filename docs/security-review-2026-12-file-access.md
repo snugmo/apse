@@ -1,6 +1,8 @@
 # Security review — reaching the user's files from inside the sandbox
 
-**Status: open — S12 fixed (`6bd9ca0`), the rest remain.** Started 2026-12-18 as a
+**Status: open — S12 fixed (`6bd9ca0`), S17 fixed (`73afba7`, proposal C —
+quality-sweep-B #3), S18 fixed (scoped, same commit); the rest remain.**
+Started 2026-12-18 as a
 static review (the container it ran in has no compositor, no session bus
 and a read-only cgroupfs, so `apse run` cannot start there). Continues in a
 VM with a full sway session, where every "live" item below gets probed.
