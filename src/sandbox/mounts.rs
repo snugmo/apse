@@ -96,30 +96,43 @@ pub(crate) fn instance_runtime_dir(cfg: &SandboxConfig) -> String {
 }
 
 /// The per-app state root on the **host**:
-/// `$XDG_STATE_HOME/apse/<app-id>` — the home of the app's
-/// *private* home and XDG dirs (decision #43), which the rootfs
-/// build binds over the standard locations, so the app's `$HOME` is
-/// persistent across runs and disconnected from the real home and
-/// the host desktop.
+/// `$XDG_STATE_HOME/apse/<app-id>-<instance-id>` — the home of the
+/// app's *private* home and XDG dirs (decision #43), which the
+/// rootfs build binds over the standard locations, so the app's
+/// `$HOME` is persistent across runs and disconnected from the real
+/// home and the host desktop.
 ///
-/// It is **per-app, not per-instance** (the instance's ephemera live
-/// in the per-instance runtime dir): created by S before the first
-/// fork ([prepare_app_state]) and never removed by a run.
+/// It is **per-(app, instance)** (decision #68): the same
+/// `<app>-<instance>` form the per-instance runtime dir, cgroup and
+/// hostname use (`namespaces::cgroup_name_for`), so the state tree
+/// and the runtime dir agree on the instance key. The former
+/// per-**app** tree was shared across the app's instances with no
+/// synchronization story — two instances bind-mount the same tree,
+/// both write, neither can see the other, last-writer-wins is the
+/// only semantics (the cross-instance clobber). Per-instance state
+/// is the container-consistent choice (podman gives two `run`s of one
+/// image separate writable layers) and removes the clobber; the
+/// trade is that an app's state no longer follows it across
+/// instances. Created by S before the first fork
+/// ([prepare_app_state]) and never removed by a run.
 pub(crate) fn app_state_dir(cfg: &SandboxConfig) -> Result<String> {
-    let home = std::env::var("HOME").context("HOME is required to locate the per-app state dir")?;
+    let home = std::env::var("HOME").context("HOME is required to locate the state dir")?;
     let xdg = std::env::var("XDG_STATE_HOME").unwrap_or_else(|_| format!("{home}/.local/state"));
-    Ok(format!("{xdg}/apse/{}", cfg.app_id))
+    Ok(format!(
+        "{xdg}/apse/{}",
+        namespaces::cgroup_name_for(&cfg.app_id, &cfg.instance_id)
+    ))
 }
 
-/// Create the app's private state tree (decision #43): the state
-/// root, its five content subdirs, and — for every home/XDG target
-/// that sits under the home — the matching subpath *inside the
-/// private home* (the bind targets of step 5), all mode 0700. Runs
-/// in S on the host, before any fork; idempotent (the tree is
-/// persistent app state and a run never removes it). In confined
-/// mode it also runs the one-time migration of the whole
-/// `$XDG_STATE_HOME/apse` tree to the module's own `apse_state_t`
-/// ([relabel_state_tree]).
+/// Create the app's private state tree (decision #43, per-(app,
+/// instance) since decision #68): the state root, its five content
+/// subdirs, and — for every home/XDG target that sits under the
+/// home — the matching subpath *inside the private home* (the bind
+/// targets of step 5), all mode 0700. Runs in S on the host, before
+/// any fork; idempotent (the tree is persistent app state and a run
+/// never removes it). In confined mode it also runs the one-time
+/// migration of the whole `$XDG_STATE_HOME/apse` tree to the
+/// module's own `apse_state_t` ([relabel_state_tree]).
 pub(crate) fn prepare_app_state(cfg: &SandboxConfig) -> Result<()> {
     let root = app_state_dir(cfg)?;
     let home = std::env::var("HOME").context("HOME is required for the private home")?;
@@ -210,7 +223,7 @@ pub(crate) fn relabel_to(p: &Path, want: &str) {
 pub(crate) struct XdgBind {
     pub target: String,
     /// `home`, `config`, `cache`, `data` or `state` — the subdir of
-    /// the per-app state tree that becomes this path's content.
+    /// the state tree that becomes this path's content.
     pub sub: &'static str,
     /// The target is a subpath of the home: S pre-creates it inside
     /// the private home (the bind is unconditional and lands in the
@@ -846,7 +859,7 @@ pub(crate) fn build_rootfs(cfg: &SandboxConfig, app_dir: Option<&str>) -> Result
     rebuild_run(&root, &scratch, uid, &inst_name, cfg.keyring)?;
     rebuild_tmp(&root, &cfg.profile)?;
     // 5) The app's home and XDG dirs (decision #43): the
-    //    per-app state tree bound over the standard locations.
+    //    state tree bound over the standard locations.
     bind_home_xdg(&root, &scratch, &home)?;
     // 6) The per-instance /etc files (task 8.10, extended by
     //    task 8.12's machine-id) and the profile's explicit binds —
@@ -998,7 +1011,7 @@ fn scratch_and_carry(
     let hostname = namespaces::hostname_for(&cfg.app_id, &cfg.instance_id);
     write_etc_files(host_runtime, &hostname, machine_id)
         .context("generating the per-instance /etc files")?;
-    // The per-app state tree (decision #43), carried the same way:
+    // The state tree (decision #43), carried the same way:
     // its host path sits under the real home (the default
     // `XDG_STATE_HOME` is `$HOME/.local/state`), which step 5
     // replaces with the private home — a source resolved *after*
@@ -1012,7 +1025,7 @@ fn scratch_and_carry(
         libc::MS_BIND,
         "",
     )
-    .with_context(|| format!("carrying the per-app state tree {state_root}"))?;
+    .with_context(|| format!("carrying the state tree {state_root}"))?;
     Ok(())
 }
 
@@ -2139,16 +2152,17 @@ mod tests {
             nix::unistd::getuid().as_raw().to_string(),
             "the in-ns uid must be the real uid:\n{out}"
         );
-        // The app's $HOME is its private per-app home (decision
-        // #43): the write lands in the per-app state tree on the
-        // host ($XDG_STATE_HOME/apse/<app>/home/), disconnected
+        // The app's $HOME is its private home (decision #43,
+        // per-(app, instance) since decision #68): the write lands
+        // in the state tree on the host
+        // ($XDG_STATE_HOME/apse/<app>-<inst>/home/), disconnected
         // from the real home. The probe uses $HOME from the
         // inherited environment; the state tree is computed here
-        // exactly as S computes it (same env).
+        // exactly as S computes it (same env, instance "2").
         let host = std::env::var("HOME").unwrap_or_default();
         let xdg =
             std::env::var("XDG_STATE_HOME").unwrap_or_else(|_| format!("{host}/.local/state"));
-        let private_home = format!("{xdg}/apse/app/home");
+        let private_home = format!("{xdg}/apse/app-2/home");
         let (code2, out2, err2) = run_cmd(
             &[
                 "/bin/sh",

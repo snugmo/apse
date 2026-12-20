@@ -788,19 +788,21 @@ fn landlock_denies_outside_the_grants() {
         "a write inside the private $HOME failed (decision #43):\n{}",
         run.out
     );
-    // The write must land in the per-app state tree
-    // ($XDG_STATE_HOME/apse/<app>/home/), never the real home
-    // (computed as the supervisor does — same env).
+    // The write must land in the state tree
+    // ($XDG_STATE_HOME/apse/<app>-<inst>/home/), never the real
+    // home (computed as the supervisor does — same env). The state
+    // tree is per-(app, instance) since decision #68, so the path
+    // carries the probe's instance id ("it-ll").
     let home = std::env::var("HOME").unwrap_or_default();
     let xdg = std::env::var("XDG_STATE_HOME").unwrap_or_else(|_| format!("{home}/.local/state"));
     let landed = Path::new(&xdg)
         .join("apse")
-        .join(APP)
+        .join(instance_name("it-ll"))
         .join("home")
         .join("apse-probe-home");
     assert!(
         landed.is_file(),
-        "the home write did not land in the per-app state tree: {landed:?}"
+        "the home write did not land in the state tree: {landed:?}"
     );
     assert!(
         !Path::new(&format!("{home}/apse-probe-home")).exists(),
