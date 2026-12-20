@@ -1,10 +1,11 @@
 # Security review — reaching the user's files from inside the sandbox
 
 **Status: open — S2 fixed (`20adf53`), S3 fixed (`bbd2093`), S6 fixed
-(`a91d7ed`), S12 fixed (`6bd9ca0`), S13 fixed (`bbd2093`), S16 fixed (a)
-(`56cccde`; the proper fix (b) remains), S17 fixed (`73afba7`, proposal
-C — quality-sweep-B #3), S18 fixed (scoped, same commit); S4, S5
-deferred (need more careful handling); the rest remain.**
+(`a91d7ed`), S7 fixed (`c4818e2`), S8 fixed (`40b842b`), S12 fixed
+(`6bd9ca0`), S13 fixed (`bbd2093`), S16 fixed (a) (`56cccde`; the
+proper fix (b) remains), S17 fixed (`73afba7`, proposal C —
+quality-sweep-B #3), S18 fixed (scoped, same commit); S4, S5 deferred
+(need more careful handling); the rest remain.**
 Started 2026-12-18 as a
 static review (the container it ran in has no compositor, no session bus
 and a read-only cgroupfs, so `apse run` cannot start there). Continues in a
@@ -39,7 +40,7 @@ Related: `docs/quality-sweep-2026-12-b.md` (#1 is S1 below; #2 is S12;
 | `~/.ssh` | absent | no grant | none for reads | no read on `ssh_home_t` ✔ | as above; `SSH_AUTH_SOCK` in env (S5) |
 | Another app's state | absent | no grant | none for reads | **none** — all apps share `apse_state_t` s0 (S19) | S12 removes mount + Landlock at once |
 | Host session bus / Secret Service | socket absent | no pathname-connect mediation (Landlock ≤ V6) | AF_UNIX check, racy (S15) | — | S2 (dbus-proxy pass-through), S4 + S15 chain |
-| Other apps' clipboard/screen | — | — | — | — | S6, S7, S8, S9 |
+| Other apps' clipboard/screen | — | — | — | — | S6 ✔, S7 ✔, S8 ✔ (deny-set; Xwayland's untagged connection still open — S9) |
 
 Landlock itself held up: filesystem rules use `HardRequirement` (no silent
 loss of read rules), rules sit on the new root's inodes, magic links in the
@@ -147,6 +148,18 @@ echo to the request and clear `pending` on `cancelled` and on a timeout.
 **Live:** in the relay under `deny`, `set_selection(own, serial=0)`, then
 copy in another app, then `receive` — does data arrive? Also a unit test
 feeding that event sequence (today it returns `Forward`).
+*(fixed `c4818e2`: the pending attribution is now tied to its source
+object — the gate records the id of the pending `set_selection`/
+`start_drag`'s source and clears it when *that* source is destroyed
+(`wl_data_source.destroy` /
+`zwp_primary_selection_source_v1.destroy`), so a rejected request can
+never mis-attribute the next foreign offer. A destroy of a *different*
+source keeps the pending (an app may hold several). The copy-out
+release path hands the held write's source back so the re-armed
+pending keeps the same protection. Both protocols are covered; three
+new unit tests feed the destroy sequences. The review's
+inject-`wl_data_source.send` / match-the-echo alternatives were not
+needed — the destroy event is a deterministic proof.)*
 
 ### S8 — Wayland global filtering is a single deny-list layer — traced, live
 Relay default policy is `Policy::all()` (`src/proxy/policy.rs:45-54`,
@@ -165,6 +178,25 @@ session-lock, shortcuts-inhibit, output/gamma management, drm-lease,
 security-context), then a default allow-list; make every `*offer*.receive`
 fail closed; sway `for_window [sandbox_engine="apse"] title_format
 "[apse] %title"`. **Live:** `wayland-info` inside the sandbox, both modes.
+*(fixed (deny-set part), `40b842b`: the relay gained a built-in hard
+deny-set (`HARD_DENY` in `src/proxy/policy.rs`) checked by
+`Policy::allows()` *before* the allowlist, so a denied interface is
+never shown and its bind fails even under an explicit `--allow-globals`.
+Categories covered: capture (screencopy, image-copy, dmabuf export),
+data control (`zwlr/ext_data_control_*` — the clipboard bypass),
+virtual input, input method / text input / input panel, foreign
+toplevel + workspace management, layer-shell, session-lock,
+shortcuts-inhibit, output manager/power/gamma, drm-lease
+(device/connector/request/lease), transient-seat, and
+`wp_security_context_*` (nesting guard; apse's own tagging connects
+directly to the compositor, so it is unaffected). No relay code change
+was needed — `intercept_registry` already routes every global through
+`allows()`. A unit test asserts every deny-set entry resolves in the
+interface table, so a protocol rename cannot silently drop an entry.
+The deny-set rests on apse's own list, not the compositor's — the
+review's remaining suggestions (default allow-list, fail-closed
+`*offer*.receive` beyond the two gated offers, sway title_format) are
+unimplemented follow-ups; note tag-and-park has no relay at all.)*
 
 ### S9 — Xwayland sidecar: the app speaks X11 to an unsandboxed host process with an untagged Wayland connection — traced
 `src/xwayland.rs:155` points Xwayland at the host's raw Wayland socket;

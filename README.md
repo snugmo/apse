@@ -62,7 +62,7 @@ layered:
 - **ipc namespace** — POSIX shared memory only by default (no semaphores)
 - **net namespace** — the shared host netns by default (**egress is allowed** — see [threat model](#threat-model)) or a bare loopback-only netns with network blocked (`--network=none`)
 - **Compositor policy (security context)** — privileged Wayland globals/operations for sandboxed clients (see [verify your setup](#compositor-requirements--verify-your-setup))
-- **Wayland relay (`--proxy`, optional)** — a **global allowlist** (hide non-allowlisted globals, reject their binds), the **selection receive-gate** (drop clipboard/primary-selection reads of data the app did not itself copy, optionally after a host-side consent prompt), a **copy-out** desktop notification, the **copy-out gate** (`--copy-out-gate`, hold-and-release of the app's *publication* of a selection — 6.5.9), and the **selection audit log** (see [the relay](#the-transparent-relay-wayland---proxy))
+- **Wayland relay (`--proxy`, optional)** — a **global allowlist** (hide non-allowlisted globals, reject their binds) on top of a **built-in hard deny-set** of privileged globals (S8), the **selection receive-gate** (drop clipboard/primary-selection reads of data the app did not itself copy, optionally after a host-side consent prompt), a **copy-out** desktop notification, the **copy-out gate** (`--copy-out-gate`, hold-and-release of the app's *publication* of a selection — 6.5.9), and the **selection audit log** (see [the relay](#the-transparent-relay-wayland---proxy))
 
 ## Architecture
 
@@ -290,10 +290,27 @@ for both ends. On the way *in* from the app it can apply:
 
 - **`--allow-globals=<iface,…>`** — hide every other global from the
   registry and reject a bind of any name the app was never shown
-  (`wl_display.error` `invalid_object`). Unset: pass-through, all
-  globals shown; an explicitly *empty* value (`--allow-globals=`, no
-  entries) is the opposite — an active allowlist that shows **no**
-  globals, since an active-but-empty set allows nothing.
+  (`wl_display.error` `invalid_object`). Unset: pass-through, the
+  non-denied globals shown; an explicitly *empty* value
+  (`--allow-globals=`, no entries) is the opposite — an active
+  allowlist that shows **no** globals, since an active-but-empty set
+  allows nothing.
+- **The built-in hard deny-set** (S8) — regardless of
+  `--allow-globals`, the relay never shows a privileged global:
+  screen capture (`zwlr_screencopy_*`, `ext_image_copy_capture_*`,
+  `zwlr_export_dmabuf_*`, output-image-capture sources), data
+  control (`zwlr_data_control_*`, `ext_data_control_*` — a clipboard
+  bypass past the receive-gate), virtual input, input method / text
+  input (keylogging), foreign-toplevel and workspace management (fake
+  lock screens, window steering), layer-shell, session-lock,
+  shortcuts-inhibit, output/power/gamma management (the display
+  itself), drm-lease (hardware hand-off), transient-seat, and the
+  security-context protocol (nesting guard — apse's own tagging uses a
+  direct connection to the compositor, so this does not break it). A
+  denied interface is never shown and its bind fails, even if
+  `--allow-globals` names it. This is apse's own second layer: the
+  allowlist rests on the *compositor's* privileged-globals check,
+  which fails open for any privileged protocol it adds later.
 - **`--clipboard-policy=deny`** (the **default**, S6; `allow` is the
   explicit pass-through opt-out) — the **selection receive-gate**: a
   `receive` is forwarded only if the selection behind it was put on by
@@ -835,6 +852,13 @@ acceptance checklist, and file upstream if the set is wider than you
 expected. On sway on this desktop the host shows 56 globals, the tagged
 socket 35, and `wp_security_context_manager_v1` is present on the host
 (name 34) but absent on the tagged socket.
+
+The relay has a second layer of its own (S8): a **built-in hard
+deny-set** checked before any allowlist, so the privileged globals
+above are never shown to a sandboxed client even when the compositor's
+check would have shown them, and even if `--allow-globals` names one.
+(The probe above runs tag-and-park, not the relay; the relay's view is
+the compositor's set minus the deny-set.)
 
 ## Threat model
 
