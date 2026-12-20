@@ -2,8 +2,8 @@
 
 **Status: open — S2 fixed (`20adf53`), S3 fixed (`bbd2093`), S6 fixed
 (`a91d7ed`), S7 fixed (`c4818e2`), S8 fixed (`40b842b`), S12 fixed
-(`6bd9ca0`), S13 fixed (`bbd2093`), S16 fixed (a) (`56cccde`; the
-proper fix (b) remains), S17 fixed (`73afba7`, proposal C —
+(`6bd9ca0`), S13 fixed (`bbd2093`), S16 fixed (a) (`56cccde` (a) and
+`5a3c0d5` (b)), S17 fixed (`73afba7`, proposal C —
 quality-sweep-B #3), S18 fixed (scoped, same commit); S4, S5 deferred
 (need more careful handling); the rest remain.**
 Started 2026-12-18 as a
@@ -326,7 +326,7 @@ the abstract scope (handle SysV IPC separately); private netns option.
 **Live:** `grep ' @' /proc/net/unix`; a two-thread connect-swap program;
 `xdpyinfo -display :0` under `ipc="full"`.
 
-### S16 — `apse decide` without `--prompt` resolves the *oldest* prompt — ✔ code — **fixed (a)**
+### S16 — `apse decide` without `--prompt` resolves the *oldest* prompt — ✔ code — **fixed**
 `src/broker.rs:216-228`: app A keeps a dropped read pending; the user
 presses their `decide --decision allow` keybinding meaning to paste into
 app B; A gets the approval. An approval also opens a 1500 ms window
@@ -338,8 +338,20 @@ per instance; scope the window to the approved selection and mime.
 `--prompt` — the CLI can no longer resolve the oldest prompt at all;
 the id comes from the listing. The broker core keeps its
 oldest-by-default protocol behavior (the integration tests exercise it
-directly). The proper fix (b) — one pending prompt per instance + the
-1500 ms window scoped to the approved selection/mime — remains open.)*
+directly).*
+
+*(Fixed (b), `5a3c0d5`: the broker keeps **at most one pending prompt per
+(app, instance)** — `BrokerCore::add_prompt` replaces a same-instance
+pending prompt (the stale one is woken with a deny and leaves the
+queue; its id becomes an `unknown-prompt` like any resolved one), so
+the listing never shows two prompts from one instance and a stale
+notification can never approve the wrong read. And the relay's 1500 ms
+intent window is **scoped** (`ClipboardGate::unlock` takes the
+selection, the approved mime, and the offer id; `window_covers` checks
+all three before a foreign read goes through): an approval covers that
+read and its re-reads only — a different selection, mime, or a new
+copy elsewhere on the desktop is a new prompt. The app's own write
+closes the window (the paste is done). New unit tests on both sides.)*
 
 ### S17 — Root swap via `chroot`: revised assessment — ✔ FIXED
 Quality sweep B #3 assumed a nested userns gives `CAP_SYS_CHROOT` and a
