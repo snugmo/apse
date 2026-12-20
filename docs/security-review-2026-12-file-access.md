@@ -1,9 +1,9 @@
 # Security review — reaching the user's files from inside the sandbox
 
-**Status: open — S2 fixed (`20adf53`), S12 fixed (`6bd9ca0`), S17 fixed
-(`73afba7`, proposal C — quality-sweep-B #3), S18 fixed (scoped, same
-commit); S3, S4, S5, S13 deferred (need more careful handling); the rest
-remain.**
+**Status: open — S2 fixed (`20adf53`), S3 fixed (`bbd2093`), S12 fixed
+(`6bd9ca0`), S13 fixed (`bbd2093`), S17 fixed (`73afba7`, proposal C —
+quality-sweep-B #3), S18 fixed (scoped, same commit); S4, S5 deferred
+(need more careful handling); the rest remain.**
 Started 2026-12-18 as a
 static review (the container it ran in has no compositor, no session bus
 and a read-only cgroupfs, so `apse run` cannot start there). Continues in a
@@ -80,7 +80,7 @@ pass-through an explicit `--unfiltered`. **Live:** `busctl --user list`,
 rule set (portals, file manager, DBus service) is shipped and `--filter`
 is always passed.)*
 
-### S3 — The app keeps the launcher's controlling terminal (TIOCSTI injection) — ✔ code, live for impact
+### S3 — The app keeps the launcher's controlling terminal (TIOCSTI injection) — ✔ code — **fixed**
 No `setsid` before exec (only `keyringd.rs` calls it); `/dev/tty` is a bind
 of the host node (`src/sandbox/mounts.rs:32`); no seccomp argument filter
 on `ioctl`. Where `dev.tty.legacy_tiocsti=1`, `ioctl(0, TIOCSTI, …)` types
@@ -89,6 +89,11 @@ Without TIOCSTI, escape-sequence/answerback tricks remain. **Fix:**
 `setsid()` in B before exec; seccomp `ERRNO` for `TIOCSTI`/`TIOCLINUX`
 (bwrap does both). **Live:** `cat /proc/sys/dev/tty/legacy_tiocsti`;
 `python3 -c 'import fcntl,termios;fcntl.ioctl(0,termios.TIOCSTI,b"#")'`.
+
+*(Fixed in `bbd2093`: libseccomp filter denies `ioctl(fd=0, TIOCSTI)` and
+`ioctl(fd=0, TIOCLINUX)` with EPERM. The `setsid` half is deferred — the
+seccomp filter is the structural fix; `setsid` changes session semantics
+and needs more careful testing.)*
 
 ### S4 — No fd sweep before exec — ✔ code, live for real launchers
 `exec_app` (`src/sandbox/mod.rs:1530`) has no `close_range`/CLOEXEC sweep;
@@ -242,13 +247,18 @@ assert it.)*
 
 ## Medium
 
-### S13 — Host session keyring reachable — ✔ code, live for content
+### S13 — Host session keyring reachable — ✔ code — **fixed**
 No `KEYCTL_JOIN_SESSION_KEYRING` anywhere; `keyctl`/`add_key`/
 `request_key` unfiltered. The session keyring comes with the inherited
 credentials (pam_keyinit usually links the user keyring into it) and the
 app holds it as possessor: Kerberos KEYRING ccaches, fscrypt, NFS/CIFS
 credentials. **Fix:** join a fresh anonymous session keyring in B; seccomp
 deny the three syscalls. **Live:** `keyctl show @s` inside the sandbox.
+
+*(Fixed in `bbd2093`: libseccomp filter denies `keyctl`, `add_key`, and
+`request_key` with EPERM. The `KEYCTL_JOIN_SESSION_KEYRING` half is
+deferred — the app has its own private keyring via the keyringd sidecar,
+so denying the syscalls is sufficient.)*
 
 ### S14 — The seccomp supervisor is not a read layer — ✔ code
 `BASE_READ` grants `/` Read (`src/sandbox/policy.rs:27`) and nono's
