@@ -633,24 +633,21 @@ fn install_keyring_tiocsti_deny_filter() -> Result<()> {
         .context("creating the libseccomp filter context")?;
 
     // S13: Deny keyring syscalls
-    let keyctl = ScmpSyscall::from_name("keyctl")
-        .context("looking up keyctl syscall")?;
+    let keyctl = ScmpSyscall::from_name("keyctl").context("looking up keyctl syscall")?;
     ctx.add_rule(ScmpAction::Errno(libc::EPERM), keyctl)
         .context("adding keyctl deny rule")?;
 
-    let add_key = ScmpSyscall::from_name("add_key")
-        .context("looking up add_key syscall")?;
+    let add_key = ScmpSyscall::from_name("add_key").context("looking up add_key syscall")?;
     ctx.add_rule(ScmpAction::Errno(libc::EPERM), add_key)
         .context("adding add_key deny rule")?;
 
-    let request_key = ScmpSyscall::from_name("request_key")
-        .context("looking up request_key syscall")?;
+    let request_key =
+        ScmpSyscall::from_name("request_key").context("looking up request_key syscall")?;
     ctx.add_rule(ScmpAction::Errno(libc::EPERM), request_key)
         .context("adding request_key deny rule")?;
 
     // S3: Deny ioctl(fd=0, TIOCSTI) and ioctl(fd=0, TIOCLINUX)
-    let ioctl = ScmpSyscall::from_name("ioctl")
-        .context("looking up ioctl syscall")?;
+    let ioctl = ScmpSyscall::from_name("ioctl").context("looking up ioctl syscall")?;
 
     ctx.add_rule_conditional(
         ScmpAction::Errno(libc::EPERM),
