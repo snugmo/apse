@@ -28,11 +28,14 @@
 //! inspect the fd they are handed, so without the check an app
 //! could steer selection data into a path in its own mount space.
 //!
-//! ## The consent window (Phase 4)
+//! ## The consent window (Phase 4, scoped by S16b)
 //!
-//! [`ClipboardGate::unlock`] opens the gate for foreign reads of
-//! *either* protocol until an instant: the broker's 1500 ms "intent
-//! window" covers an approved paste's burst of follow-on reads.
+//! [`ClipboardGate::unlock`] opens the gate for foreign reads until
+//! an instant: the broker's 1500 ms "intent window" covers the
+//! approved paste. Since S16b the window is *scoped* — one
+//! selection, one mime, one offer object — so an approval covers
+//! that read and nothing else: a different mime or a new copy
+//! elsewhere on the desktop is a new prompt.
 //!
 //! The *why* — why the temporal proof is sound under the threat
 //! model, and the copy-out exposure the drops close — lives in
@@ -209,9 +212,17 @@ pub struct ClipboardGate {
     /// unique per connection, so one set serves both protocols).
     own_offers: HashSet<u32>,
     /// Phase 4 hook: while set and in the future, even foreign reads
-    /// (either protocol) are allowed (the user's approved intent
-    /// window).
+    /// are allowed (the user's approved intent window, S16b: scoped
+    /// to one selection, one mime, and the exact offer it was
+    /// approved for).
     unlocked_until: Option<Instant>,
+    /// The scope of the open intent window (S16b): the selection,
+    /// the approved mime, and the offer the approval was for. All
+    /// three must match for a foreign read to go through without
+    /// another prompt — the approval covers *that paste*, not the
+    /// desktop's clipboard in general. `None` when no window is
+    /// open.
+    unlock_scope: Option<(String, String, u32)>,
     /// The rate-limit window for the Phase 6 copy-out notification
     /// ([`Self::note_copy_out`]): at most one notification per
     /// selection in this window.
@@ -280,6 +291,7 @@ impl ClipboardGate {
             primary_selection: None,
             own_offers: HashSet::new(),
             unlocked_until: None,
+            unlock_scope: None,
             copy_out_interval: Self::COPY_OUT_NOTIFY_INTERVAL,
             copy_out_clipboard: None,
             copy_out_primary: None,
@@ -316,10 +328,47 @@ impl ClipboardGate {
         self.drag_source
     }
 
-    /// The Phase 4 hook: allow all reads — including foreign ones —
-    /// until `until` (the user's approved intent window).
-    pub fn unlock(&mut self, until: Instant) {
+    /// The Phase 4 hook (scoped by S16b): allow foreign reads until
+    /// `until`, but only for the one read the user approved — the
+    /// selection it was for (`"clipboard"`/`"primary"`), the approved
+    /// mime, and the offer object it was approved for. The window
+    /// covers the approved read itself and nothing else: a follow-on
+    /// read of the same offer (the paste's re-read) still matches
+    /// because the offer object id is stable for the life of the
+    /// offer, but a different selection, a different mime, or a
+    /// different offer (a new copy elsewhere on the desktop) does
+    /// not — each is its own prompt.
+    pub fn unlock(&mut self, until: Instant, selection: &str, mime: &str, offer_id: u32) {
         self.unlocked_until = Some(until);
+        self.unlock_scope = Some((selection.to_string(), mime.to_string(), offer_id));
+    }
+
+    /// Whether a receive of `offer_id` requesting `mime` from the
+    /// given selection may go through on the open intent window
+    /// alone (S16b). An expired or scopeless window never matches.
+    fn window_covers(&self, offer_id: u32, mime: &str, primary: bool) -> bool {
+        let Some(until) = self.unlocked_until else {
+            return false;
+        };
+        if Instant::now() >= until {
+            return false;
+        }
+        match &self.unlock_scope {
+            Some((sel, m, oid)) => {
+                let want = if primary { "primary" } else { "clipboard" };
+                sel == want && m == mime && *oid == offer_id
+            }
+            None => false,
+        }
+    }
+
+    /// Close an open intent window (S16b): the app wrote to the
+    /// selection the window covered, so the approved paste is done —
+    /// a later read of the same offer is not covered by an approval
+    /// given before the write. No-op when no window is open.
+    pub(crate) fn close_window(&mut self) {
+        self.unlocked_until = None;
+        self.unlock_scope = None;
     }
 
     /// Cancel the pending `set_selection` attribution (Phase 6.5.9):
@@ -640,9 +689,13 @@ impl ClipboardGate {
                 origin,
             }),
             ClipboardPolicy::Deny => {
-                let consented = self
-                    .unlocked_until
-                    .is_some_and(|until| Instant::now() < until);
+                // S16b: the intent window covers only the approved
+                // read — its selection, its mime, its offer.
+                let consented = self.window_covers(
+                    msg.sender_id,
+                    super::first_str_arg(msg).as_deref().unwrap_or(""),
+                    primary,
+                );
                 if consented || self.own_offers.contains(&msg.sender_id) {
                     Ok(ReceiveDecision {
                         action: ForwardAction::Forward,
@@ -1528,15 +1581,94 @@ mod tests {
         own_source_then_foreign_selection(&mut g);
 
         // In the past: no effect.
-        g.unlock(Instant::now() - std::time::Duration::from_secs(1));
+        g.unlock(
+            Instant::now() - std::time::Duration::from_secs(1),
+            "clipboard",
+            "text/plain",
+            OFFER_FOREIGN,
+        );
         assert_eq!(receive(&mut g, OFFER_FOREIGN).unwrap(), ForwardAction::Drop);
 
-        // In the future: the foreign read is allowed.
-        g.unlock(Instant::now() + std::time::Duration::from_secs(5));
+        // In the future, scoped to the approved read: the foreign
+        // read on that offer is allowed.
+        g.unlock(
+            Instant::now() + std::time::Duration::from_secs(5),
+            "clipboard",
+            "text/plain",
+            OFFER_FOREIGN,
+        );
         assert_eq!(
             receive(&mut g, OFFER_FOREIGN).unwrap(),
             ForwardAction::Forward
         );
+    }
+
+    #[test]
+    fn the_intent_window_is_scoped_to_the_approved_read() {
+        // S16b: the window covers one selection, one mime, one
+        // offer — a read outside the scope is dropped even while
+        // the window is open.
+        let mut g = ClipboardGate::new(ClipboardPolicy::Deny);
+        own_source_then_foreign_selection(&mut g);
+        foreign_psel(&mut g, PS_OFFER_FOREIGN);
+
+        g.unlock(
+            Instant::now() + std::time::Duration::from_secs(5),
+            "clipboard",
+            "text/plain",
+            OFFER_FOREIGN,
+        );
+
+        // The approved offer, mime and selection: forward.
+        assert_eq!(
+            receive(&mut g, OFFER_FOREIGN).unwrap(),
+            ForwardAction::Forward
+        );
+        // A different offer (a new copy elsewhere on the desktop):
+        // drop, even though the window is open.
+        let (op, d) = event("data_offer");
+        g.observe(
+            Dir::ServerToClient,
+            &WL_DATA_DEVICE_INTERFACE,
+            d,
+            &msg(DEVICE, op, vec![Argument::NewId(OFFER_OWN)]),
+        );
+        let (op, d) = event("selection");
+        g.observe(
+            Dir::ServerToClient,
+            &WL_DATA_DEVICE_INTERFACE,
+            d,
+            &msg(DEVICE, op, vec![Argument::Object(OFFER_OWN)]),
+        );
+        assert_eq!(receive(&mut g, OFFER_OWN).unwrap(), ForwardAction::Drop);
+        // The other protocol's selection: drop (the window is
+        // clipboard-scoped).
+        assert_eq!(
+            ps_receive(&mut g, PS_OFFER_FOREIGN).unwrap(),
+            ForwardAction::Drop
+        );
+    }
+
+    #[test]
+    fn a_write_closes_the_intent_window() {
+        // S16b: the app's own write ends the approved paste — a
+        // later foreign read is dropped even while the deadline is
+        // still in the future.
+        let mut g = ClipboardGate::new(ClipboardPolicy::Deny);
+        own_source_then_foreign_selection(&mut g);
+        g.unlock(
+            Instant::now() + std::time::Duration::from_secs(5),
+            "clipboard",
+            "text/plain",
+            OFFER_FOREIGN,
+        );
+        assert_eq!(
+            receive(&mut g, OFFER_FOREIGN).unwrap(),
+            ForwardAction::Forward
+        );
+
+        g.close_window();
+        assert_eq!(receive(&mut g, OFFER_FOREIGN).unwrap(), ForwardAction::Drop);
     }
 
     #[test]
@@ -2063,22 +2195,26 @@ mod tests {
     }
 
     #[test]
-    fn primary_unlock_opens_foreign_reads_too() {
-        // The consent window (Phase 4) is selection-wide: one allow
-        // covers both protocols' foreign reads.
+    fn the_window_is_per_selection_not_per_desktop() {
+        // S16b: the window is scoped to one selection — an allow on
+        // the clipboard does NOT cover the primary selection (and
+        // vice versa); each protocol's read needs its own approval.
         let mut g = ClipboardGate::new(ClipboardPolicy::Deny);
         own_source_then_foreign_selection(&mut g);
         foreign_psel(&mut g, PS_OFFER_FOREIGN);
 
-        g.unlock(Instant::now() + std::time::Duration::from_secs(5));
+        g.unlock(
+            Instant::now() + std::time::Duration::from_secs(5),
+            "primary",
+            "text/plain",
+            PS_OFFER_FOREIGN,
+        );
         assert_eq!(
             ps_receive(&mut g, PS_OFFER_FOREIGN).unwrap(),
             ForwardAction::Forward
         );
-        assert_eq!(
-            receive(&mut g, OFFER_FOREIGN).unwrap(),
-            ForwardAction::Forward
-        );
+        // The stable clipboard is outside the scope: dropped.
+        assert_eq!(receive(&mut g, OFFER_FOREIGN).unwrap(), ForwardAction::Drop);
     }
 
     #[test]

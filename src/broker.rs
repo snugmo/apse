@@ -18,14 +18,17 @@
 //! The run loop is event-driven: the main thread services both sockets via
 //! `poll(2)` while each proxy connection gets its own thread (a prompt
 //! waiting on the user parks that thread on a condvar), so several prompts can
-//! be pending at once and the decider can target any of them by id. On an
-//! allow, the proxy opens the gate's *intent window*
+//! be pending at once — but at most **one per instance** (S16b: a second
+//! dropped read from the same (app, instance) *replaces* that instance's
+//! pending prompt, waking it with a deny) — and the decider can target any of
+//! them by id. On an allow, the proxy opens the gate's *intent window*
 //! ([`crate::proxy::clipboard::ClipboardGate::unlock`] with the response's
-//! `window_ms`, 1500 ms default): this read and any further reads until the
-//! window closes go through without another prompt (an approved paste comes in
-//! a short burst). Every failure path — broker missing, timeout, malformed
-//! answer — fails closed on both sides and the read is dropped as if there
-//! were no broker.
+//! `window_ms`, 1500 ms default): since S16b the window is **scoped** to the
+//! approved read — its selection, its mime, its offer — so it covers that
+//! paste and nothing else; a different mime or a new copy elsewhere on the
+//! desktop is a new prompt. Every failure path — broker missing, timeout,
+//! malformed answer — fails closed on both sides and the read is dropped as
+//! if there were no broker.
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Write};
@@ -184,8 +187,34 @@ impl BrokerCore {
     /// this before announcing and waiting). `seq` is the
     /// connection's arrival sequence, stamped by the accept loop.
     /// Returns the record.
+    ///
+    /// **One prompt per instance (S16b):** a second dropped read
+    /// from the same (app, instance) *replaces* that instance's
+    /// pending prompt instead of queueing beside it. The replaced
+    /// prompt's waiting thread gets a deny (`replaced`) — its relay
+    /// already dropped that read over there — and its announcement
+    /// goes stale, but the decider's listing never shows two prompts
+    /// from one instance, so the user cannot answer the stale one and
+    /// hand its approval to the wrong read. The id sequence is
+    /// monotonic; the replaced id becomes an `unknown-prompt` like
+    /// any resolved one.
     fn add_prompt(&self, req: &ClipboardRead, timeout: Duration, seq: u32) -> Arc<PendingPrompt> {
         let mut q = self.queue.lock().unwrap();
+        // Replace a pending prompt from the same instance: deny it
+        // so its connection thread wakes and unwinds.
+        if let Some(old) = q
+            .prompts
+            .iter()
+            .find(|p| p.app == req.app && p.instance == req.instance)
+        {
+            let old = old.clone();
+            // The replaced prompt's thread wakes with a deny; the
+            // relay on the other end already dropped that read, so
+            // the reason is only a log line here.
+            *old.decision.lock().unwrap() = Some(UserDecision::Deny);
+            old.waker.notify_one();
+            q.prompts.retain(|p| p.id != old.id);
+        }
         q.next_id += 1;
         let prompt = Arc::new(PendingPrompt {
             id: q.next_id,
@@ -866,6 +895,10 @@ fn decide_interactive(
             window_ms: INTENT_WINDOW_MS,
             via: None,
         },
+        // S16b: a prompt this instance's newer read replaced is
+        // woken with a deny, indistinguishable from the user's —
+        // the replaced relay already dropped its read, so the reply
+        // is a formality either way.
         Some(UserDecision::Deny) => Decision::Deny {
             reason: "user".into(),
         },
@@ -1390,6 +1423,83 @@ mod tests {
             core.decide(Some(2), UserDecision::Allow),
             Err(REASON_UNKNOWN_PROMPT)
         );
+    }
+
+    #[test]
+    fn a_second_read_from_one_instance_replaces_its_prompt() {
+        // S16b: one pending prompt per (app, instance). The second
+        // read replaces the first; the replaced prompt is woken with
+        // a deny and leaves the queue, so the listing never shows
+        // two prompts from one instance.
+        let core = BrokerCore::new();
+        let first = core.add_prompt(
+            &arm_read("app-a", "inst-1", "clipboard", "text/plain"),
+            Duration::from_secs(30),
+            1,
+        );
+        let first_id = first.id;
+
+        let second = core.add_prompt(
+            &arm_read("app-a", "inst-1", "clipboard", "text/uri-list"),
+            Duration::from_secs(30),
+            2,
+        );
+        assert_ne!(second.id, first_id, "the id sequence is monotonic");
+
+        // The listing shows only the newer prompt.
+        let views = core.pending_view();
+        assert_eq!(views.len(), 1);
+        assert_eq!(views[0].mime, "text/uri-list");
+
+        // The replaced prompt woke with a deny (the relay on the
+        // other end already dropped its read).
+        assert_eq!(*first.decision.lock().unwrap(), Some(UserDecision::Deny));
+
+        // A decide for the replaced id is a clean unknown-prompt —
+        // the stale announcement can never resolve anything.
+        assert_eq!(
+            core.decide(Some(first_id), UserDecision::Allow),
+            Err(REASON_UNKNOWN_PROMPT)
+        );
+        // The newer prompt decides normally.
+        assert_eq!(core.decide(None, UserDecision::Allow).unwrap(), second.id);
+        assert!(core.pending_view().is_empty());
+    }
+
+    #[test]
+    fn a_read_from_another_instance_does_not_replace() {
+        // S16b: the replacement keys on (app, instance) — two
+        // instances of the same app keep both prompts (and two
+        // instances of different apps likewise).
+        let core = BrokerCore::new();
+        let a1 = core.add_prompt(
+            &arm_read("app-a", "inst-1", "clipboard", "text/plain"),
+            Duration::from_secs(30),
+            1,
+        );
+        let a2 = core.add_prompt(
+            &arm_read("app-a", "inst-2", "clipboard", "text/plain"),
+            Duration::from_secs(30),
+            2,
+        );
+        let b1 = core.add_prompt(
+            &arm_read("app-b", "inst-1", "clipboard", "text/plain"),
+            Duration::from_secs(30),
+            3,
+        );
+        assert_eq!(core.pending_view().len(), 3);
+        assert!(a1.decision.lock().unwrap().is_none());
+        assert!(a2.decision.lock().unwrap().is_none());
+        assert!(b1.decision.lock().unwrap().is_none());
+        // A second read from inst-1 of app-a replaces only that one.
+        core.add_prompt(
+            &arm_read("app-a", "inst-1", "clipboard", "text/uri-list"),
+            Duration::from_secs(30),
+            4,
+        );
+        assert_eq!(core.pending_view().len(), 3);
+        assert_eq!(*a1.decision.lock().unwrap(), Some(UserDecision::Deny));
+        assert!(a2.decision.lock().unwrap().is_none());
     }
 
     #[test]

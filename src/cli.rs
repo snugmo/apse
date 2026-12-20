@@ -404,8 +404,9 @@ pub(crate) struct WaylandArgs {
     /// (Proxy mode only) path of the prompt broker's socket: when the
     /// clipboard gate drops a foreign read, the proxy asks the broker
     /// (which prompts the user on the host); an approved read opens
-    /// the gate's intent window (1500 ms) and goes through. When the
-    /// broker is missing or times out, the read is dropped anyway.
+    /// the gate's intent window (1500 ms, scoped to the approved read
+    /// — S16b) and goes through. When the broker is missing or times
+    /// out, the read is dropped anyway.
     /// Defaults to `$XDG_RUNTIME_DIR/apse-broker` (the socket the
     /// `apse broker` unit binds and `apse arm --in` defaults to), so
     /// a relay prompts by default; pass an explicit path to override

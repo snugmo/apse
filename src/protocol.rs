@@ -112,6 +112,12 @@ pub const REASON_NO_PENDING: &str = "no-pending-prompt";
 pub const REASON_UNKNOWN_PROMPT: &str = "unknown-prompt";
 /// The line was not a valid decider request.
 pub const REASON_PROTOCOL: &str = "protocol";
+/// A pending prompt from the same (app, instance) was registered:
+/// the older prompt is denied with this reason (S16b — one prompt
+/// per instance, so the decider's listing never shows two prompts
+/// from one instance and a stale answer can never approve the wrong
+/// read).
+pub const REASON_PROMPT_REPLACED: &str = "replaced";
 
 /// A request from the proxy: the app behind it is trying to read a
 /// selection it did not create, and the proxy's gate dropped the read.

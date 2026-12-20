@@ -319,7 +319,9 @@ for both ends. On the way *in* from the app it can apply:
   primary selection). A foreign read is dropped (the app's fd stays
   empty — it sees an empty clipboard) or, with
   `--broker-socket=…`, *asked about* by the broker and forwarded if the
-  user approves (opening a 1500 ms intent window); every failure path
+  user approves (opening a 1500 ms intent window **scoped to the
+  approved read** — its selection, mime, and offer; a different mime or
+  a new copy elsewhere is a new prompt, S16b); every failure path
   (broker down, timeout) is a drop. `--broker-socket` also **defaults**
   to `$XDG_RUNTIME_DIR/apse-broker` in proxy mode (the socket the
   `apse broker` unit binds and `apse arm --in` defaults to), so a
@@ -397,7 +399,11 @@ one socket (`$XDG_RUNTIME_DIR/apse-broker`):
   foreign read and is asking for consent. The broker announces it with a
   desktop notification (carrying the prompt id and a ready-made reply
   command) and waits — default 30 s (`--broker-timeout-millis`); a
-  timeout is a deny. Several prompts can be pending at once.
+  timeout is a deny. Several prompts can be pending at once — but at
+  most **one per instance**: a second dropped read from the same
+  (app, instance) replaces that instance's pending prompt (the stale
+  one is denied and leaves the listing), so a stale notification can
+  never approve the wrong read (S16b).
 - **`clipboard-write`** — one-way: the relay fired it because the app
   wrote to a selection; the broker runs `notify-send` and closes with no
   reply. Fire-and-forget; a lost notification never affects the write.

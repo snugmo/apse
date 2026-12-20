@@ -1181,6 +1181,11 @@ impl<'a> RelayContext<'a> {
                         });
                     }
                     fire_copy_out_notification(ctx.clipboard, ctx.broker, selection);
+                    // S16b: the app's own write ends any open
+                    // intent window — the approved paste is done, so
+                    // a later read is not covered by an approval
+                    // given before this write.
+                    ctx.clipboard.close_window();
                     if held {
                         // The held write is not forwarded, so undo
                         // the pending attribution `observe` set:
@@ -1393,7 +1398,19 @@ impl<'a> RelayContext<'a> {
             // (fail closed).
             (ForwardAction::Drop, Some(broker)) => match broker.ask(selection, ask_mime) {
                 Ok(AskOutcome::Allow { via }) => {
-                    self.clipboard.unlock(Instant::now() + broker.window);
+                    // S16b: the intent window is scoped to the
+                    // approved read — the selection, the mime the
+                    // broker approved, and the offer object it was
+                    // approved for (the sender of this very
+                    // `receive`). The window covers this read and
+                    // its re-reads only; a different mime or a new
+                    // copy elsewhere on the desktop is a new prompt.
+                    self.clipboard.unlock(
+                        Instant::now() + broker.window,
+                        selection,
+                        ask_mime,
+                        msg.sender_id,
+                    );
                     // Phase 6.5.8: an allow from a consumed arm
                     // is audited `armed`, not `approved` (the
                     // user's gesture was the arm, not a
