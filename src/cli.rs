@@ -31,6 +31,12 @@ pub struct Cli {
 pub(crate) enum Command {
     /// Run a command inside the apse sandbox
     Run(RunArgs),
+    /// Run an interactive shell inside the instance's sandbox — a
+    /// second process beside the running app, sharing its state
+    /// tree, rootfs, and MCS pair (decision #68 route 2: the run
+    /// pipeline with a shell payload, not `setns`-into the live
+    /// process). Defaults to `$SHELL`, then `/bin/sh`
+    Shell(ShellArgs),
     /// Set up a Wayland socket with an attached security context
     /// (or, with --proxy, relay sandboxed clients through the
     /// transparent proxy)
@@ -212,6 +218,10 @@ impl Cli {
                 }
             }
             Command::Run(_) => {}
+            // `shell` reuses `run`'s flags verbatim (ShellArgs
+            // flattens RunArgs); the payload default ($SHELL) is
+            // resolved in the dispatch, not here.
+            Command::Shell(_) => {}
             Command::DbusProxy(_) => {}
             Command::Keyring(_) => {}
             Command::Xwayland(_) => {}
@@ -326,6 +336,116 @@ pub(crate) struct RunArgs {
     /// (everything after `--`; e.g. `apse run -- /bin/sh -c 'id'`)
     #[arg(trailing_var_arg = true, required = true)]
     pub(crate) command: Vec<OsString>,
+}
+
+/// Arguments of `apse shell` (decision #68 route 2): the `run`
+/// pipeline with a shell payload instead of the app's command — a
+/// second process beside a running app, in the *same* sandbox
+/// (namespaces, rootfs, state tree, MCS pair; task 13.5).
+///
+/// The flags mirror `RunArgs` minus the payload; the one difference
+/// is `command`: here it is **optional** and defaults to the user's
+/// shell (`$SHELL`, then `/bin/sh`), so `apse shell --app-id x` is
+/// a one-liner. If the flags ever drift apart, the `shell_*` parse
+/// tests (which assert the same defaults as the `run_*` ones) catch
+/// it.
+#[derive(Args, Debug)]
+pub(crate) struct ShellArgs {
+    /// Application ID: part of the instance hostname
+    /// (`apse-<app>-<instance>`) and of the per-instance cgroup
+    /// name (only [A-Za-z0-9._-])
+    #[arg(long, default_value = "app")]
+    pub(crate) app_id: String,
+    /// Instance ID: part of the hostname and cgroup name
+    #[arg(long, default_value = "1")]
+    pub(crate) instance_id: String,
+    /// Network mode: `shared` (default — the host netns; nono filters
+    /// it in a later phase) or `none` (a bare netns with only
+    /// loopback, brought up)
+    #[arg(
+        long,
+        value_parser = clap::builder::PossibleValuesParser::new(["shared", "none"]),
+        default_value = "shared"
+    )]
+    pub(crate) network: String,
+    /// Force GPU access (`/dev/dri` is built in the sandbox) even if
+    /// the app profile disables it
+    #[arg(long, overrides_with = "no_gpu")]
+    pub(crate) gpu: bool,
+    /// Skip the GPU even if the app profile enables it
+    #[arg(long, overrides_with = "gpu")]
+    pub(crate) no_gpu: bool,
+    /// Enable Vulkan rendering (implies `--gpu`; decision #56)
+    #[arg(long, overrides_with = "no_vulkan")]
+    pub(crate) vulkan: bool,
+    /// Skip Vulkan even if the app profile enables it
+    #[arg(long, overrides_with = "vulkan")]
+    pub(crate) no_vulkan: bool,
+    /// Create a tagged Wayland socket for the shell, like the app's
+    /// (same rules as `run --wayland`)
+    #[arg(long)]
+    pub(crate) wayland: bool,
+    /// Path of the tagged Wayland socket (same rules as `run
+    /// --listen`)
+    #[arg(long, conflicts_with = "socket_activation")]
+    pub(crate) listen: Option<path::PathBuf>,
+    /// Adopt the tagged Wayland socket from systemd socket
+    /// activation (same rules as `run --socket-activation`)
+    #[arg(long, conflicts_with = "listen")]
+    pub(crate) socket_activation: bool,
+    /// The value the tagged socket is tagged with
+    /// (`wp_security_context_v1.set_sandbox_engine`)
+    #[arg(long, default_value = "apse")]
+    pub(crate) sandbox_engine: String,
+    /// Allow in-sandbox debugging (same rules as `run --debug`)
+    #[arg(long)]
+    pub(crate) debug: bool,
+    /// How the sandbox's `/etc/machine-id` is provisioned (same
+    /// modes and default as `run --machine-id`)
+    #[arg(long, value_enum, default_value = "derived")]
+    pub(crate) machine_id: crate::sandbox::MachineIdMode,
+    /// Point the shell at the instance's private session bus (same
+    /// rules as `run --keyring`)
+    #[arg(long)]
+    pub(crate) keyring: bool,
+    /// Run this invocation outside the apse SELinux module (same
+    /// rules as `run --no-selinux`)
+    #[arg(long)]
+    pub(crate) no_selinux: bool,
+    /// The shell (and its arguments) to run inside the sandbox.
+    /// Optional: without it the shell is `$SHELL`, or `/bin/sh` when
+    /// `$SHELL` is unset (everything after `--`, like `run`'s
+    /// command)
+    #[arg(trailing_var_arg = true)]
+    pub(crate) command: Vec<OsString>,
+}
+
+impl ShellArgs {
+    /// The `run`-shaped view of these arguments, so the shared
+    /// pipeline ([`crate::run_sandbox`]) takes one argument type.
+    /// The payload is *not* carried over — the caller resolves the
+    /// shell separately ([`crate::shell_command`]).
+    pub(crate) fn to_run_args(&self) -> RunArgs {
+        RunArgs {
+            app_id: self.app_id.clone(),
+            instance_id: self.instance_id.clone(),
+            network: self.network.clone(),
+            gpu: self.gpu,
+            no_gpu: self.no_gpu,
+            vulkan: self.vulkan,
+            no_vulkan: self.no_vulkan,
+            wayland: self.wayland,
+            listen: self.listen.clone(),
+            socket_activation: self.socket_activation,
+            sandbox_engine: self.sandbox_engine.clone(),
+            debug: self.debug,
+            machine_id: self.machine_id,
+            keyring: self.keyring,
+            no_selinux: self.no_selinux,
+            // The payload belongs to `shell_command`, not here.
+            command: Vec::new(),
+        }
+    }
 }
 
 /// Arguments of `apse wayland` (the original single-mode CLI,
@@ -1237,6 +1357,133 @@ mod tests {
             // routed into the command.
             let err = Cli::try_parse_from(["apse", "run", "--no-such-flag", "/bin/sh"])
                 .expect_err("an unknown flag before the command must be rejected");
+            assert_eq!(err.kind(), ErrorKind::UnknownArgument);
+        });
+    }
+
+    // -----------------------------------------------------------------
+    // `shell` (decision #68 task 13.5): the same flags as `run` with
+    // an optional payload. The tests below assert the *same*
+    // defaults as the `run_*` ones — if the flag sets drift apart,
+    // one of these fails.
+    // -----------------------------------------------------------------
+
+    #[test]
+    fn shell_parses_with_defaults_and_no_command() {
+        without_apse_env(|| {
+            let cli = Cli::try_parse_from(["apse", "shell"]).expect("bare shell must parse");
+            cli.validate().expect("bare shell validates");
+            let Command::Shell(args) = cli.command else {
+                unreachable!();
+            };
+            // The same identity/network defaults as `run`.
+            assert_eq!(args.app_id, "app");
+            assert_eq!(args.instance_id, "1");
+            assert_eq!(args.network, "shared");
+            assert_eq!(
+                args.machine_id,
+                crate::sandbox::MachineIdMode::Derived,
+                "the machine-id mode must default to derived"
+            );
+            assert!(!args.keyring);
+            assert!(args.command.is_empty(), "no payload given");
+            // The run-shaped view agrees on every shared field.
+            let r = args.to_run_args();
+            assert_eq!(r.app_id, args.app_id);
+            assert_eq!(r.instance_id, args.instance_id);
+            assert_eq!(r.network, args.network);
+            assert_eq!(r.machine_id, args.machine_id);
+            assert_eq!(r.keyring, args.keyring);
+        });
+    }
+
+    #[test]
+    fn shell_command_after_dashes_is_the_payload() {
+        without_apse_env(|| {
+            let cli = Cli::try_parse_from(["apse", "shell", "--", "/bin/bash", "-l"])
+                .expect("shell with a payload must parse");
+            let Command::Shell(args) = cli.command else {
+                unreachable!();
+            };
+            assert_eq!(
+                args.command,
+                vec![
+                    std::ffi::OsString::from("/bin/bash"),
+                    std::ffi::OsString::from("-l"),
+                ]
+            );
+            // to_run_args must NOT carry the payload (the caller
+            // resolves it via shell_command).
+            assert!(args.to_run_args().command.is_empty());
+        });
+    }
+
+    #[test]
+    fn shell_flags_match_run_defaults() {
+        without_apse_env(|| {
+            // The flag set that `shell` mirrors must produce the same
+            // parsed values as `run` for the same input (minus the
+            // payload, which `shell` makes optional).
+            let run = Cli::try_parse_from([
+                "apse",
+                "run",
+                "--app-id",
+                "ff",
+                "--instance-id",
+                "2",
+                "--network",
+                "none",
+                "--machine-id",
+                "per-app",
+                "--keyring",
+                "--",
+                "/bin/sh",
+            ])
+            .expect("run parses");
+            let shell = Cli::try_parse_from([
+                "apse",
+                "shell",
+                "--app-id",
+                "ff",
+                "--instance-id",
+                "2",
+                "--network",
+                "none",
+                "--machine-id",
+                "per-app",
+                "--keyring",
+            ])
+            .expect("shell parses");
+            let Command::Run(r) = run.command else {
+                unreachable!();
+            };
+            let Command::Shell(s) = shell.command else {
+                unreachable!();
+            };
+            let rt = s.to_run_args();
+            assert_eq!(rt.app_id, r.app_id);
+            assert_eq!(rt.instance_id, r.instance_id);
+            assert_eq!(rt.network, r.network);
+            assert_eq!(rt.machine_id, r.machine_id);
+            assert_eq!(rt.keyring, r.keyring);
+            assert_eq!(rt.gpu, r.gpu);
+            assert_eq!(rt.no_gpu, r.no_gpu);
+            assert_eq!(rt.vulkan, r.vulkan);
+            assert_eq!(rt.no_vulkan, r.no_vulkan);
+            assert_eq!(rt.wayland, r.wayland);
+            assert_eq!(rt.listen, r.listen);
+            assert_eq!(rt.socket_activation, r.socket_activation);
+            assert_eq!(rt.sandbox_engine, r.sandbox_engine);
+            assert_eq!(rt.debug, r.debug);
+            assert_eq!(rt.no_selinux, r.no_selinux);
+        });
+    }
+
+    #[test]
+    fn shell_rejects_unknown_flags() {
+        without_apse_env(|| {
+            let err = Cli::try_parse_from(["apse", "shell", "--no-such-flag"])
+                .expect_err("an unknown flag must be rejected");
             assert_eq!(err.kind(), ErrorKind::UnknownArgument);
         });
     }

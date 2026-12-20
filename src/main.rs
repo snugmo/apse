@@ -30,8 +30,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::cli::{
-    ArmArgs, BrokerArgs, Cli, Command, DbusProxyArgs, DecideArgs, KeyringArgs, PsArgs, WaylandArgs,
-    XwaylandArgs,
+    ArmArgs, BrokerArgs, Cli, Command, DbusProxyArgs, DecideArgs, KeyringArgs, PsArgs, RunArgs,
+    ShellArgs, WaylandArgs, XwaylandArgs,
 };
 use crate::wayland::context::create_security_context;
 use crate::wayland::listener::obtain_listener;
@@ -62,86 +62,20 @@ fn main() -> Result<()> {
 
     match cli.command {
         // `run`: exec the command inside the sandbox and exit with
-        // its exit code.
+        // its exit code. The pipeline (profile → config → GPU/Vulkan
+        // → wayland → SandboxConfig → run_sandboxed) is shared with
+        // `shell` (decision #68 task 13.5): see `run_sandbox`.
         Command::Run(args) => {
-            // Task 8.6: `--no-selinux` (or the `APSE_NO_SELINUX`
-            // env var) — the one-time self re-exec to the binary's
-            // stock label, *before* anything else: the MCS
-            // narrowing inside `run_sandboxed` must not run first
-            // (an exec context can only narrow the range, and the
-            // stock context carries the user's full spawn range),
-            // and every later stage then runs in unconfined mode.
-            // A no-op in unconfined mode.
-            if args.no_selinux || no_selinux_from_env() {
-                apse::mcs::self_reexec_to_stock()?;
-            }
-            // Task 8.7: `--debug` in confined mode also requires
-            // the module's `apse_app_ptrace` boolean (SELinux has
-            // no per-invocation policy — the boolean is the global
-            // master switch, the per-sandbox gate is the seccomp
-            // filter this flag skips). Fail fast, before the
-            // sandbox is built; a no-op in unconfined mode.
-            if args.debug {
-                apse::mcs::require_ptrace_boolean()?;
-            }
-            // The app profile (TOML file, then built-in, then the
-            // ad-hoc default — a malformed file is a hard error).
-            let profile = match profile::load(&args.app_id)? {
-                Some(p) => p,
-                None => profile::Profile::adhoc(),
-            };
-            // The global config (decision #64 — the app-dir
-            // discovery tiers; a malformed file is a hard error).
-            let cfg = profile::load_config()?.unwrap_or_default();
-            let gpu = if args.gpu {
-                true
-            } else if args.no_gpu {
-                false
-            } else {
-                profile.gpu
-            };
-            // The final Vulkan decision (decision #56): the
-            // profile's value unless overridden by
-            // `--vulkan`/`--no-vulkan`. `--vulkan` implies
-            // `--gpu` — checked in `build_run_state` (the
-            // precheck lives there, with the other host-side
-            // checks).
-            let vulkan = if args.vulkan {
-                true
-            } else if args.no_vulkan {
-                false
-            } else {
-                profile.vulkan
-            };
-            // The tagged Wayland socket (Phase 5.1).
-            let wayland = if args.wayland || args.listen.is_some() || args.socket_activation {
-                Some(sandbox::WaylandSpec {
-                    listen: args.listen.map(|p| p.to_string_lossy().into_owned()),
-                    socket_activation: args.socket_activation,
-                    sandbox_engine: args.sandbox_engine,
-                })
-            } else {
-                None
-            };
-            let config = sandbox::SandboxConfig {
-                app_id: args.app_id.clone(),
-                instance_id: args.instance_id.clone(),
-                network: match args.network.as_str() {
-                    "none" => sandbox::namespaces::NetworkMode::None,
-                    _ => sandbox::namespaces::NetworkMode::Shared,
-                },
-                profile,
-                config: cfg,
-                gpu,
-                vulkan,
-                wayland,
-                debug: args.debug,
-                machine_id: args.machine_id,
-                keyring: args.keyring,
-            };
-            let code = sandbox::run_sandboxed(&args.command, &config)?;
-            info!("Sandboxed command exited with {code}");
-            std::process::exit(code);
+            let command = args.command.clone();
+            run_sandbox(&args, &command)?;
+        }
+        // `shell` (decision #68 task 13.5): the same pipeline with a
+        // shell payload — `$SHELL`, `/bin/sh`, or the command after
+        // `--` — inside the *same* (app, instance) sandbox: one state
+        // tree, one rootfs, one MCS pair beside the running app.
+        Command::Shell(args) => {
+            let command = shell_command(&args);
+            run_sandbox(&args.to_run_args(), &command)?;
         }
         Command::Wayland(args) => {
             if args.proxy {
@@ -178,6 +112,108 @@ fn no_selinux_from_env() -> bool {
 /// re-notify.
 fn sd_notify_ready() {
     let _ = sd_notify::notify(&[sd_notify::NotifyState::Ready]);
+}
+
+/// The shell `apse shell` runs (decision #68 task 13.5): the
+/// command given after `--`, or `$SHELL`, or `/bin/sh` when neither
+/// exists (the last-resort default — a missing `$SHELL` is not an
+/// error; the user asked for a shell and `/bin/sh` is one).
+fn shell_command(args: &ShellArgs) -> Vec<std::ffi::OsString> {
+    if !args.command.is_empty() {
+        return args.command.clone();
+    }
+    match std::env::var_os("SHELL") {
+        Some(s) if !s.is_empty() => vec![s],
+        _ => vec![std::ffi::OsString::from("/bin/sh")],
+    }
+}
+
+/// The sandbox pipeline shared by `run` and `shell` (decision #68
+/// task 13.5): profile → config → GPU/Vulkan resolution → the tagged
+/// Wayland socket → `SandboxConfig` → [`sandbox::run_sandboxed`],
+/// exiting with the child's code. The *only* difference between the
+/// two subcommands is the payload (the command); everything else —
+/// the flags, the pipeline, the MCS narrowing, the state tree — is
+/// the same, so `shell` lands in the same (app, instance) sandbox as
+/// the app's `run` (one state tree, one rootfs, one category pair).
+fn run_sandbox(args: &RunArgs, command: &[std::ffi::OsString]) -> Result<()> {
+    // Task 8.6: `--no-selinux` (or the `APSE_NO_SELINUX` env var) —
+    // the one-time self re-exec to the binary's stock label,
+    // *before* anything else: the MCS narrowing inside `run_sandboxed`
+    // must not run first (an exec context can only narrow the range,
+    // and the stock context carries the user's full spawn range), and
+    // every later stage then runs in unconfined mode. A no-op in
+    // unconfined mode.
+    if args.no_selinux || no_selinux_from_env() {
+        apse::mcs::self_reexec_to_stock()?;
+    }
+    // Task 8.7: `--debug` in confined mode also requires the module's
+    // `apse_app_ptrace` boolean (SELinux has no per-invocation policy
+    // — the boolean is the global master switch, the per-sandbox gate
+    // is the seccomp filter this flag skips). Fail fast, before the
+    // sandbox is built; a no-op in unconfined mode.
+    if args.debug {
+        apse::mcs::require_ptrace_boolean()?;
+    }
+    // The app profile (TOML file, then built-in, then the ad-hoc
+    // default — a malformed file is a hard error).
+    let profile = match profile::load(&args.app_id)? {
+        Some(p) => p,
+        None => profile::Profile::adhoc(),
+    };
+    // The global config (decision #64 — the app-dir discovery tiers;
+    // a malformed file is a hard error).
+    let cfg = profile::load_config()?.unwrap_or_default();
+    let gpu = if args.gpu {
+        true
+    } else if args.no_gpu {
+        false
+    } else {
+        profile.gpu
+    };
+    // The final Vulkan decision (decision #56): the profile's value
+    // unless overridden by `--vulkan`/`--no-vulkan`. `--vulkan`
+    // implies `--gpu` — checked in `build_run_state` (the precheck
+    // lives there, with the other host-side checks).
+    let vulkan = if args.vulkan {
+        true
+    } else if args.no_vulkan {
+        false
+    } else {
+        profile.vulkan
+    };
+    // The tagged Wayland socket (Phase 5.1).
+    let wayland = if args.wayland || args.listen.is_some() || args.socket_activation {
+        Some(sandbox::WaylandSpec {
+            listen: args
+                .listen
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned()),
+            socket_activation: args.socket_activation,
+            sandbox_engine: args.sandbox_engine.clone(),
+        })
+    } else {
+        None
+    };
+    let config = sandbox::SandboxConfig {
+        app_id: args.app_id.clone(),
+        instance_id: args.instance_id.clone(),
+        network: match args.network.as_str() {
+            "none" => sandbox::namespaces::NetworkMode::None,
+            _ => sandbox::namespaces::NetworkMode::Shared,
+        },
+        profile,
+        config: cfg,
+        gpu,
+        vulkan,
+        wayland,
+        debug: args.debug,
+        machine_id: args.machine_id,
+        keyring: args.keyring,
+    };
+    let code = sandbox::run_sandboxed(command, &config)?;
+    info!("Sandboxed command exited with {code}");
+    std::process::exit(code);
 }
 
 /// Resolve a `--listen`/`--tagged-socket` path: absolute paths are
@@ -969,7 +1005,7 @@ fn format_secs(ms: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{no_selinux_from_env, policy_from_cli};
+    use super::{no_selinux_from_env, policy_from_cli, shell_command};
     use crate::sandbox::userns::tests::run_in_child;
     use crate::testutil::{TmpDir, with_env};
     use apse::pdeathsig::{ensure_shim, get, set};
@@ -977,6 +1013,52 @@ mod tests {
     use nix::unistd::{ForkResult, fork};
     use std::io::Write;
     use std::os::unix::process::CommandExt;
+
+    #[test]
+    fn shell_command_defaults_to_shell_env_then_bin_sh() {
+        // A payload after `--` wins.
+        let args = crate::cli::ShellArgs {
+            app_id: "app".into(),
+            instance_id: "1".into(),
+            network: "shared".into(),
+            gpu: false,
+            no_gpu: false,
+            vulkan: false,
+            no_vulkan: false,
+            wayland: false,
+            listen: None,
+            socket_activation: false,
+            sandbox_engine: "apse".into(),
+            debug: false,
+            machine_id: crate::sandbox::MachineIdMode::Derived,
+            keyring: false,
+            no_selinux: false,
+            command: vec![std::ffi::OsString::from("/bin/zsh")],
+        };
+        assert_eq!(
+            shell_command(&args),
+            vec![std::ffi::OsString::from("/bin/zsh")]
+        );
+
+        // No payload: `$SHELL` wins.
+        let args = crate::cli::ShellArgs {
+            command: vec![],
+            ..args
+        };
+        with_env(&[("SHELL", Some("/usr/bin/fish"))], || {
+            assert_eq!(
+                shell_command(&args),
+                vec![std::ffi::OsString::from("/usr/bin/fish")]
+            );
+        });
+        // No payload and no `$SHELL`: `/bin/sh` is the fallback.
+        with_env(&[("SHELL", Some(""))], || {
+            assert_eq!(
+                shell_command(&args),
+                vec![std::ffi::OsString::from("/bin/sh")]
+            );
+        });
+    }
 
     #[test]
     fn absent_flag_is_pass_through_not_hide_all() {
