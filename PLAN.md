@@ -1248,6 +1248,20 @@ D-Bus-mediated authenticators and audio), the broker's prompt machinery
   doc-refs check is clean; a confined `run` + `shell` pair on the dev VM
   shows the pair in both processes' labels and zero AVCs.
 
+- [ ] **13.7 — INVESTIGATE (later): can `apse_app_t`'s `user_tmp_t`
+  access be removed or limited to the supervisor side?** S19's second
+  part: `apse_app_t` holds broad RW on `user_tmp_t`
+  (`selinux/apse.cil:1664-1677` — dir/file/sock_file/unix_stream_socket),
+  the type of most `$XDG_RUNTIME_DIR` and `/tmp` content, so the
+  runtime-dir contents of *other* instances are not separated by type.
+  The per-instance pair (13.2/13.4) does not change this directly. The
+  question to take up later: can the app-side `user_tmp_t` grants be
+  narrowed or moved to the supervisor (`apse_t`) only — i.e. can the
+  app reach its *own* instance's runtime dir through a dedicated
+  per-instance type (the `apse_tmp_t` pattern) or through the supervisor,
+  rather than through the broad `user_tmp_t` RW? Not investigated here;
+  recorded so the finding is not lost. (Decision #68 / Phase 13.)
+
 ### Phase 11 — Instance discoverability (proposed 2026-12-14; decision #58)
 
 > The instance-id question that came out of the 6.5.9 field-verification
