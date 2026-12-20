@@ -982,11 +982,13 @@ mod tests {
     fn absent_flag_is_pass_through_not_hide_all() {
         // Regression (found by the live-desktop e2e): an empty list is
         // "no flag", and must show every global, not hide all of them.
+        // (S8: the hard deny-set is the one deliberate exception — the
+        // security-context protocol is never shown, on purpose.)
         let p = policy_from_cli(Vec::new());
         assert!(!p.is_active());
         assert_eq!(p.allow_count(), 0);
         assert!(p.allows("wl_compositor"));
-        assert!(p.allows("wp_security_context_manager_v1"));
+        assert!(!p.allows("wp_security_context_manager_v1"));
         assert!(p.allows("anything"));
     }
 
