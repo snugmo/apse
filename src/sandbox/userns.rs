@@ -347,8 +347,31 @@ pub(crate) mod tests {
             Ok(ForkResult::Parent { child }) => {
                 unsafe { libc::close(w_out) };
                 unsafe { libc::close(w_err) };
-                // Wait first (all writes are then complete), then
-                // drain the pipes to EOF.
+                // Drain the pipes *concurrently* with the wait. The
+                // old order (wait first, then drain) deadlocked
+                // whenever the child wrote more than the pipe
+                // buffer (~64 KiB): the child blocks on the full
+                // pipe while the parent blocks in `waitpid` —
+                // neither can proceed (quality-sweep-2026-12-b.md
+                // #25). The reader thread takes the read-end fds
+                // (moved in); the main path waits, then joins.
+                let drain = std::thread::Builder::new()
+                    .name("run_in_child-drain".into())
+                    .spawn(move || {
+                        let mut out = String::new();
+                        let mut err = String::new();
+                        // SAFETY: `r_out`/`r_err` are ours at this
+                        // point (moved into this closure); the child
+                        // closed its copies before exiting, so the
+                        // reads reach EOF. The `File`s close them on
+                        // drop.
+                        let mut f_out = unsafe { std::fs::File::from_raw_fd(r_out) };
+                        let mut f_err = unsafe { std::fs::File::from_raw_fd(r_err) };
+                        let _ = f_out.read_to_string(&mut out);
+                        let _ = f_err.read_to_string(&mut err);
+                        (out, err)
+                    })
+                    .expect("spawning the drain thread");
                 let code = match waitpid(Some(child), None) {
                     Ok(WaitStatus::Exited(_, code)) => Some(code),
                     Ok(WaitStatus::Signaled(_, sig, _)) => Some(128 + sig as i32),
@@ -361,15 +384,12 @@ pub(crate) mod tests {
                         None
                     }
                 };
-                let mut out = String::new();
-                let mut err = String::new();
-                // SAFETY: `r_out`/`r_err` are ours at this point (the
-                // child closed its copies before exiting); the
-                // `File`s close them again on drop.
-                let mut f_out = unsafe { std::fs::File::from_raw_fd(r_out) };
-                let mut f_err = unsafe { std::fs::File::from_raw_fd(r_err) };
-                let _ = f_out.read_to_string(&mut out);
-                let _ = f_err.read_to_string(&mut err);
+                // The child has exited, so every write is complete
+                // and the drain threads reach EOF; the join is then
+                // just the thread hand-off.
+                let (out, err) = drain
+                    .join()
+                    .unwrap_or_else(|_| (String::new(), String::new()));
                 (code, out, err)
             }
             Err(e) => {

@@ -10,10 +10,10 @@ fixed), #9 (both halves), #10, #11, #12, #13, #14,
 pre-exec `/dev/null` detach clobbering the spec stdio fds), #16, #17, #18 (the thread-join half),
 #21, #22, #23, #25 (the Vulkan skip and the example-profile parse),
 #26, #28, #19 (the `OwnedFd` `RunState` conversion), #27 (the
-`AMDGPU_INFO` probe), and the whole Nits section including the
-keyringd teardown-sleep bullet (this round). **Open:** #1, #20,
-#24 (stale line cites — re-verified, see the item), #25 (the arm-EOF
-test's coverage claim and the forked-helper halves). A second sweep, run the evening of
+`AMDGPU_INFO` probe), #25's forked-helper halves (this round), and
+the whole Nits section including the keyringd teardown-sleep bullet.
+**Open:** #1, #20, #24 (stale line cites — re-verified, see the
+item), #25 (the arm-EOF test's coverage claim). A second sweep, run the evening of
 2026-12-18 after the morning sweep (`docs/quality-sweep-2026-12.md`)
 and the 6.5.9 work landed. Same shape: four parallel read-only review
 passes (`src/proxy/`+`src/wayland/`; `src/sandbox/`+`src/profile/`;
@@ -364,6 +364,13 @@ verify before fixing.
     relay's release end rejected the poke") — it never exercises the
     EOF-on-reply-read path it documents. The nit now is the test's
     coverage claim, not the handler's spin.)*
+    *(The forked-helper bits fixed this round: `run_in_child` now
+    drains both pipes in a thread *concurrently* with the `waitpid`
+    (the old wait-then-drain deadlocked past the ~64 KiB pipe
+    buffer); `policy.rs`'s fork test reaps its child (`waitpid` +
+    an exit-status assert) and reports setup failures through the
+    pipe instead of asserting in the child (a panic there unwound
+    into a copy of libtest). The arm-EOF half remains.)*
 26. **CI and gates:** `release.yml` publishes on a tag without tests or
     clippy *(fixed in `93e6615` — CI triggers on tags and a
     release-gate job calls release.yml after the checks pass)*; nothing

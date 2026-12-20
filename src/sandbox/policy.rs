@@ -883,7 +883,7 @@ mod tests {
         let mut r = unsafe { std::fs::File::from_raw_fd(fds[0]) };
         let mut w = unsafe { std::fs::File::from_raw_fd(fds[1]) };
         // SAFETY: fork(2); the child below only exits, never returns.
-        match unsafe { nix::unistd::fork() } {
+        let child = match unsafe { nix::unistd::fork() } {
             Ok(nix::unistd::ForkResult::Child) => {
                 // Keep only the write end, install, probe. The
                 // install needs `NO_NEW_PRIVS` (or `CAP_SYS_ADMIN`
@@ -892,13 +892,25 @@ mod tests {
                 // filter is stacked on top of that; mirror the
                 // order here.
                 drop(r);
-                assert_eq!(
-                    unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) },
-                    0,
-                    "PR_SET_NO_NEW_PRIVS: {}",
-                    std::io::Error::last_os_error()
-                );
-                install_ptrace_deny_filter().expect("installing the gate filter");
+                // Every step below *reports* through the pipe
+                // instead of asserting: a panic here would unwind
+                // into a copy of libtest (a duplicate test run that
+                // confuses the harness) — the parent's assertions
+                // are the real failure path (quality-sweep-2026-12-b
+                // .md #25).
+                let mut fail = |msg: &str| -> ! {
+                    let _ = w.write_all(msg.as_bytes());
+                    std::process::exit(126);
+                };
+                if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } != 0 {
+                    fail(&format!(
+                        "PR_SET_NO_NEW_PRIVS failed: {}",
+                        std::io::Error::last_os_error()
+                    ));
+                }
+                if let Err(e) = install_ptrace_deny_filter() {
+                    fail(&format!("installing the gate filter failed: {e:#}"));
+                }
                 // PTRACE_TRACEME (0): no target, a self request —
                 // the gate's verdict on the syscall number.
                 let res = unsafe { libc::syscall(libc::SYS_ptrace, 0i64, 0i64, 0i64, 0i64) };
@@ -918,9 +930,9 @@ mod tests {
                 ]);
                 std::process::exit(0);
             }
-            Ok(nix::unistd::ForkResult::Parent { .. }) => {}
+            Ok(nix::unistd::ForkResult::Parent { child }) => child,
             Err(e) => panic!("test setup: fork: {e}"),
-        }
+        };
         drop(w);
         let mut out = [0u8; 4];
         assert_eq!(r.read(&mut out).unwrap(), 4);
@@ -934,6 +946,15 @@ mod tests {
             out[3],
             libc::EPERM as u8,
             "…with EPERM, the nested-userns guard"
+        );
+        // Reap the child: an unreaped fork leaks a zombie for the
+        // life of the test process (quality-sweep-2026-12-b.md #25).
+        // The child has exited by the time the pipe read hit EOF,
+        // so the `waitpid` cannot block.
+        let status = nix::sys::wait::waitpid(child, None).expect("reaping the forked child");
+        assert!(
+            status == nix::sys::wait::WaitStatus::Exited(child, 0),
+            "the child must exit 0 (a setup failure would have reported via the pipe), got {status:?}"
         );
     }
 }
