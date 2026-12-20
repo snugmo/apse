@@ -1,10 +1,10 @@
 # Security review — reaching the user's files from inside the sandbox
 
-**Status: open — S2 fixed (`20adf53`), S3 fixed (`bbd2093`), S12 fixed
-(`6bd9ca0`), S13 fixed (`bbd2093`), S16 fixed (a) (`56cccde`; the proper
-fix (b) remains), S17 fixed (`73afba7`, proposal C — quality-sweep-B
-#3), S18 fixed (scoped, same commit); S4, S5 deferred (need more
-careful handling); the rest remain.**
+**Status: open — S2 fixed (`20adf53`), S3 fixed (`bbd2093`), S6 fixed
+(`a91d7ed`), S12 fixed (`6bd9ca0`), S13 fixed (`bbd2093`), S16 fixed (a)
+(`56cccde`; the proper fix (b) remains), S17 fixed (`73afba7`, proposal
+C — quality-sweep-B #3), S18 fixed (scoped, same commit); S4, S5
+deferred (need more careful handling); the rest remain.**
 Started 2026-12-18 as a
 static review (the container it ran in has no compositor, no session bus
 and a read-only cgroupfs, so `apse run` cannot start there). Continues in a
@@ -116,7 +116,7 @@ exported in a shell rc or the systemd user manager, `SSH_AUTH_SOCK`,
 `USER`, display vars, the XDG vars apse sets) plus the profile's `env`.
 **Live:** `apse run -- env` from a normal session.
 
-### S6 — Clipboard: the default gives any focused sandboxed app the clipboard — ✔ code
+### S6 — Clipboard: the default gives any focused sandboxed app the clipboard — ✔ code *(fixed `a91d7ed`)*
 `ClipboardPolicy::Allow` is the default (`src/proxy/clipboard.rs:53-60`);
 plain `run --wayland` (tagged socket, no relay) has no gate at all, and
 wlroots sends clipboard and primary selection to whichever client has
@@ -125,6 +125,13 @@ text, is readable by a sandboxed app as soon as it gets focus. The README
 threat model says the clipboard is protected "from sandboxed reads", which
 holds only for the relay with `--clipboard-policy deny`. **Fix:** make
 relay + `deny` + broker the default GUI path, or correct the threat model.
+*(fixed `a91d7ed`: the proxy's `--clipboard-policy` default is now
+`deny`, and `--broker-socket` defaults to `$XDG_RUNTIME_DIR/apse-broker`
+so a denied read is asked about by default — a missing broker only fails
+closed. The threat model now holds for the relay by default. Tag-and-park
+(`run --wayland` / plain `apse wayland`) still has no gate — there is no
+relay to filter — so the default is accepted as inert there; that mode
+remains the documented escape hatch.)*
 
 ### S7 — Clipboard `deny` gate: a rejected `set_selection` leaves `pending` set, and the next foreign offer counts as the app's own — ✔ code (apse side), live (compositor side)
 `src/proxy/clipboard.rs:388-418`: any `set_selection`/`start_drag` naming

@@ -294,15 +294,20 @@ for both ends. On the way *in* from the app it can apply:
   globals shown; an explicitly *empty* value (`--allow-globals=`, no
   entries) is the opposite — an active allowlist that shows **no**
   globals, since an active-but-empty set allows nothing.
-- **`--clipboard-policy=deny`** (default `allow`) — the **selection
-  receive-gate**: a `receive` is forwarded only if the selection behind
-  it was put on by the app itself (an own `set_selection`/`start_drag`
-  is attributed to the next echoed offer, independently for the
-  clipboard and the primary selection). A foreign read is dropped (the
-  app's fd stays empty — it sees an empty clipboard) or, with
+- **`--clipboard-policy=deny`** (the **default**, S6; `allow` is the
+  explicit pass-through opt-out) — the **selection receive-gate**: a
+  `receive` is forwarded only if the selection behind it was put on by
+  the app itself (an own `set_selection`/`start_drag` is attributed to
+  the next echoed offer, independently for the clipboard and the
+  primary selection). A foreign read is dropped (the app's fd stays
+  empty — it sees an empty clipboard) or, with
   `--broker-socket=…`, *asked about* by the broker and forwarded if the
   user approves (opening a 1500 ms intent window); every failure path
-  (broker down, timeout) is a drop. A `receive` whose fd is not an
+  (broker down, timeout) is a drop. `--broker-socket` also **defaults**
+  to `$XDG_RUNTIME_DIR/apse-broker` in proxy mode (the socket the
+  `apse broker` unit binds and `apse arm --in` defaults to), so a
+  denied read is asked about by default; a missing broker only fails
+  closed (the read stays dropped). A `receive` whose fd is not an
   in-memory channel (memfd/pipe/socket) is a **fatal protocol error** in
   both policies — compositors do not inspect the fd they are handed, so
   this check stops an app steering clipboard data into a file.
@@ -476,8 +481,9 @@ sandbox in `src/sandbox/`):
    `--socket-activation`) or `--socket-activation`; `--proxy` +
    `--tagged-socket <path>` (relay mode — the tagged socket must be
    unreachable from the app); `--allow-globals`, `--clipboard-policy
-   allow|deny`, `--copy-out-gate`, `--broker-socket
-   <path>`, `--notify-copy-out` (the relay's policies, all proxy-only).
+   allow|deny` (default `deny`), `--copy-out-gate`, `--broker-socket
+   <path>` (default `$XDG_RUNTIME_DIR/apse-broker` in proxy mode),
+   `--notify-copy-out` (the relay's policies, all proxy-only).
 3. **`broker`** — the clipboard prompt broker (host user service):
    `--listen <path>` (required unless `--socket-activation`; the
    `APSE_SOCKET_PATH` environment variable is honoured) /
@@ -728,9 +734,10 @@ apse wayland \
   --app-id rustrover --instance-id 1 --sandbox-engine apse \
   --listen "$XDG_RUNTIME_DIR/apse/rustrover-1/wayland-1" \
   --tagged-socket "$XDG_RUNTIME_DIR/apse/rustrover-1.tagged" \
-  --clipboard-policy deny \
-  --broker-socket "$XDG_RUNTIME_DIR/apse-broker" \
   --notify-copy-out
+# `--clipboard-policy deny` is the default and `--broker-socket`
+# defaults to $XDG_RUNTIME_DIR/apse-broker (run `apse broker` to
+# answer the prompts); only the copy-out notification is opt-in here.
 ```text
 
 **Copy-out gate (6.5.9).** Add `--copy-out-gate` to the relay command
@@ -835,7 +842,9 @@ socket 35, and `wp_security_context_manager_v1` is present on the host
 plus, beyond the table: the host session bus (unreachable by default —
 its socket is not in the rootfs and AF_UNIX is Landlock-restricted to
 the per-instance dir); the host desktop's clipboard and primary
-selection from sandboxed reads (the relay's **selection receive-gate**);
+selection from sandboxed reads under the relay (its **selection
+receive-gate** is on by default since S6 — `--clipboard-policy deny`
+with the broker asked by default; `--clipboard-policy allow` opts out);
 the host's `machine-id` from the sandbox (a **derived** per-instance
 id replaces it — decision #59; but the id is stable per instance, so
 it is *not* anonymity: a vendor can still correlate one instance
