@@ -59,6 +59,7 @@
 //! directly (the pending write exists only on the relay); the version
 //! check there names the *relay* as the speaker.
 
+use std::fmt::Write;
 use std::io;
 use std::time::Duration;
 
@@ -136,6 +137,25 @@ pub struct ClipboardRead {
 
 fn default_selection() -> String {
     "clipboard".into()
+}
+
+/// Sanitize an app-controlled string for **user display**: every byte
+/// outside printable ASCII (`!`..=`0x21..=0x7e`, which excludes space)
+/// becomes `%XX` (quality-sweep-2026-12-b.md #5's second target: the
+/// mime reaches the broker's prompt and the broker's log, where
+/// control characters could forge lines or hide the real content).
+/// The wire values themselves are untouched — JSON framing makes the
+/// transport itself injection-proof; this is for what a human reads.
+pub fn display_safe(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for &b in s.as_bytes() {
+        if (0x21..=0x7e).contains(&b) {
+            out.push(b as char);
+        } else {
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
 }
 
 /// A one-way notification from the proxy (Phase 6): the app behind it

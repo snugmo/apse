@@ -342,7 +342,9 @@ for both ends. On the way *in* from the app it can apply:
   `action`, `origin`, `mime`, `gate`, `fd_kind`, `payload_bytes`, under
   the `audit` log target; **sizes, never content** (the relay only
   `fstat`s the fd it already holds; a pipe/socket reports no size, a
-  dropped read records 0). Under `--copy-out-gate` a gated `set` is
+  dropped read records 0). The one app-controlled field (`mime`) is
+  percent-escaped on render, so a hostile mime cannot forge extra
+  `key=value` fields or whole records. Under `--copy-out-gate` a gated `set` is
   audited `gate=held` when the relay stores it, and again `gate=released`
   (forwarded by an `arm --out`) or `gate=expired` (the TTL, the
   source's or the device's destroy, or a clear), so the hold's whole

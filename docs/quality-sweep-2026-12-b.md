@@ -4,7 +4,7 @@
 correctness findings remain.** Fixed so far (2026-12-18/19): #2, #14,
 #15 (both halves: the `kill(-1)` sentinel + waitpid-error→0, and the
 pre-exec `/dev/null` detach clobbering the spec stdio fds), #16, #17, #18 (the thread-join half),
-#6, #8 (re-verified: it was NOT actually fixed), #9 (both halves), #10, #11, #12, #13, #21, #22, #23, #25 (the Vulkan skip and the example-profile parse),
+#5, #6, #8 (re-verified: it was NOT actually fixed), #9 (both halves), #10, #11, #12, #13, #21, #22, #23, #25 (the Vulkan skip and the example-profile parse),
 #26, #28, and the whole Nits section except the keyringd teardown
 sleeps. A second sweep, run the evening of
 2026-12-18 after the morning sweep (`docs/quality-sweep-2026-12.md`)
@@ -71,10 +71,16 @@ verify before fixing.
    `XDG_RUNTIME_DIR` and make `apse arm --out --focus` release (or `--in`
    arm) instance B. Fix: trust only an ancestor outside the target's pid
    namespace whose `/proc/<p>/exe` is this binary.
-5. **`src/proxy/audit.rs:190` — the app-controlled mime string is written
+5. **✔ `src/proxy/audit.rs:190` — the app-controlled mime string is written
    into audit lines unescaped** (and shown raw in the broker prompt);
    spaces/newlines can forge `key=value` fields or whole records. Fix:
    escape everything outside `[!-~]` and `=`.
+   *(fixed: `format_audit` percent-escapes the mime — every byte
+   outside printable ASCII and `=` becomes `%XX` — so the record stays
+   one line with exactly one field per key; the broker prompt and the
+   consent/arm log lines render the mime through a shared
+   `protocol::display_safe`. Wire values are untouched — JSON framing
+   is already injection-proof there; regression tests on both sides.)*
 6. **✔ `src/proxy/clipboard.rs:726` (`fd_kind`) — the `/memfd:` prefix check
    can be satisfied by a regular file named `memfd:…`** at the root of a
    mount the proxy cannot resolve. Fix: classify via `fstat`

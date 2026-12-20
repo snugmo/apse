@@ -52,7 +52,8 @@ things are**; behavior lives in README.md, decisions in PLAN.md.)*
     holding relay through the selection-keyed `ReleaseMap`), the
     broker client, `audit.rs` (one size-only
     `key=value` record per `set`/`read`/`clear`/`serve` under the
-    `audit` log target), and the signalfd loop
+    `audit` log target — the app-controlled `mime` percent-escaped so
+    it cannot forge fields or records, #5), and the signalfd loop
     (`signals.rs`: `run_signal_loop`/`re_exec`; SIGHUP → rebuild)
   - `broker.rs` — the broker daemon: N-D-JSON, one consent
     `clipboard-read` request/response *and* one one-way

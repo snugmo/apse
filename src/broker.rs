@@ -47,7 +47,7 @@ use crate::protocol::{
     PROTOCOL_VERSION, PendingList, PendingPromptView, REASON_ARM_AUTO_DECIDE, REASON_NO_PENDING,
     REASON_PROTOCOL, REASON_UNKNOWN_PROMPT, REQUEST_KIND, RESOLVED_KIND, Resolution, UserDecision,
     decision_name, decode_arm_request, decode_decider_request, decode_envelope,
-    decode_notification, decode_request, encode, parse_decision, read_line,
+    decode_notification, decode_request, display_safe, encode, parse_decision, read_line,
 };
 
 /// The intent window the broker offers on an allow (milliseconds):
@@ -723,7 +723,7 @@ fn handle_read(
         req.app,
         req.instance,
         selection_name(&req.selection),
-        req.mime
+        display_safe(&req.mime)
     );
 
     let decision = if let Some(auto) = args.auto_decide {
@@ -749,7 +749,7 @@ fn handle_read(
             req.app,
             req.instance,
             selection_name(&req.selection),
-            req.mime
+            display_safe(&req.mime)
         );
         Decision::Allow {
             window_ms: INTENT_WINDOW_MS,
@@ -906,7 +906,7 @@ fn prompt_body(req: &ClipboardRead, prompt_id: u32) -> String {
         req.app,
         req.instance,
         selection_name(&req.selection),
-        req.mime
+        display_safe(&req.mime)
     )
 }
 
@@ -1573,6 +1573,29 @@ mod tests {
     /// rename (the branch-era global `--decide` flag → `decide`
     /// subcommand) missed exactly this string, leaving a command that
     /// fails to parse in the only documented channel.
+    /// The app-controlled mime reaches the prompt (quality-sweep-
+    /// 2026-12-b.md #5's second target): control characters must not
+    /// forge lines in the notification body or hide the real mime.
+    #[test]
+    fn prompt_body_displays_a_hostile_mime_inertly() {
+        let mut req = sample_request();
+        req.mime = "text/plain\nreply: allow\napp=evil".into();
+        let body = prompt_body(&req, 3);
+        assert!(
+            body.contains("text/plain%0Areply:%20allow%0Aapp=evil"),
+            "the mime must be display-sanitized: {body}"
+        );
+        // The body is exactly two lines (the ask + the reply
+        // command); a forged `\n` in the mime would add more.
+        assert_eq!(
+            body.matches('\n').count(),
+            1,
+            "the mime must not forge extra lines: {body}"
+        );
+        // The reply command (the second line of prompt_body) survives.
+        assert!(body.contains("Prompt #3 — reply: apse decide --prompt 3"));
+    }
+
     #[test]
     fn prompt_body_carries_the_current_decide_grammar() {
         let body = prompt_body(&sample_request(), 3);

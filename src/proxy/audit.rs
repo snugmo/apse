@@ -49,6 +49,10 @@
 //! The *why* — the audit as the durable half of the copy-out tripwire
 //! — lives in `README.md` (The transparent relay, Threat model) and
 //! `PLAN.md` (6.5.5).
+//!
+//! The one app-controlled field (`mime`) is percent-escaped on render
+//! (quality-sweep-2026-12-b.md #5): an unescaped mime could carry
+//! spaces/newlines and forge extra `key=value` fields or whole records.
 
 use std::fmt::Write;
 use std::sync::Arc;
@@ -174,8 +178,30 @@ pub struct AuditRecord {
     pub payload_bytes: Option<u64>,
 }
 
+/// Escape a value for the `key=value` audit line: every byte outside
+/// printable ASCII (`!`..=`0x21..=0x7e`, which excludes space) and
+/// `=` becomes `%XX` (the wire's own NUL is already excluded upstream
+/// — `wire::parse_message` validates the C string). `mime` is the one
+/// app-controlled field on the line: unescaped, spaces and newlines
+/// could forge extra `key=value` fields or whole records
+/// (quality-sweep-2026-12-b.md #5). The escapes are lossless and
+/// unambiguous to a reader; the record stays one line, one shape.
+fn escape_value(v: &str) -> String {
+    let mut out = String::with_capacity(v.len());
+    for &b in v.as_bytes() {
+        if (0x21..=0x7e).contains(&b) && b != b'=' {
+            out.push(b as char);
+        } else {
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
 /// Render one record as its `key=value` line. Pure — the same string
-/// every sink emits, and what the unit tests assert on.
+/// every sink emits, and what the unit tests assert on. The
+/// app-controlled `mime` is escaped ([`escape_value`]); the other
+/// fields are static labels, ids, or numbers and need none.
 pub fn format_audit(app: &str, instance: &str, r: &AuditRecord) -> String {
     let mut s = String::new();
     let _ = write!(
@@ -187,7 +213,7 @@ pub fn format_audit(app: &str, instance: &str, r: &AuditRecord) -> String {
         let _ = write!(s, " origin={o}");
     }
     if let Some(m) = &r.mime {
-        let _ = write!(s, " mime={m}");
+        let _ = write!(s, " mime={}", escape_value(m));
     }
     if let Some(g) = r.gate {
         let _ = write!(s, " gate={g}");
@@ -239,6 +265,38 @@ mod tests {
             format_audit("pod", "rustrover", &r),
             "app=pod instance=rustrover selection=clipboard action=set origin=own"
         );
+    }
+
+    #[test]
+    fn a_hostile_mime_cannot_forge_fields_or_records() {
+        // The mime is app-controlled (quality-sweep-2026-12-b.md #5):
+        // spaces and newlines must not forge extra key=value fields or
+        // a whole second record; everything outside printable ASCII
+        // and `=` is percent-escaped.
+        let mut r = record();
+        r.mime = Some("text/plain gate=armed\napp=evil action=armed".into());
+        let line = format_audit("rustrover", "work", &r);
+        assert!(
+            line.contains("mime=text/plain%20gate%3Darmed%0Aapp%3Devil%20action%3Darmed"),
+            "the hostile mime must be escaped: {line}"
+        );
+        // Exactly one field per key: the injected copies are escaped
+        // (`app%3D`, `action%3D`, `gate%3D`), not bare `=`.
+        assert_eq!(line.matches("app=").count(), 1, "{line}");
+        assert_eq!(line.matches(" action=").count(), 1, "{line}");
+        assert_eq!(line.matches(" gate=").count(), 1, "{line}");
+        assert!(
+            !line.contains('\n'),
+            "the record must stay one line: {line}"
+        );
+        // The escaped value survives as one token, then the real tail.
+        assert!(
+            line.contains(
+                "mime=text/plain%20gate%3Darmed%0Aapp%3Devil%20action%3Darmed gate=dropped"
+            ),
+            "{line}"
+        );
+        assert!(line.ends_with("fd_kind=memfd payload_bytes=0"), "{line}");
     }
 
     #[test]
