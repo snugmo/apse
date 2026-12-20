@@ -16,6 +16,7 @@ anyhow = "1"
 clap = { version = "4.6.10", features = ["derive", "env"] }
 env_logger = "0.11.13"
 libc = "0.2"
+libseccomp = "0.4"
 log = "0.4.35"
 nix = { version = "0.32.0", features = ["signal", "process", "fs", "user"] }
 nono = { version = "0.83.0", default-features = false }

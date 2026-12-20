@@ -7,6 +7,7 @@
 //! re-runs it after the forks — the value itself is not shared).
 
 use anyhow::{Context, Result, bail};
+use libseccomp::{ScmpAction, ScmpArgCompare, ScmpCompareOp, ScmpFilterContext, ScmpSyscall};
 use nono::capability::{AccessMode, CapabilitySet, IpcMode, SignalMode, UnixSocketMode};
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::path::Path;
@@ -314,6 +315,11 @@ compile_error!("the deny filter needs the native audit arch + the syscall number
 /// call creates a **new user namespace** (the S18/S17 nested-userns
 /// guard; see [`deny_filter`]).
 const CLONE_NEWUSER: u32 = 0x1000_0000;
+
+/// `TIOCSTI` / `TIOCLINUX` — the ioctl request codes that inject
+/// characters into the controlling terminal's input queue (S3).
+const TIOCSTI: u64 = 0x5412;
+const TIOCLINUX: u64 = 0x541C;
 // `struct seccomp_data.args[0]` sits at offset 16 (`nr` int + `arch`
 // u32 + `rip` u64 = 16 bytes before the six u64 args).
 const SECCOMP_DATA_ARGS0_OFFSET: u32 = 16;
@@ -614,6 +620,63 @@ fn install_ptrace_deny_filter() -> Result<()> {
     Ok(())
 }
 
+/// Install the keyring/TIOCSTI deny filter using libseccomp.
+///
+/// This filter denies:
+/// - S13: keyctl, add_key, request_key (the inherited session keyring)
+/// - S3: ioctl(fd=0, TIOCSTI) and ioctl(fd=0, TIOCLINUX) (TIOCSTI injection)
+///
+/// The filter is stacked on top of nono's notify filter (newest-first,
+/// so this is evaluated first).
+fn install_keyring_tiocsti_deny_filter() -> Result<()> {
+    let mut ctx = ScmpFilterContext::new(ScmpAction::Allow)
+        .context("creating the libseccomp filter context")?;
+
+    // S13: Deny keyring syscalls
+    let keyctl = ScmpSyscall::from_name("keyctl")
+        .context("looking up keyctl syscall")?;
+    ctx.add_rule(ScmpAction::Errno(libc::EPERM), keyctl)
+        .context("adding keyctl deny rule")?;
+
+    let add_key = ScmpSyscall::from_name("add_key")
+        .context("looking up add_key syscall")?;
+    ctx.add_rule(ScmpAction::Errno(libc::EPERM), add_key)
+        .context("adding add_key deny rule")?;
+
+    let request_key = ScmpSyscall::from_name("request_key")
+        .context("looking up request_key syscall")?;
+    ctx.add_rule(ScmpAction::Errno(libc::EPERM), request_key)
+        .context("adding request_key deny rule")?;
+
+    // S3: Deny ioctl(fd=0, TIOCSTI) and ioctl(fd=0, TIOCLINUX)
+    let ioctl = ScmpSyscall::from_name("ioctl")
+        .context("looking up ioctl syscall")?;
+
+    ctx.add_rule_conditional(
+        ScmpAction::Errno(libc::EPERM),
+        ioctl,
+        &[
+            ScmpArgCompare::new(0, ScmpCompareOp::Equal, 0),
+            ScmpArgCompare::new(1, ScmpCompareOp::Equal, TIOCSTI),
+        ],
+    )
+    .context("adding ioctl TIOCSTI deny rule")?;
+
+    ctx.add_rule_conditional(
+        ScmpAction::Errno(libc::EPERM),
+        ioctl,
+        &[
+            ScmpArgCompare::new(0, ScmpCompareOp::Equal, 0),
+            ScmpArgCompare::new(1, ScmpCompareOp::Equal, TIOCLINUX),
+        ],
+    )
+    .context("adding ioctl TIOCLINUX deny rule")?;
+
+    ctx.load().context("loading the libseccomp filter")?;
+
+    Ok(())
+}
+
 /// Apply the policy in this (child) process. Stages, in this
 /// order (decision #22 — the notify filter must be the *only*
 /// NEW_LISTENER filter, and it must precede the Landlock floor so
@@ -656,6 +719,10 @@ pub(crate) fn apply(caps: &CapabilitySet, block_ptrace: bool) -> Result<OwnedFd>
     if block_ptrace {
         install_ptrace_deny_filter()?;
     }
+    // S13 (keyring) + S3 (TIOCSTI): the libseccomp-based deny filter.
+    // Stacked on top of the first filter (newest-first, so this is
+    // evaluated first).
+    install_keyring_tiocsti_deny_filter()?;
     prepared.apply_raw().map_err(|e| {
         anyhow::anyhow!(
             "applying the Landlock floor failed at {:?} ({})",
@@ -691,6 +758,10 @@ pub(crate) fn apply_landlock_only(caps: &CapabilitySet, block_ptrace: bool) -> R
     if block_ptrace {
         install_ptrace_deny_filter()?;
     }
+    // S13 (keyring) + S3 (TIOCSTI): the libseccomp-based deny filter.
+    // Stacked on top of the first filter (newest-first, so this is
+    // evaluated first).
+    install_keyring_tiocsti_deny_filter()?;
     prepared.apply_raw().map_err(|e| {
         anyhow::anyhow!(
             "applying the Landlock floor failed at {:?} ({})",
