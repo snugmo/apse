@@ -10,10 +10,11 @@ fixed), #9 (both halves), #10, #11, #12, #13, #14,
 pre-exec `/dev/null` detach clobbering the spec stdio fds), #16, #17, #18 (the thread-join half),
 #21, #22, #23, #25 (the Vulkan skip and the example-profile parse),
 #26, #28, #19 (the `OwnedFd` `RunState` conversion), #27 (the
-`AMDGPU_INFO` probe), #25's forked-helper halves (this round), and
-the whole Nits section including the keyringd teardown-sleep bullet.
-**Open:** #1, #20, #24 (stale line cites — re-verified, see the
-item), #25 (the arm-EOF test's coverage claim). A second sweep, run the evening of
+`AMDGPU_INFO` probe), #24 (the fixed sleeps → condition waits),
+#25's forked-helper halves, and the whole Nits section including the
+keyringd teardown-sleep bullet (this round). **Open:** #1, #20 (the
+remaining duplicates — the test helpers are done), #25 (the arm-EOF
+test's coverage claim). A second sweep, run the evening of
 2026-12-18 after the morning sweep (`docs/quality-sweep-2026-12.md`)
 and the 6.5.9 work landed. Same shape: four parallel read-only review
 passes (`src/proxy/`+`src/wayland/`; `src/sandbox/`+`src/profile/`;
@@ -331,13 +332,20 @@ verify before fixing.
     :1500,1539,2042,2191,2879,4309,4346 and `tests/chain_sandboxed.rs:812`
     wait 700–800 ms for probe records that need ≥500 ms
     (`PROBE_STABLE`×`PROBE_TICK`), then assert exact audit order. Use
-    `wait_until` on the capture sink. *(Re-verified 2026-12-20: still
-    open, but the cites moved — the 800 ms probe-settle sleeps are now
-    `tests/proxy_integration.rs:2042` and `:2191` plus
+    `wait_until` on the capture sink. *(Re-verified 2026-12-20: the
+    cites had moved — the 800 ms probe-settle sleeps were
+    `tests/proxy_integration.rs:2042`/`:2191` +
     `tests/chain_sandboxed.rs:812` (the 500 ms one at :1987 is a
     negative wait — "give a wrong follow-up a chance to show up" —
-    which `wait_until` can't replace; the cited :1500/:1539/:2879/
-    :4309/:4346 sleeps are gone.)*
+    which `wait_until` can't replace; the old :1500/:1539/:2879/
+    :4309/:4346 cites were already gone).)*
+    *(fixed this round: the two gate-relay 800 ms sleeps became
+    `wait_for_lines` (wait for the last audit record — the actual
+    settle condition); `chain_sandboxed`'s `pump_read` settle window
+    became a memfd-size-stable wait; the source audit assertion waits
+    for its third record. The shared `wait_until`/`CaptureSink` moved
+    to `tests/common/` (the #20 test-helper duplication, done here
+    because the helpers are what the fix needs).)*
 25. **Tests that skip or miss their branch:** the Vulkan test still skips
     on `render`-group membership (`tests/sandbox_integration.rs:1290`;
     obsolete since `bb4cab6`, same stale claim at `src/sandbox/mod.rs:253`);

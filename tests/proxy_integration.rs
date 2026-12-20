@@ -13,6 +13,9 @@
 //! transparent relay, The prompt broker and the decider) and the
 //! decision log in `PLAN.md` (6.5.5, 6.5.8 / decision #53, 6.5.9).
 
+mod common;
+use common::{CaptureSink, wait_until};
+
 use std::io::{Read as _, Seek, SeekFrom, Write as _};
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::net::UnixStream;
@@ -1463,20 +1466,8 @@ fn clipboard_deny_allows_own_readback_and_drops_foreign() {
     );
 }
 
-/// The audit capture sink (Phase 9): records the rendered lines in
-/// emission order, for assertion after the session.
-struct CaptureSink {
-    lines: Arc<Mutex<Vec<String>>>,
-}
-
-impl apse::proxy::AuditSink for CaptureSink {
-    fn audit(&self, app: &str, instance: &str, record: &apse::proxy::AuditRecord) {
-        self.lines
-            .lock()
-            .unwrap()
-            .push(apse::proxy::format_audit(app, instance, record));
-    }
-}
+// `CaptureSink` comes from `tests/common` (see the `mod common;` at
+// the top of this file).
 
 /// Phase 9: the audit log of an allow-policy clipboard session. The
 /// session (copy, read-back, foreign read, clear) produces exactly
@@ -2038,8 +2029,9 @@ fn gate_release_forwards_and_echoes() {
     // The read-back payload: the compositor served it from the
     // app's source.
     assert_eq!(session.read_back_data(), OWN_DATA.as_bytes());
-    // The relay's size probes settle in two 250 ms ticks.
-    thread::sleep(Duration::from_millis(800));
+    // The relay's size probes settle in two 250 ms ticks; wait for
+    // the last record instead of sleeping past the window.
+    common::wait_for_lines(&lines, 4, 10);
     drop(session);
     wait_until(|| world.live.load(Ordering::SeqCst) == 0, 10);
 
@@ -2187,8 +2179,9 @@ fn gate_replace_keeps_latest() {
     assert!(ack.released, "the (replaced) latest hold must be released");
     assert_eq!(ack.selection.as_deref(), Some("clipboard"));
     assert_eq!(session.read_back_data(), OWN_DATA.as_bytes());
-    // The relay's size probes settle in two 250 ms ticks.
-    thread::sleep(Duration::from_millis(800));
+    // The relay's size probes settle in two 250 ms ticks; wait for
+    // the last record instead of sleeping past the window.
+    common::wait_for_lines(&lines, 5, 10);
     drop(session);
     wait_until(|| world.live.load(Ordering::SeqCst) == 0, 10);
 
@@ -5043,14 +5036,4 @@ fn arm_release_gives_up_quickly_when_the_holding_relay_dies() {
     );
 
     drop(dir);
-}
-
-fn wait_until(pred: impl Fn() -> bool, secs: u64) {
-    let deadline = Instant::now() + Duration::from_secs(secs);
-    while !pred() {
-        if Instant::now() > deadline {
-            panic!("timed out after {secs}s");
-        }
-        thread::sleep(Duration::from_millis(5));
-    }
 }

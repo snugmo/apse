@@ -28,6 +28,9 @@
 //! The protocol shapes (`ArmRelease`, `ClipboardArm`, the ack
 //! frames) are the CLI's (`main.rs`'s `run_arm`).
 
+mod common;
+use common::{CaptureSink, wait_for_lines, wait_until};
+
 use std::collections::HashMap;
 use std::io::{Read as _, Seek, SeekFrom, Write as _};
 use std::os::fd::{AsFd, OwnedFd};
@@ -54,32 +57,6 @@ use wayland_server::{
 /// The payload the source copies out (and the destination must end
 /// up with).
 const CHAIN_DATA: &[u8] = b"CHAIN-SECRET-659";
-
-fn wait_until<F: Fn() -> bool>(f: F, secs: u64) {
-    let deadline = Instant::now() + Duration::from_secs(secs);
-    while !f() {
-        assert!(Instant::now() < deadline, "condition never became true");
-        thread::sleep(Duration::from_millis(5));
-    }
-}
-
-// ------------------------------------------------------------------------
-// Audit capture
-// ------------------------------------------------------------------------
-
-#[derive(Clone)]
-struct CaptureSink {
-    lines: Arc<Mutex<Vec<String>>>,
-}
-
-impl apse::proxy::AuditSink for CaptureSink {
-    fn audit(&self, app: &str, instance: &str, record: &apse::proxy::AuditRecord) {
-        self.lines
-            .lock()
-            .unwrap()
-            .push(apse::proxy::format_audit(app, instance, record));
-    }
-}
 
 // ------------------------------------------------------------------------
 // The fake compositor (data-device subset, shared by both relays)
@@ -809,7 +786,26 @@ impl ReaderSession {
         // The settle window: the relay's size probes measure the fd
         // as it fills; a dropped read never fills it, and the window
         // is what lets the audit's `payload_bytes` settle either way.
-        thread::sleep(Duration::from_millis(800));
+        // Instead of a blind 800 ms sleep, wait for the memfd's size
+        // to stop changing (the actual settle condition — quality-
+        // sweep-2026-12-b.md #24): the success path settles in one
+        // or two probe ticks; the drop path never fills it, so the
+        // size stays 0 and the wait ends at the first stable sample.
+        let mut last_size = 0u64;
+        let settle_deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let size = rustix::fs::fstat(&self.app.read_fd)
+                .map(|st| st.st_size as u64)
+                .unwrap_or(0);
+            if size == last_size && size > 0 {
+                break; // settled (the success path)
+            }
+            if Instant::now() >= settle_deadline {
+                break; // the drop path (or a pathological writer): give up
+            }
+            last_size = size;
+            self.tick();
+        }
         let dup = rustix::io::dup(&self.app.read_fd).expect("dup the read fd");
         let mut f = std::fs::File::from(dup);
         f.seek(SeekFrom::Start(0)).expect("seek the memfd");
@@ -1136,7 +1132,11 @@ fn gate_two_sandboxed_instances_full_chain() {
     );
 
     // The audit records: held → released on the source; armed read
-    // on the destination; dropped read on the third.
+    // on the destination; dropped read on the third. The source
+    // relay's last record (the serve, with the settled payload size)
+    // lags the transfer by the probe ticks — wait for it instead of
+    // racing the assertion (quality-sweep-2026-12-b.md #24).
+    wait_for_lines(&src_lines, 3, 10);
     let src_audit = src_lines.lock().unwrap().clone();
     assert_eq!(
         src_audit,
