@@ -800,6 +800,29 @@ fn run_dbus_proxy(args: &DbusProxyArgs) -> Result<()> {
             .unwrap_or_else(|| "xdg-dbus-proxy".into()),
         ..Default::default()
     };
+    // S2: the default is filtered, not pass-through. Without
+    // `--unfiltered`, ship a default rule set (portals, file
+    // manager, etc.) and refuse anything not explicitly allowed.
+    // `--unfiltered` is the explicit escape hatch for the unsafe
+    // pass-through default.
+    if !args.unfiltered && config.rules.is_empty() {
+        // Default rule set: portals (the app needs them), the file
+        // manager (for "open with"), and the DBus service itself (so
+        // the app can enumerate names). The app's own name is added
+        // by the proxy's `--own` rules if the caller passes any.
+        config.rules.push(apse::dbus_proxy::Rule {
+            kind: "see",
+            body: "org.freedesktop.DBus".into(),
+        });
+        config.rules.push(apse::dbus_proxy::Rule {
+            kind: "talk",
+            body: "org.freedesktop.portal.*".into(),
+        });
+        config.rules.push(apse::dbus_proxy::Rule {
+            kind: "talk",
+            body: "org.freedesktop.FileManager1".into(),
+        });
+    }
     for (kind, names) in [
         ("see", &args.see),
         ("talk", &args.talk),

@@ -544,6 +544,13 @@ pub(crate) struct DbusProxyArgs {
     /// The proxy binary (default `xdg-dbus-proxy`, on `PATH`).
     #[arg(long, value_name = "BIN")]
     pub(crate) proxy_bin: Option<String>,
+    /// Disable filtering: the app talks to every host service
+    /// (the unsafe default S2 warns about). With this flag, the
+    /// proxy is a pure pass-through; without it, a default rule set
+    /// is shipped (portals, etc.) and anything not explicitly
+    /// allowed is refused.
+    #[arg(long)]
+    pub(crate) unfiltered: bool,
 }
 
 /// Arguments of `apse keyring`: the per-instance private session bus +
