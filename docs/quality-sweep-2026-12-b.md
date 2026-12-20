@@ -9,11 +9,11 @@ fixed), #9 (both halves), #10, #11, #12, #13, #14,
 #15 (both halves: the `kill(-1)` sentinel + waitpid-error→0, and the
 pre-exec `/dev/null` detach clobbering the spec stdio fds), #16, #17, #18 (the thread-join half),
 #21, #22, #23, #25 (the Vulkan skip and the example-profile parse),
-#26, #28, #19 (the `OwnedFd` `RunState` conversion, this round), and
-the whole Nits section except the keyringd teardown
-sleeps. **Open:** #1, #20, #24 (stale line cites — re-verified,
-see the item), #25 (the arm-EOF test's coverage claim and the
-forked-helper halves), #27, and the keyringd teardown-sleep nit. A second sweep, run the evening of
+#26, #28, #19 (the `OwnedFd` `RunState` conversion), #27 (the
+`AMDGPU_INFO` probe), and the whole Nits section including the
+keyringd teardown-sleep bullet (this round). **Open:** #1, #20,
+#24 (stale line cites — re-verified, see the item), #25 (the arm-EOF
+test's coverage claim and the forked-helper halves). A second sweep, run the evening of
 2026-12-18 after the morning sweep (`docs/quality-sweep-2026-12.md`)
 and the 6.5.9 work landed. Same shape: four parallel read-only review
 passes (`src/proxy/`+`src/wayland/`; `src/sandbox/`+`src/profile/`;
@@ -387,8 +387,8 @@ verify before fixing.
     `506cd0c`.)*
 
 ## Nits (comments that contradict code) — *(fixed in `adb2bd1` and
-`1d61bb9`, except the keyringd teardown-sleep and duplicated-doc-comment
-bullets)*
+`1d61bb9`, except the duplicated-doc-comment bullet; the keyringd
+teardown-sleep bullet fixed this round — see below)*
 
 - "fall through to the pidfd branch" where the code `continue`s:
   `dbus_proxy.rs` ~:334, `xwayland.rs` ~:479, `keyringd.rs:682`.
@@ -413,8 +413,10 @@ bullets)*
   `docs/repo-layout.md:294`, the diag scripts at `:319`.)*
 - `protocol::read_line` has no length cap (trusted local peers; low risk)
   *(fixed in `1d61bb9` — a 64 KiB `MAX_LINE`, `InvalidData` past it.)*
-- `keyringd.rs:972-979` teardown always sleeps 2 s per child (~4 s);
-  wait on the pidfd instead.
+- ~~`keyringd.rs:972-979` teardown always sleeps 2 s per child (~4 s);
+  wait on the pidfd instead.~~ *(fixed — `terminate_pid` now polls the
+  child's pidfd (bounded by the 2 s grace) when the caller has one;
+  the `wait_without_signals` fallback keeps the plain sleep.)*
 - `tests/proxy_integration.rs:4909-4926` — the arm-EOF test's doc
   comment is duplicated verbatim (two copies of the same `///` block,
   introduced by `c08f1f6`).

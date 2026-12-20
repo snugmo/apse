@@ -750,7 +750,9 @@ impl DaemonHost {
     /// exit, or by the sidecar's TERM).
     fn wait_without_signals(&self, bus: &mut DaemonChild, keyring: &mut DaemonChild) -> i32 {
         let code = reap(bus);
-        terminate_pid(keyring);
+        // No pidfd on this path (that is *why* we are here): the
+        // grace is a plain sleep.
+        terminate_pid(keyring, None);
         code.unwrap_or(0)
     }
 }
@@ -783,6 +785,10 @@ fn supervise_fds(
             BorrowedFd::borrow_raw(kr_pidfd),
         )
     };
+    // The teardown's pidfd waits poll the *raw* fds the caller owns
+    // (the caller's `OwnedFd`s outlive the seam and close them); no
+    // owned wrapper is made here, so nothing double-closes.
+    let (bus_pidfd_raw, kr_pidfd_raw) = (bus_pidfd.as_raw_fd(), kr_pidfd.as_raw_fd());
     loop {
         let mut polls = [
             PollFd::new(&sigfd, PollFlags::IN),
@@ -823,8 +829,8 @@ fn supervise_fds(
             };
             if action == "stop" {
                 info!("keyringd: stop signal; tearing down the bus and keyring");
-                terminate_pid(keyring);
-                terminate_pid(bus);
+                terminate_pid(keyring, Some(kr_pidfd_raw));
+                terminate_pid(bus, Some(bus_pidfd_raw));
                 return 0;
             }
         }
@@ -836,21 +842,21 @@ fn supervise_fds(
         if polls[1].revents().intersects(PollFlags::IN) {
             let code = reap(bus);
             warn!("keyringd: the private bus exited ({code:?}); tearing down");
-            terminate_pid(keyring);
+            terminate_pid(keyring, Some(kr_pidfd_raw));
             let _ = std::fs::remove_file(bus_socket);
             return code.unwrap_or(0);
         }
         if polls[2].revents().intersects(PollFlags::IN) {
             let code = reap(keyring);
             warn!("keyringd: the keyring daemon exited ({code:?}); tearing down");
-            terminate_pid(bus);
+            terminate_pid(bus, Some(bus_pidfd_raw));
             let _ = std::fs::remove_file(bus_socket);
             return code.unwrap_or(0);
         }
     }
     // Fell out of the loop: tear both down.
-    terminate_pid(keyring);
-    terminate_pid(bus);
+    terminate_pid(keyring, Some(kr_pidfd_raw));
+    terminate_pid(bus, Some(bus_pidfd_raw));
     0
 }
 
@@ -1134,20 +1140,67 @@ fn pipe() -> Result<(std::fs::File, std::fs::File)> {
     Ok((std::fs::File::from(rd), std::fs::File::from(wr)))
 }
 
-/// TERM → 2 s → KILL on a child, then reap it (the
-/// `sidecar::terminate_child` shape for the pid-based children).
+/// The TERM→grace→KILL window of [`terminate_pid`]: a healthy
+/// daemon answers the SIGTERM in well under this; the grace only
+/// bounds a child that ignores or misses the signal.
+const TERM_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// TERM → (the child's exit, or a 2 s grace) → KILL, then reap.
+///
+/// The wait is on a **pidfd** when the caller has one (the
+/// `supervise_fds` seam does): the pidfd becomes readable the
+/// moment the child dies, so a child that answers the SIGTERM
+/// promptly costs a wakeup instead of the full 2 s sleep (the
+/// quality-sweep-2026-12-b.md keyringd teardown nit — the old
+/// unconditional `sleep(2)` paid ~4 s per teardown). With no
+/// pidfd the grace is a plain sleep (the fallback path).
+///
 /// A reaped child (`pid == None`) is a no-op: there is no handle
 /// left to signal or wait for — the old `-1` sentinel made the
 /// `kill` here `kill(-1, …)`, signalling every process the caller
 /// can (quality-sweep-2026-12-b.md #15).
-fn terminate_pid(child: &mut DaemonChild) {
+fn terminate_pid(child: &mut DaemonChild, pidfd: Option<RawFd>) {
     use nix::sys::signal::Signal;
     let Some(pid) = child.pid else {
         return; // already reaped — nothing to terminate
     };
     // SAFETY: a valid pid B owns; kill(2) of our own child.
     let _ = unsafe { libc::kill(pid.as_raw(), Signal::SIGTERM as libc::c_int) };
-    std::thread::sleep(std::time::Duration::from_secs(2));
+    match pidfd {
+        Some(raw) => {
+            // Wait for the child's death (the pidfd fires on exit),
+            // bounded by the grace: a child that ignores TERM still
+            // gets the KILL below. Any poll error falls back to the
+            // grace sleep (never worse than the old behaviour).
+            // SAFETY: `raw` is a valid pidfd the caller owns and
+            // keeps open for the teardown's lifetime.
+            let fd = unsafe { BorrowedFd::borrow_raw(raw) };
+            let deadline = std::time::Instant::now() + TERM_GRACE;
+            loop {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                let ts = rustix::event::Timespec {
+                    tv_sec: remaining.as_secs() as i64,
+                    tv_nsec: remaining.as_nanos() as i64 % 1_000_000_000,
+                };
+                let mut pfds = [rustix::event::PollFd::new(
+                    &fd,
+                    rustix::event::PollFlags::IN,
+                )];
+                match rustix::event::poll(&mut pfds, Some(&ts)) {
+                    Ok(_) => break, // the child died (or the grace ran out)
+                    Err(rustix::io::Errno::INTR) => continue,
+                    Err(_) => {
+                        std::thread::sleep(TERM_GRACE);
+                        break;
+                    }
+                }
+            }
+        }
+        None => std::thread::sleep(TERM_GRACE),
+    }
     // SAFETY: as above.
     let _ = unsafe { libc::kill(pid.as_raw(), Signal::SIGKILL as libc::c_int) };
     reap(child);
@@ -1832,11 +1885,11 @@ mod tests {
             "the keyring-pidfd branch must reap the keyring"
         );
         assert!(
-            bus_branch.contains("terminate_pid(keyring)"),
+            bus_branch.contains("terminate_pid(keyring"),
             "the bus branch tears the keyring down"
         );
         assert!(
-            kr_branch.contains("terminate_pid(bus)"),
+            kr_branch.contains("terminate_pid(bus"),
             "the keyring branch tears the bus down"
         );
         // Order: each branch reaps its own (already-exited) child
