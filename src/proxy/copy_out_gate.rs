@@ -175,7 +175,7 @@ impl CopyOutGate {
         selection: &str,
         up: &ProxySocket,
         audit: &AuditConfig,
-    ) -> Result<Option<&'static str>, RelayEnd> {
+    ) -> Result<Option<(&'static str, u32)>, RelayEnd> {
         let which: &'static str = match selection {
             "clipboard" => "clipboard",
             "primary" => "primary",
@@ -215,7 +215,11 @@ impl CopyOutGate {
             payload_bytes: None,
         });
         info!("{which} copy-out released: the held set_selection is forwarded to the compositor");
-        Ok(Some(which))
+        // S7: the released write's source id rides back to the caller
+        // — the clipboard gate re-arms its pending attribution *with*
+        // the source, so the S7 destroy leg still covers the released
+        // write if the compositor rejects it too.
+        Ok(Some((which, h.source_id)))
     }
 }
 
@@ -443,7 +447,7 @@ mod tests {
         let up = ProxySocket::new(a);
         assert_eq!(
             g.release("clipboard", &up, &audit).unwrap(),
-            Some("clipboard")
+            Some(("clipboard", 1))
         );
         assert!(g.held_clipboard.is_none());
         // The held bytes reached the peer, byte for byte.
@@ -478,9 +482,12 @@ mod tests {
         g.held_clipboard = Some(held(b"c".into(), 1, far_future()));
         g.held_primary = Some(held(b"p".into(), 2, far_future()));
         // "any" releases the clipboard first.
-        assert_eq!(g.release("any", &up, &audit).unwrap(), Some("clipboard"));
+        assert_eq!(
+            g.release("any", &up, &audit).unwrap(),
+            Some(("clipboard", 1))
+        );
         // ...and the next "any" releases the primary.
-        assert_eq!(g.release("any", &up, &audit).unwrap(), Some("primary"));
+        assert_eq!(g.release("any", &up, &audit).unwrap(), Some(("primary", 2)));
         // The two single-byte writes were sent back-to-back; one
         // `recv` may return either or both, the drain takes them all.
         let got = drain_socket(&b);

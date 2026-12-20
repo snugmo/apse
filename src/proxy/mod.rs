@@ -792,13 +792,15 @@ impl Relay {
                 }
                 let released = ctx.gate.release(selection, up, ctx.audit)?;
                 let reply = match released {
-                    Some(which) => {
+                    Some((which, source)) => {
                         // The hold is gone: re-arm the clipboard gate's
-                        // attribution so the compositor's echo of the
-                        // just-forwarded write is attributed own (the app's
-                        // own read-back must keep working under deny), and
-                        // drop this relay's release-map entry.
-                        ctx.clipboard.rearm_pending(which);
+                        // attribution — with the held write's source (S7:
+                        // the pending's destroy leg needs it) — so the
+                        // compositor's echo of the just-forwarded write is
+                        // attributed own (the app's own read-back must keep
+                        // working under deny), and drop this relay's
+                        // release-map entry.
+                        ctx.clipboard.rearm_pending(which, Some(source));
                         Self::clear_release_map_entry(ctx.release_map, ctx.release_write, which);
                         // The reply names the released selection, so the
                         // event loop can build the ack even for an `'a'`

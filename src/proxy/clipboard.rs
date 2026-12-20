@@ -173,6 +173,15 @@ pub struct ClipboardGate {
     /// The client's last own `set_selection`/`start_drag`, awaiting
     /// the compositor's echo.
     pending: Option<PendingKind>,
+    /// The source object of [`Self::pending`]: the echo is only
+    /// attributed while this source is still alive. S7: a rejected
+    /// `set_selection` (the compositor silently dropped it — bad or
+    /// stale serial, unfocused client) never echoes, and the source's
+    /// `destroy` is the event that proves it is gone; without this
+    /// the next foreign `data_offer` would be mis-attributed own (a
+    /// read-gate bypass). `None` when no pending is live or the
+    /// request's source was not attributable.
+    pending_source: Option<u32>,
     /// The origin of the current clipboard selection (the last
     /// `selection` event). Informational; the Phase 4 broker prompt
     /// reports it to the user.
@@ -185,6 +194,11 @@ pub struct ClipboardGate {
     /// The client's last own `zwp_primary_selection_device_v1.
     /// set_selection`, awaiting the compositor's echo.
     pending_psel: bool,
+    /// The primary-selection source of [`Self::pending_psel`]: the
+    /// S7 twin of `pending_source` — a rejected set_selection never
+    /// echoes, and the source's `destroy` clears the pending so the
+    /// next foreign offer is not mis-attributed own.
+    pending_psel_source: Option<u32>,
     /// The origin of the current primary selection (the last zwp
     /// `selection` event). Informational, like `selection`.
     primary_selection: Option<Origin>,
@@ -258,9 +272,11 @@ impl ClipboardGate {
             policy,
             own_sources: HashSet::new(),
             pending: None,
+            pending_source: None,
             selection: None,
             own_psel_sources: HashSet::new(),
             pending_psel: false,
+            pending_psel_source: None,
             primary_selection: None,
             own_offers: HashSet::new(),
             unlocked_until: None,
@@ -315,8 +331,17 @@ impl ClipboardGate {
     pub(super) fn cancel_pending(&mut self, selection: &str) {
         match selection {
             "primary" => self.pending_psel = false,
-            _ => self.pending = None,
+            _ => self.clear_pending(),
         }
+    }
+
+    /// Clear the clipboard pending attribution together with the
+    /// source it waits for (S7: the two are one unit — a pending
+    /// without its source can never be echoed, and a source without
+    /// its pending has nothing to cancel).
+    fn clear_pending(&mut self) {
+        self.pending = None;
+        self.pending_source = None;
     }
 
     /// Re-arm the pending `set_selection` attribution (Phase 6.5.9):
@@ -325,11 +350,28 @@ impl ClipboardGate {
     /// own (the app's own read-back must keep working under `deny`).
     /// The release is forwarded directly (not through `observe`), so
     /// the pending is restored here, before the echo arrives.
-    pub(super) fn rearm_pending(&mut self, selection: &str) {
+    pub(super) fn rearm_pending(&mut self, selection: &str, source: Option<u32>) {
         match selection {
-            "primary" => self.pending_psel = true,
-            _ => self.pending = Some(PendingKind::Selection),
+            // The held write carries its source (the relay passes the
+            // `HeldWrite`'s): restore the pending *and* the source id,
+            // so the S7 destroy leg still works if the compositor
+            // rejects the released write too.
+            "primary" => {
+                self.pending_psel = true;
+                self.pending_psel_source = source;
+            }
+            _ => {
+                self.pending = Some(PendingKind::Selection);
+                self.pending_source = source;
+            }
         }
+    }
+
+    /// Clear the primary-selection pending attribution together with
+    /// its source (the S7 twin of [`Self::clear_pending`]).
+    fn clear_psel_pending(&mut self) {
+        self.pending_psel = false;
+        self.pending_psel_source = None;
     }
 
     /// Observe a relayed message (everything, including the
@@ -376,6 +418,15 @@ impl ClipboardGate {
                 if self.drag_source == Some(msg.sender_id) {
                     self.drag_source = None;
                 }
+                // S7: the source the pending attribution waits for
+                // is gone — the compositor will never echo a
+                // selection for it, so a pending left behind would
+                // mis-attribute the *next* foreign `data_offer` own
+                // (a read-gate bypass). A pending for a *different*
+                // source is untouched.
+                if self.pending_source == Some(msg.sender_id) {
+                    self.clear_pending();
+                }
             }
             (Dir::ClientToServer, "wl_data_device", "set_selection")
             | (Dir::ClientToServer, "wl_data_device", "start_drag") => {
@@ -387,9 +438,15 @@ impl ClipboardGate {
                 // The source is the first argument of both requests
                 // (`allow-null`): a NULL source (a clear) or one the
                 // client does not own cannot be attributed to it.
-                self.pending = match msg.args.first() {
-                    Some(Argument::Object(id)) if self.own_sources.contains(id) => Some(kind),
-                    _ => None,
+                // The source id rides along (`pending_source`): S7
+                // clears the pending when that source is destroyed
+                // without an echo (a rejected set_selection).
+                match msg.args.first() {
+                    Some(Argument::Object(id)) if self.own_sources.contains(id) => {
+                        self.pending = Some(kind);
+                        self.pending_source = Some(*id);
+                    }
+                    _ => self.clear_pending(),
                 };
                 // A `start_drag` is also what makes a source *the
                 // drag's* source (the 6.5.5 refinement): track it,
@@ -426,7 +483,7 @@ impl ClipboardGate {
                     // NULL: the selection was cleared.
                     None | Some(Argument::Object(0)) => {
                         self.selection = None;
-                        self.pending = None;
+                        self.clear_pending();
                         return;
                     }
                     Some(Argument::Object(id)) => *id,
@@ -434,7 +491,7 @@ impl ClipboardGate {
                     // safe either way.
                     _ => {
                         self.selection = None;
-                        self.pending = None;
+                        self.clear_pending();
                         return;
                     }
                 };
@@ -443,12 +500,12 @@ impl ClipboardGate {
                 } else {
                     Origin::Foreign
                 });
-                self.pending = None;
+                self.clear_pending();
             }
             (Dir::ServerToClient, "wl_data_device", "enter") => {
                 // A drag-and-drop session (re)starts: the pending
                 // `start_drag` (if any) is consumed by this echo.
-                self.pending = None;
+                self.clear_pending();
             }
             (Dir::ServerToClient, "wl_data_source", "cancelled")
             | (Dir::ServerToClient, "wl_data_source", "dnd_finished") => {
@@ -488,15 +545,30 @@ impl ClipboardGate {
             }
             (Dir::ClientToServer, "zwp_primary_selection_source_v1", "destroy") => {
                 self.own_psel_sources.remove(&msg.sender_id);
+                // S7 (the primary twin): the source the pending waits
+                // for is gone without an echo (a rejected
+                // set_selection) — clear the pending so the next
+                // foreign offer is not mis-attributed own.
+                if self.pending_psel_source == Some(msg.sender_id) {
+                    self.pending_psel = false;
+                    self.pending_psel_source = None;
+                }
             }
             (Dir::ClientToServer, "zwp_primary_selection_device_v1", "set_selection") => {
                 // The source is the first argument (`allow-null`): a
                 // NULL source (a clear) or one the client does not
-                // own cannot be attributed to it.
-                self.pending_psel = matches!(
-                    msg.args.first(),
-                    Some(Argument::Object(id)) if self.own_psel_sources.contains(id)
-                );
+                // own cannot be attributed to it. The source id rides
+                // along (`pending_psel_source`) for the S7 destroy leg.
+                match msg.args.first() {
+                    Some(Argument::Object(id)) if self.own_psel_sources.contains(id) => {
+                        self.pending_psel = true;
+                        self.pending_psel_source = Some(*id);
+                    }
+                    _ => {
+                        self.pending_psel = false;
+                        self.pending_psel_source = None;
+                    }
+                };
             }
             (Dir::ServerToClient, "zwp_primary_selection_device_v1", "data_offer") => {
                 if let Some(Argument::NewId(id)) = msg.args.first()
@@ -514,13 +586,13 @@ impl ClipboardGate {
                 let offer = match msg.args.first() {
                     None | Some(Argument::Object(0)) => {
                         self.primary_selection = None;
-                        self.pending_psel = false;
+                        self.clear_psel_pending();
                         return;
                     }
                     Some(Argument::Object(id)) => *id,
                     _ => {
                         self.primary_selection = None;
-                        self.pending_psel = false;
+                        self.clear_psel_pending();
                         return;
                     }
                 };
@@ -529,7 +601,7 @@ impl ClipboardGate {
                 } else {
                     Origin::Foreign
                 });
-                self.pending_psel = false;
+                self.clear_psel_pending();
             }
             (Dir::ClientToServer, "zwp_primary_selection_offer_v1", "destroy") => {
                 self.own_offers.remove(&msg.sender_id);
@@ -1825,6 +1897,136 @@ mod tests {
         assert!(err.contains("without an fd"), "{err}");
     }
 
+    /// S7: a rejected `set_selection` (the compositor silently dropped
+    /// it — bad or stale serial, unfocused client) never echoes, and
+    /// the app's source is destroyed without one. The pending
+    /// attribution must die with the source: otherwise the *next*
+    /// foreign `data_offer` is mis-attributed own, and under `deny`
+    /// its read is forwarded — a read-gate bypass. (The pre-S7 code
+    /// cleared the pending only on `selection`/`enter`/the copy-out
+    /// hold; a `destroy` left it behind.)
+    #[test]
+    fn a_destroyed_source_clears_the_pending_attribution() {
+        let mut g = ClipboardGate::new(ClipboardPolicy::Deny);
+        // The app's own source exists, and a set_selection on it is
+        // pending…
+        let (op, d) = (
+            opcode(
+                &WL_DATA_DEVICE_MANAGER_INTERFACE,
+                "req",
+                "create_data_source",
+            ),
+            &WL_DATA_DEVICE_MANAGER_INTERFACE
+                .requests
+                .iter()
+                .find(|d| d.name == "create_data_source")
+                .unwrap(),
+        );
+        g.observe(
+            Dir::ClientToServer,
+            &WL_DATA_DEVICE_MANAGER_INTERFACE,
+            d,
+            &msg(MGR, op, vec![Argument::NewId(SRC)]),
+        );
+        let (op, d) = request("set_selection");
+        g.observe(
+            Dir::ClientToServer,
+            &WL_DATA_DEVICE_INTERFACE,
+            d,
+            &msg(DEVICE, op, vec![Argument::Object(SRC), Argument::Uint(0)]),
+        );
+        // …but the compositor rejected the request and the app
+        // destroys the source: no echo ever comes.
+        let (op, d) = source_destroy(SRC);
+        g.observe(
+            Dir::ClientToServer,
+            &WL_DATA_SOURCE_INTERFACE,
+            d,
+            &msg(SRC, op, vec![]),
+        );
+        // A foreign change arrives: its offer must NOT be attributed
+        // own, and its read dropped.
+        let (op, d) = event("data_offer");
+        g.observe(
+            Dir::ServerToClient,
+            &WL_DATA_DEVICE_INTERFACE,
+            d,
+            &msg(DEVICE, op, vec![Argument::NewId(0xFF00_0106)]),
+        );
+        let (op, d) = event("selection");
+        g.observe(
+            Dir::ServerToClient,
+            &WL_DATA_DEVICE_INTERFACE,
+            d,
+            &msg(DEVICE, op, vec![Argument::Object(0xFF00_0106)]),
+        );
+        assert_eq!(receive(&mut g, 0xFF00_0106).unwrap(), ForwardAction::Drop);
+    }
+
+    /// S7 (the other half): a pending for a *different* source is
+    /// untouched by another source's destroy — the app may have two
+    /// sources and only one pending request.
+    #[test]
+    fn a_destroy_of_another_source_keeps_the_pending() {
+        let mut g = ClipboardGate::new(ClipboardPolicy::Deny);
+        let (op, d) = (
+            opcode(
+                &WL_DATA_DEVICE_MANAGER_INTERFACE,
+                "req",
+                "create_data_source",
+            ),
+            &WL_DATA_DEVICE_MANAGER_INTERFACE
+                .requests
+                .iter()
+                .find(|d| d.name == "create_data_source")
+                .unwrap(),
+        );
+        g.observe(
+            Dir::ClientToServer,
+            &WL_DATA_DEVICE_MANAGER_INTERFACE,
+            d,
+            &msg(MGR, op, vec![Argument::NewId(SRC)]),
+        );
+        g.observe(
+            Dir::ClientToServer,
+            &WL_DATA_DEVICE_MANAGER_INTERFACE,
+            d,
+            &msg(MGR, op, vec![Argument::NewId(SRC2)]),
+        );
+        // The pending is on SRC…
+        let (op, d) = request("set_selection");
+        g.observe(
+            Dir::ClientToServer,
+            &WL_DATA_DEVICE_INTERFACE,
+            d,
+            &msg(DEVICE, op, vec![Argument::Object(SRC), Argument::Uint(0)]),
+        );
+        // …SRC2 is destroyed: the pending survives.
+        let (op, d) = source_destroy(SRC2);
+        g.observe(
+            Dir::ClientToServer,
+            &WL_DATA_SOURCE_INTERFACE,
+            d,
+            &msg(SRC2, op, vec![]),
+        );
+        // The echo of the SRC request is still attributed own.
+        let (op, d) = event("data_offer");
+        g.observe(
+            Dir::ServerToClient,
+            &WL_DATA_DEVICE_INTERFACE,
+            d,
+            &msg(DEVICE, op, vec![Argument::NewId(OFFER_OWN)]),
+        );
+        let (op, d) = event("selection");
+        g.observe(
+            Dir::ServerToClient,
+            &WL_DATA_DEVICE_INTERFACE,
+            d,
+            &msg(DEVICE, op, vec![Argument::Object(OFFER_OWN)]),
+        );
+        assert_eq!(receive(&mut g, OFFER_OWN).unwrap(), ForwardAction::Forward);
+    }
+
     // ---- Phase 5: the primary-selection protocol. ----
 
     #[test]
@@ -2100,5 +2302,49 @@ mod tests {
             )
             .unwrap_err();
         assert!(err.contains("not an in-memory channel"), "{err}");
+    }
+
+    /// S7 (the primary twin): a rejected zwp `set_selection` never
+    /// echoes, and the source's `destroy` must clear the pending —
+    /// otherwise the next foreign primary offer is mis-attributed own
+    /// and its read is forwarded under `deny`.
+    #[test]
+    fn a_destroyed_primary_source_clears_the_pending_attribution() {
+        let mut g = ClipboardGate::new(ClipboardPolicy::Deny);
+        // The app's primary source exists, and a set_selection on it
+        // is pending…
+        app_creates_psel_source(&mut g);
+        let (op, d) = ps_device_request("set_selection");
+        g.observe(
+            Dir::ClientToServer,
+            &ZWP_PRIMARY_SELECTION_DEVICE_V1_INTERFACE,
+            d,
+            &msg(
+                PS_DEVICE,
+                op,
+                vec![Argument::Object(PS_SRC), Argument::Uint(0)],
+            ),
+        );
+        // …but the compositor rejected the request and the app
+        // destroys the source: no echo ever comes.
+        let op = opcode(&ZWP_PRIMARY_SELECTION_SOURCE_V1_INTERFACE, "req", "destroy");
+        let d = &ZWP_PRIMARY_SELECTION_SOURCE_V1_INTERFACE
+            .requests
+            .iter()
+            .find(|d| d.name == "destroy")
+            .unwrap();
+        g.observe(
+            Dir::ClientToServer,
+            &ZWP_PRIMARY_SELECTION_SOURCE_V1_INTERFACE,
+            d,
+            &msg(PS_SRC, op, Vec::new()),
+        );
+        // A foreign primary change arrives: its offer must NOT be
+        // attributed own, and its read dropped.
+        foreign_psel(&mut g, 0xFF00_0303);
+        assert_eq!(
+            ps_receive(&mut g, 0xFF00_0303).unwrap(),
+            ForwardAction::Drop
+        );
     }
 }
