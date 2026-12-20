@@ -184,16 +184,25 @@ fn build_run_state<'a>(command: &'a [OsString], config: &'a SandboxConfig) -> Re
     if command.is_empty() {
         return Err(anyhow!("no command to run"));
     }
-    // Phase 8.2 (MCS): confine before S touches anything — the exec
-    // context narrows our range to the instance's category and
-    // re-execs us once (a no-op in unconfined mode and on the
-    // post-re-exec invocation, which is the loop guard). Everything
-    // S creates from here (instance dir, scratch, tagged socket,
-    // sidecars) inherits the category. Must run before the signal
-    // block below: execve resets the mask.
-    apse::mcs::self_reexec_with_category(&config.app_id, &config.instance_id)?;
     namespaces::validate_id(&config.app_id, "--app-id")?;
     namespaces::validate_id(&config.instance_id, "--instance-id")?;
+    // Task 13.6 (decision #68's collision backstop): before the
+    // narrowing re-exec, refuse if another *live* instance already
+    // holds this (app, instance) — the same enumeration + liveness
+    // rule `apse ps` uses. The check runs before the re-exec so it
+    // probes the pre-narrowing world (and the re-exec cannot race
+    // the very instance it probes). Best-effort: an unreadable apse
+    // dir skips the check (the namespaces + Landlock floor still
+    // separate the instances).
+    apse::mcs::check_no_live_pair_collision(&config.app_id, &config.instance_id)?;
+    // Phase 8.2 (MCS): confine before S touches anything — the exec
+    // context narrows our range to the instance's pair and re-execs
+    // us once (a no-op in unconfined mode and on the post-re-exec
+    // invocation, which is the loop guard). Everything S creates from
+    // here (instance dir, scratch, tagged socket, sidecars) inherits
+    // the category. Must run before the signal block below: execve
+    // resets the mask.
+    apse::mcs::self_reexec_with_category(&config.app_id, &config.instance_id)?;
     let hostname = namespaces::hostname_for(&config.app_id, &config.instance_id);
     if hostname.len() > 64 {
         bail!(

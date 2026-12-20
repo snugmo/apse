@@ -111,6 +111,85 @@ pub fn current_label() -> Option<(String, String, String, String)> {
     parse_label(&s)
 }
 
+/// Parse a canonical category range (`s0:c{a},c{512+b}`, the form
+/// [`category_range`] emits and the kernel reports) into its two
+/// halves. `None` if the string is not in that form (a plain `s0`,
+/// a legacy single-`cN` range, garbage).
+pub fn parse_pair(range: &str) -> Option<(u32, u32)> {
+    let rest = range.strip_prefix("s0:c")?;
+    let mut halves = rest
+        .split(',')
+        .map(|p| p.trim_start_matches('c').parse::<u32>().ok());
+    let a = halves.next()??;
+    let b = halves.next()??;
+    if halves.next().is_some() {
+        return None; // more than two categories: not our form
+    }
+    Some((a, b))
+}
+
+/// Task 13.6 (decision #68's collision backstop): before a run
+/// narrows to its pair, check no *other live* instance holds the
+/// same `(app, instance)` — the same enumeration and liveness rule
+/// `apse ps` uses (decision #58: one row per per-instance runtime
+/// dir under `$XDG_RUNTIME_DIR/apse/`, probed with decision #40's
+/// `connect(2)` rule). A collision means two concurrent sandboxes
+/// would share one MCS pair (and one state tree), so the run refuses
+/// instead of silently degrading the isolation.
+///
+/// The check is **best-effort**: an unreadable apse dir (a first run
+/// on a fresh host, a permissions quirk) skips it with a warning
+/// rather than failing the run — the namespaces + Landlock floor
+/// still separate the instances, and a failed check must never brick
+/// a run. The check runs *before* the narrowing (the re-exec would
+/// otherwise race the very instance it probes).
+pub fn check_no_live_pair_collision(app_id: &str, instance_id: &str) -> Result<()> {
+    if !is_confined() {
+        return Ok(()); // unconfined mode: no category to collide
+    }
+    let apse_dir = apse_runtime_dir();
+    let rows = match crate::ps::list_instances(&apse_dir) {
+        Ok(rows) => rows,
+        Err(e) => {
+            // Best-effort: an unreadable dir (a first run, a
+            // permissions quirk) skips the check rather than bricking
+            // the run — the namespaces + Landlock floor still separate
+            // the instances.
+            log::warn!(
+                "collision check skipped: reading {}: {e}",
+                apse_dir.display()
+            );
+            return Ok(());
+        }
+    };
+    let name = format!("{app_id}-{instance_id}");
+    if let Some(row) = rows.iter().find(|r| r.name == name)
+        && row.state == crate::ps::State::Running
+    {
+        bail!(
+            "another live apse instance already holds {app_id} {instance_id} \
+             (MCS pair {} — see `apse ps`); stop it first, or pick a different \
+             --instance-id",
+            category_range(app_id, instance_id)
+        );
+    }
+    Ok(())
+}
+
+/// The per-instance runtime dir root (`$XDG_RUNTIME_DIR/apse/`).
+/// Same resolution as `sandbox::mounts::instance_runtime_dir` (the
+/// `/run/user/<uid>` fallback) so the collision check and the run
+/// agree on where the instance dirs live.
+fn apse_runtime_dir() -> std::path::PathBuf {
+    let xdg = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            let uid = nix::unistd::getuid().as_raw();
+            std::path::PathBuf::from(format!("/run/user/{uid}"))
+        });
+    xdg.join("apse")
+}
+
 /// Read the `security.selinux` xattr of a path (its current label).
 /// `None` if the xattr is absent (no SELinux on this fs, or the
 /// path does not exist). No MAC check on this kernel
@@ -607,6 +686,30 @@ mod tests {
         assert_eq!(halves.len(), 2, "{r}");
         assert!(halves[0] < HALF);
         assert!(halves[1] >= HALF);
+    }
+
+    /// `parse_pair` round-trips `category_range` and rejects every
+    /// form it is not (task 13.6's collision backstop uses it to read
+    /// a live instance's range off its label).
+    #[test]
+    fn parse_pair_round_trips_and_rejects_foreign_forms() {
+        for (app, inst) in [("claw", "1"), ("goose", "dev"), ("firefox", "2")] {
+            let r = category_range(app, inst);
+            let (a, b) = parse_pair(&r).expect("our own form must parse");
+            assert_eq!(a, app_category(app));
+            assert_eq!(b, HALF + instance_category(app, inst));
+        }
+        // A plain `s0` (the broker's range, the unconfined default):
+        // no category half, so not our form.
+        assert!(parse_pair("s0").is_none());
+        // The kernel's collapsed single-category form (`s0:cN`):
+        // one half, not two.
+        assert!(parse_pair("s0:c264").is_none());
+        // A full spawn range and garbage: not our form.
+        assert!(parse_pair("s0-s0:c0.c1023").is_none());
+        assert!(parse_pair("").is_none());
+        assert!(parse_pair("c1,c2").is_none()); // no `s0:` prefix
+        assert!(parse_pair("s0:c1,c2,c3").is_none()); // more than two
     }
 
     /// Task 8.6: the stock re-exec must be a no-op in unconfined
