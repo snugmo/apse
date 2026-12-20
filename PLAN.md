@@ -13,6 +13,7 @@ Current: **v2.39** (proposed 2026-12-14). The latest landed work is **task 8.12*
 - **6.4** (the varlink tier) — parked until a released systemd ships `PIDs` in scope contexts (re-checked 2026-11-04: v263 still in development; Fedora 45's 262.1 has no user-bus varlink socket).
 - **6.5.9** (the per-instance copy-out gate) — **complete** (v2.38; field-verified on the dev VM 2026-12-18, enforcing): the core hold/release chain — a sandboxed `wl-copy` through the `--copy-out-gate` relay is held (audit `gate=held`, the host clipboard unchanged), `apse arm --out --app-id/--instance-id` releases it (audit `gate=released`, the copy lands on the host clipboard), a never-armed hold lapses on the 30 s TTL (audit `gate=expired`, app alive, host clipboard untouched), and the app's exit expires the hold ("nothing pending" on a later arm) — **zero AVCs**; the `--focus` leg (sandboxed window resolved and released, host window refused — the `--proxy`-mode node-pid case) and the notification UX (the d-bus `Notify` call observed via `dbus-monitor`; no notification daemon installed on this box) are field-verified too, and the two-sandboxed-instance full chain (source `--out` → destination `--in`, a third instance's read still prompting) is an integration test (`tests/chain_sandboxed.rs`). The confined-mode arm-socket labeling (cf. decision #48) needs **no new grant**: the socket is born `user_tmp_t` under the `user_tmp_t` runtime parent (the kernel's default label), which the module already grants the relay. Deferred denial classes (user's call, accepted — not sandbox use cases): fish's completion *executing* the enumerated *daemon/init* admin tools (the v2.32 `application_exec_type` grant covers the dedicated user-tool types, so only the excluded daemon/init remainder stays denied), the `find /` class, the metadata sweeps (`getfattr -R`; the python3 man readlink sweep), and the `ping`/`traceroute` raw/ICMP socket class (a sniffing capability in a shared netns — a separate policy decision if it ever becomes a use case).
 - **Phase 12** (device passthrough — WebAuthn/FIDO2 keys and conditional-access camera/mic) — parked feature idea recorded 2026-12-18 in §7 (Phase 12); not scheduled, no decisions made yet.
+- **Phase 13** (per-instance state, the coupled two-half MCS category over `foldhash`, and `apse shell`) — proposed 2026-12-20 (decision #68); not scheduled. The S19 SELinux-gap fix and the "are we a container runtime?" introspection: extend the `(app, instance)` container-instance key to the MCS category and the state tree, replace the hand-rolled FNV-1a with `foldhash`, and add `apse shell` (exec into the instance). Tasks 13.1–13.6 in §7.
 - **Revisit later:** splitting `README.md` (now ~1000 lines / 10 sections) into multiple files — parked until a few more tasks land; the reasoning (one coherent architecture/threat-model doc, the `docs/` layer already absorbs depth, the split cost is anchor/link breakage) and the likely first candidates (the procedural "Running the relay" / "Adding an app" sections, and the opinion-essay flatpak comparison) are recorded in the 2026-12-17 conversation — re-assess size and section roles once the next batch of tasks is in.
 
 The podman/quadlet layer is deleted (`9a909ec`); the remaining container-era artifacts (`docker-bake.hcl`, `systemd/`, `selinux/`) are deleted in the same rework. Containment moves into the `apse` binary itself: it becomes a CLI tool that, per app, creates Linux namespaces, builds a private rootfs, applies landlock + seccomp via the [`nono`](https://docs.rs/nono) library, and `exec()`s the app — with `apse` itself staying on the host as the **supervisor** (tagged Wayland socket, seccomp-notify handler, signal forwarding, systemd integration). systemd integration and SELinux policy are written **from scratch** in later phases.
@@ -513,6 +514,24 @@ Quality-sweep-2026-12-b.md #3 / security review S17: the root swap was `chdir` +
 - **B** (PID 1 of the **new** pid ns): mount the fresh namespaced `/proc` — the old root is still mounted, so the visibility check passes, and the mount is keyed on B's active pid ns (`fs/proc/root.c`), so the view is the new pid ns — **then** `umount2("/.pivot-old", MNT_DETACH)` the old root.
 
 After B's detach the old root is gone from the mount table (verified live: the app's mount table shows no `pivot-old` mount, `/proc` fully functional, the host-tree binds carry their own references and still resolve). The **nested-userns trade** (with the old root detached, `current_chrooted()` no longer blocks `create_user_ns()`) is covered by the `policy.rs` deny filter (`unshare`/`clone`/`clone3` with `CLONE_NEWUSER` → `EPERM`), verified live (`unshare -U true` → EPERM, `chroot /` → EPERM). The same split swap is applied to the keyringd micro-sandbox (`keyringd.rs` steps 9–11).
+
+### Decision #68: The MCS category is a *coupled two-half* pair over a folded hash — `s0:c{app},c{512+instance}` — and the app state tree becomes per-(app, instance) (2026-12-20).
+
+*(Surfaced by the S19 SELinux-gap discussion and the "are we building a container runtime?" introspection. The `(app, instance)` tuple is the container-instance key — the same role `(app, instance)` plays for the per-instance runtime dir, the cgroup, the hostname, and the keyring bus. This decision extends that key to the two remaining shared-scope assets — the MCS category and the state tree — and records the hash scheme that maps the tuple onto the 1024-category MCS space.)*
+
+**The category: coupled two-half, not a single concatenated hash.** Today `instance_category(app, instance)` is one FNV-1a hash of `"{app}\0{instance}"` mod 1024 — a single category `cN` per instance. That has two weaknesses: (1) a single hash is a single point of failure — one collision poisons both the app and the instance dimension at once; (2) an *independent* split (`hash(app)`, `hash(instance)`) would make the instance dimension **dead** whenever apps share a static default `instance-id` (the common case — every app at `1`), because `hash("1")` is identical for all of them. The fix is the **coupled** pair, the shape podman uses for its container labels (`container_file_t:s0:c123,c234`):
+
+- **Low half** `c{a}` = `foldhash(app_id)` mod 512 — the *app* dimension.
+- **High half** `c{512+b}` = `foldhash("{app}\0{instance}")` mod 512 — the *full-instance* dimension (a function of the whole tuple, so it differs per app even at a shared default instance-id).
+- Label: `s0:c{a},c{512+b}`. MCS dominance is per-category, so a subject dominates an object iff both halves match: same app + same instance → allowed; same app + different instance → high half differs → denied; different app → low half differs → denied. **Both** separations come from one label, and they are *independent* — an app-half collision does not corrupt the instance-half and vice versa.
+- **Why coupled beats independent:** for two different apps to fully collide they must hit *two independent hashes at once* (`hash(app₁)==hash(app₂)` AND `hash(app₁‖inst₁)==hash(app₂‖inst₂)`), probability ≈ the product of the two birthday bounds, vs a single hash's `n²/1024`. The default-`instance-id=1` case (the realistic one) is exactly where the coupling pays: the instance-halves differ per app even though every app uses `"1"`.
+- **Adversarial choice is out of scope** (documented, not an oversight): the app/instance ids are the *user's own* profile/CLI strings, not untrusted input; a user who names two apps identically has already lost in every other layer. The scheme defends *unintentional* collisions only.
+- **Hash: `foldhash` 0.2**, a direct dep. Zero dependencies (empty `[dependencies]`; only dev-deps), already compiled into the binary via `hashbrown` ← `serde_json` (so no new transitive surface — the same justification as the pinned `zeroize`), pure Rust / `no_std`-capable (no C bindings), and `FixedState::with_seed` is **deterministic across processes** (verified by PoC: three separate invocations of the same input/seed → identical category; the requirement is stability across `S`, the satellites, and later runs — unlike `std::hash::DefaultHasher`, randomly seeded per process). foldhash's `finish()` is avalanche-complete, so the "low bits of simple hashes are weak" concern dissolves — no separate mixer needed. This replaces the hand-rolled FNV-1a in `src/mcs.rs` (hand-rolling a hash is a code smell a thorough review flags).
+- **Collision backstop:** the category is "a stable hash, collision-checked at run time," not a pure function. Before a run narrows to its pair, verify no *other live* instance (against `apse ps`'s instance-dir enumeration, decision #58's liveness rule) holds the same pair; on collision, refuse or deterministically pick the next free category. The check is now two independent, smaller checks (one per half). The module doc's standing caveat holds: the category isolates **processes**, not **objects** (files under an `s0` parent take the parent's low level) — so a collision costs *process* isolation (signal/ptrace/transition between two same-pair instances), not file isolation; the check makes that rare event loud, not silent.
+
+**The state tree becomes per-(app, instance).** Decision #43 made the state tree per-**app** (`$XDG_STATE_HOME/apse/<app-id>/`), shared across the app's instances — "the container-era per-app home volume." That sharing has no synchronization story: two instances bind-mount the same tree, both write profiles/configs/cache, neither can see the other (separate pid ns, MCS-isolated), last-writer-wins is the only semantics — the same clobber the keyring's per-app root has. The container analogy settles it: in podman, two `podman run`s of one image get **separate** writable layers by default; state does not follow across instances unless you bind-mount a shared volume. So per-(app, instance) state (`$XDG_STATE_HOME/apse/<app>-<instance>/`) is the container-consistent choice, it removes the clobber, and it gives S19 a clean unit: each instance's tree is labeled at that instance's `c{a},c{512+b}` pair (the `apse_tmp_t` pattern), so app-to-app *and* instance-to-instance separation both fall out of the existing `mcs_constrained` machinery — no per-app types, no range gymnastics. The cost (an app's state no longer follows it across instances) is the documented trade; the "loss" is mostly a non-issue or arguably correct (each instance is its own workspace).
+
+**`apse shell` (exec into the running instance).** Per-instance state is what makes "work inside the sandbox" coherent: a shell and the app share one environment (the same state tree), which is the use case for an agent harness or a sidecar service beside the main app. The unprivileged-feasible shape is **route 2** — re-run the pipeline with a shell payload against the same `(app, instance)` (same rootfs/mounts/policy/state tree, a shell instead of the app) — *not* `setns`-into-the-live-process (route 1 hits the capability wall: joining a *nested* mount ns needs `CAP_SYS_ADMIN` in the target ns, which a same-uid unprivileged process does not hold across namespaces). This is the `podman exec` analog, framed as "adopting the container-instance semantics that fit," with the explicit note that we are **not** adopting the runtime *product* (no image registry, no `--rm`, no lifecycle/ports/compose — the product boundary stays "a user-session GUI sandbox"; see the README framing: Docker/podman optimize redistribution of backend services across machines, apse optimizes keeping a desktop app's useful features — clipboard, GPU rendering, persistent state — while isolating it, and borrows the host's read-only libraries rather than shipping a Flatpak-style runtime).
 
 ### Decision #58: Should the instance-id default (`1`) become random or the host PID, to avoid accidental duplicate-instance collisions?
 
@@ -1115,6 +1134,119 @@ Option 1 is the cheap fallback if live rebind proves too invasive.
 D-Bus-mediated authenticators and audio), the broker's prompt machinery
 (if consent prompts are wanted), and the `--gpu` device-bind precedent
 (the nodes-are-bound-not-mknod'd pattern, decision #19/#54).
+
+### Phase 13 — Per-instance state, the coupled MCS category, and `apse shell` (proposed 2026-12-20; decision #68)
+
+> The S19 SELinux-gap fix and the "are we a container runtime?"
+> introspection landed on one coherent change: extend the `(app,
+> instance)` container-instance key (already the runtime dir, cgroup,
+> hostname, keyring bus) to the two remaining shared-scope assets — the
+> MCS category and the state tree — and add `apse shell` so the
+> per-instance environment is usable. Each task ends with a working,
+> committed state; the gates are the standing ones (`cargo fmt
+> --check`, `cargo clippy --locked --all-targets` warning-free, `cargo
+> test --locked` single-threaded, `python3 scripts/check_doc_refs.py`
+> when docs change). Order matters: 13.1 (the hash) is independent and
+> lands first; 13.2 (the pair) builds on it; 13.3 (the state tree) and
+> 13.4 (the SELinux labels) are the behavioural core; 13.5 (`apse
+> shell`) is the UX that makes 13.3 coherent.
+
+- [ ] **13.1 — Replace the hand-rolled FNV-1a with `foldhash`.** Add
+  `foldhash = "0.2"` to `Cargo.toml` (zero-dep, already in the tree via
+  `hashbrown` ← `serde_json`; the `Cargo.toml` comment records the
+  justification the way the `zeroize` pin does). In `src/mcs.rs`,
+  replace the FNV-1a body of `instance_category` with a
+  `foldhash::fast::FixedState::with_seed(SEED)` hasher over the input
+  bytes; keep the function's signature and its "stable, in range"
+  contract. Update `instance_category_is_stable_and_in_range`'s
+  expected values (the comment records the current c885/c604 — they
+  change). **Verify:** the existing stability/range test passes; a
+  two-process probe (the PoC's `det.rs` shape) confirms the category is
+  identical across separate invocations. No behavioural change yet —
+  the category is still a single `cN`; only the hash underneath moved.
+
+- [ ] **13.2 — The coupled two-half pair.** Add `app_category(app) ->
+  u32` (`foldhash(app)` mod 512) alongside `instance_category(app,
+  instance)` (now the high half, `foldhash("{app}\0{inst}")` mod 512).
+  Add `category_pair(app, inst) -> (u32, u32)` and a
+  `category_range(app, inst) -> String` that formats `s0:c{a},c{512+b}`
+  (the canonical low==high form the loop guard compares — the existing
+  `self_reexec_with_category` comment's reasoning applies). Change
+  `self_reexec_with_category` to narrow to the pair. Add a test that
+  asserts the **disjointness invariant** (`a < 512`, `512 <= 512+b`)
+  and that the two halves are independent (same app different inst →
+  high half differs; different app same inst → low half differs, the
+  default-`instance-id=1` case). **Verify:** the re-exec narrows to the
+  pair (a confined `run` shows `s0:cN,cM` in `/proc/self/attr/current`);
+  the satellites (`xwayland.rs`, `dbus_proxy`, `keyring`) narrow to the
+  same pair (they call `self_reexec_with_category`, so they follow
+  automatically — confirm none hard-codes the single-`cN` format).
+
+- [ ] **13.3 — The state tree becomes per-(app, instance).** Change
+  `app_state_dir` (`src/sandbox/mounts.rs:108`) from
+  `$XDG_STATE_HOME/apse/<app-id>` to `$XDG_STATE_HOME/apse/<app>-<inst>`
+  (the same `instance_name` form the runtime dir uses — `sidecar.rs:26`
+  — so the state tree and the runtime dir agree on the instance key).
+  `prepare_app_state` creates the per-instance tree; the step-7 binds
+  and the Landlock grants follow `app_state_dir` unchanged (they read
+  the one function). **Migration:** an existing per-app tree is *not*
+  auto-moved (it may hold several instances' worth of data); the
+  decision is to leave it in place and let the user move it if they
+  want — document this in the README's state-tree section and in
+  `apse ps`/`run` output if a pre-instance tree is found. **Verify:**
+  the rootfs reference test's "a `$HOME` write lands in the state tree"
+  now asserts the per-instance path; two instances of one app get two
+  separate trees (a write in instance 1 is invisible to instance 2).
+
+- [ ] **13.4 — The SELinux labels for the per-instance state tree.**
+  `relabel_state_tree` (`src/sandbox/mounts.rs:163`) currently forces
+  the whole tree to `apse_state_t:s0` ("reachable from every
+  instance"). With per-instance trees it labels each instance's tree at
+  that instance's `c{a},c{512+b}` pair (the `apse_tmp_t` relabel
+  pattern — `mounts.rs:1352`'s `current_label()` range read, which now
+  carries the pair). The module's `apse_state_t` grants stay (the app
+  still needs full file lifecycle on *its own* tree); the
+  `mcs_constrained` machinery does the separation (a `cN,cM` subject
+  cannot read another pair's `apse_state_t` file — the stock
+  `mlsconstrain file { read } ( h1 dom h2 )` already binds the
+  `mcs_constrained_type` apse types). Update `selinux/apse.cil`'s
+  `apse_state_t` comment (the "no MCS category: shared across
+  instances" note at `:123` is now wrong) and the filecon's expected
+  level if it pins `s0`. **Verify:** a confined run shows the state
+  tree at the instance's pair (`ls -lZ`); instance 1's tree is not
+  readable by instance 2 (a cross-instance read AVCs or is denied);
+  zero AVCs on a normal run.
+
+- [ ] **13.5 — `apse shell` (exec into the instance).** A new
+  subcommand that re-runs the `run` pipeline (same rootfs/mounts/policy/
+  state tree, decision #68 route 2) with a shell payload instead of the
+  app's command: `apse shell --app-id <app> --instance-id <inst>
+  [-- <shell>]` (default `$SHELL` or `/bin/sh`). It shares the
+  per-instance state tree with the running app (13.3), so the shell and
+  the app see one environment — the "agent harness / sidecar beside the
+  main app" use case. Reuse the `run` pipeline's S/A/B construction
+  (the command is just a different payload); the supervisor, Landlock,
+  seccomp, and the MCS narrowing are unchanged. **Not** `setns`-into
+  the live process (route 1 — the capability wall). **Verify:**
+  `apse shell` on a live instance shows the same `$HOME`/state tree as
+  the app (a file the app wrote is visible to the shell and vice
+  versa); the shell is sandboxed (no host `/home`, the tagged Wayland
+  socket reachable like the app's).
+
+- [ ] **13.6 — Docs + the collision backstop.** Update the README
+  (the state-tree section → per-instance; the MCS section → the coupled
+  pair; a short "are we a container runtime?" framing note in the
+  intro/threat model — Docker/podman redistribute backend services
+  across machines, apse sandboxes desktop apps keeping clipboard/GPU/
+  persistent-state, borrowing the host's libraries not shipping a
+  runtime). Update `docs/repo-layout.md` + `docs/component-facts.md`
+  (the state-tree and MCS facts). Add the run-time collision check
+  (13.2's backstop): before narrowing, verify no other *live* instance
+  (decision #58's `apse ps` liveness rule) holds the same pair; refuse
+  or pick the next free category. Run `python3
+  scripts/check_doc_refs.py`. **Verify:** the full suite passes; the
+  doc-refs check is clean; a confined `run` + `shell` pair on the dev VM
+  shows the pair in both processes' labels and zero AVCs.
 
 ### Phase 11 — Instance discoverability (proposed 2026-12-14; decision #58)
 
