@@ -1,7 +1,8 @@
 //! Per-instance MCS categories (confined mode only; phase 8.2,
 //! decision #38): each app instance gets one category `cN` of the
-//! user's `s0-s0:c0.c1023` range (a stable FNV-1a hash of
-//! app-id + instance-id).
+//! user's `s0-s0:c0.c1023` range (a stable foldhash of
+//! app-id + instance-id; decision #68 task 13.1 replaced the
+//! hand-rolled FNV-1a).
 //!
 //! The category isolates the instance's **processes**, *not* its
 //! **objects**: a `cN` subject may only signal/ptrace/transition a
@@ -46,15 +47,23 @@ const NUM_CATEGORIES: u32 = 1024;
 
 /// One stable category per (app-id, instance-id) — the same input
 /// yields the same category in every process (the `run` pipeline and
-/// the standalone proxy must agree). FNV-1a 64, low bits.
+/// the standalone proxy must agree). foldhash (`FixedState`, fixed
+/// seed — deterministic across processes), decision #68 task 13.1:
+/// replaces the hand-rolled FNV-1a, whose low bits carry the input's
+/// low-bit structure. `finish()` is avalanche-complete, so the modulo
+/// samples uniform bits.
 pub fn instance_category(app_id: &str, instance_id: &str) -> u32 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in format!("{app_id}\0{instance_id}").as_bytes() {
-        h ^= *b as u64;
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    h as u32 % NUM_CATEGORIES
+    use std::hash::{BuildHasher, Hasher};
+    let mut h = foldhash::fast::FixedState::with_seed(CATEGORY_SEED).build_hasher();
+    h.write(format!("{app_id}\0{instance_id}").as_bytes());
+    (h.finish() % NUM_CATEGORIES as u64) as u32
 }
+
+/// The fixed seed for the category hash (decision #68). Any constant
+/// works — the hash is not adversarial-resistant (the app/instance
+/// ids are the user's own strings, decision #68) — but it must be
+/// stable: every process computing a category must use the same one.
+const CATEGORY_SEED: u64 = 0x6170_7365_5f63_6174; // "apse_cat"
 
 pub fn current_label() -> Option<(String, String, String, String)> {
     let s = std::fs::read_to_string("/proc/self/attr/current").ok()?;
@@ -492,7 +501,10 @@ mod tests {
             instance_category("claw", "1")
         );
         assert!(instance_category("claw", "1") < NUM_CATEGORIES);
-        // FNV-1a 64 low bits: these two inputs hash to c885 and c604.
+        // foldhash (fixed seed): these two inputs hash to distinct
+        // categories. The exact values are not asserted — they are an
+        // implementation detail of the hash — only that they differ
+        // (the contract the re-exec and the relabel paths rely on).
         assert_ne!(
             instance_category("claw", "1"),
             instance_category("claw", "2")

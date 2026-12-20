@@ -39,6 +39,13 @@ xdg = "3.0.0"
 # sigstore-verify -> der); pinned here as a direct dep. `derive` brings
 # the `#[derive(Zeroize)]`/`ZeroizeOnDrop` macros.
 zeroize = { version = "1.9.2", features = ["derive"] }
+# The MCS category hash (decision #68, task 13.1): a stable,
+# avalanche-complete hash of (app, instance) — replaces the
+# hand-rolled FNV-1a. Zero dependencies (empty `[dependencies]`; only
+# dev-deps), already in the tree transitively (serde_json -> hashbrown);
+# pinned here as a direct dep. `FixedState::with_seed` is deterministic
+# across processes, which the category's stability contract needs.
+foldhash = "0.2"
 
 [dev-dependencies]
 tempfile = "3"
