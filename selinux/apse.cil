@@ -55,6 +55,24 @@
 ; alone — the filetrans is invisible to them — and without it the
 ; gnome module's broader `HOME_DIR/\.local(/.*)?` is the best
 ; match for the whole tree.
+;
+; decision #68 (task 13.4): the state tree is **per-(app, instance)**
+; and each instance's tree is relabeled to `apse_state_t` at that
+; instance's MCS pair (`s0:c{a},c{512+b}`) by S's explicit `setxattr`
+; relabel (`relabel_instance_state_tree`), *not* by the filetrans
+; default — the filetrans/target-low gives `s0`, which every category
+; could reach, so the explicit relabel is what creates the
+; per-instance separation (the stock `mlsconstrain file { read }
+; ( h1 dom h2 )` then denies another instance's `cM` tree). The
+; filecon below still pins the *type* (`apse_state_t`) for
+; `matchpathcon`/`restorecon`; its level stays `s0` (the filecon
+; cannot express a per-instance level — a `restorecon -R` degrades
+; the level back to `s0`, fail-open to the historical baseline, and
+; S's relabel self-heals it on the next start, the same posture as
+; `apse_xsocket_t`/`apse_tmp_t`). A *failed* relabel leaves the tree
+; at `s0` (reachable by every category) — a security-relevant loss of
+; separation, logged at warn; the namespaces + Landlock floor still
+; separate the trees.
 (type apse_state_t)
 (roletype object_r apse_state_t)
 ; task 8.10: the per-instance /etc files (`hosts`, `hostname`).
@@ -119,11 +137,14 @@
 ; root at birth (creator `apse_t`, the sidecar), everything beneath
 ; inherits it, and the sidecar's one-time relabel walk migrates a
 ; pre-module (`data_home_t`-labelled) tree and self-heals stragglers.
-; Per-app, not per-instance — single-level `s0` like the state tree
-; (no MCS category: the tree is shared across the app's instances by
-; design, and the access wall is the missing `apse_app_t` rule, not
-; the level). The filecon at the bottom pins the *expected* label for
-; `matchpathcon`/`restorecon`.
+; Per-app, not per-instance — single-level `s0` (the keyring file is
+; shared across the app's instances by design, and the access wall is
+; the missing `apse_app_t` rule, not the level). NOTE: since decision
+; #68 the *state* tree is per-(app, instance) and relabeled to the
+; instance's MCS pair (`relabel_instance_state_tree`) — the keyring
+; tree keeps its per-app `s0` labeling (a separate concern; see
+; Phase 13.7 / the keyring per-app root). The filecon at the bottom
+; pins the *expected* label for `matchpathcon`/`restorecon`.
 (type apse_keyring_t)
 (roletype object_r apse_keyring_t)
 ; The sandbox's own `/tmp` (step 4d): a fresh per-instance tmpfs,

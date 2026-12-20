@@ -155,9 +155,62 @@ pub(crate) fn prepare_app_state(cfg: &SandboxConfig) -> Result<()> {
         std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700))
             .with_context(|| format!("setting the mode of {d}"))?;
     }
+    // Decision #68 task 13.4: relabel **this instance's** state tree
+    // to `apse_state_t` at the instance's MCS pair (the
+    // `relabel_tmp_root` pattern — the filetrans default is `s0`,
+    // which every category could reach, so the explicit relabel is
+    // what creates the separation). The whole-`apse` migration walk
+    // (the pre-module `gconf_home_t` → `apse_state_t` one-time
+    // migration) still runs first, at `s0`; this instance's tree is
+    // then narrowed to its own category.
     let xdg = std::env::var("XDG_STATE_HOME").unwrap_or_else(|_| format!("{home}/.local/state"));
-    relabel_state_tree(Path::new(&xdg).join("apse").as_path());
+    let apse_root = Path::new(&xdg).join("apse");
+    relabel_state_tree(&apse_root);
+    relabel_instance_state_tree(&root);
     Ok(())
+}
+
+/// Relabel **this instance's** state tree to `apse_state_t` at the
+/// instance's MCS pair (decision #68 task 13.4). The tree is born
+/// `apse_state_t:s0` (the filetrans default — target-low, reachable
+/// by every category), so the explicit relabel to the instance's
+/// `s0:c{a},c{512+b}` is what creates the per-instance separation:
+/// the stock `mlsconstrain file { read } ( h1 dom h2 )` then denies
+/// another instance's `cM` tree (incomparable → denied) while the
+/// same instance's `cN` reads it.
+///
+/// **Fail-open caveat (decision #68):** a failed relabel leaves the
+/// tree at `s0`, which *every* category can reach — so a failure is
+/// a security-relevant loss of separation, not a cosmetic one. The
+/// relabel is best-effort (a warning, like the other relabel
+/// paths), but the failure is logged at `warn` with the instance's
+/// identity so it is visible; the namespaces + Landlock floor still
+/// separate the trees, so the loss is "the SELinux layer adds
+/// nothing here", not "the trees are exposed".
+fn relabel_instance_state_tree(root: &str) {
+    if !apse::mcs::is_confined() {
+        return;
+    }
+    // S sits at the instance's pair after the MCS narrowing
+    // (`self_reexec_with_category` ran before this), so the current
+    // label's range *is* the pair; reuse it (the `relabel_tmp_root`
+    // pattern) rather than recomputing it, so the two never diverge.
+    let Some((user, role, _, range)) = apse::mcs::current_label() else {
+        return;
+    };
+    let want = format!("{user}:{role}:apse_state_t:{range}");
+    let path = Path::new(root);
+    if apse::mcs::path_label(path).as_deref() == Some(want.as_str()) {
+        return; // already at the instance's pair
+    }
+    if let Err(e) = apse::mcs::set_path_label(path, &want) {
+        log::warn!(
+            "could not relabel the state tree {} to {want}: {e} — \
+             the tree keeps its s0 label (reachable by every instance's \
+             category; the namespaces + Landlock floor still separate it)",
+            path.display()
+        );
+    }
 }
 
 /// Relabel the whole per-app state tree (`$XDG_STATE_HOME/apse` —
