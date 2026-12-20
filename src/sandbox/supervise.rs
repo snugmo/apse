@@ -514,7 +514,7 @@ fn handle_open(
     }
     let resolved = resolve_notif_path(pid, dirfd, &raw)?;
     // The chroot path-translation (decision #63): the app runs
-    // chrooted into the new root, so a *relative* openat resolves
+    // root-swapped (pivot_root) into the new root, so a *relative* openat resolves
     // through `/proc/<pid>/...` to the host-side scratch path
     // (`{scratch}/root/...`) — a string no grant contains, which
     // would false-deny a path the Landlock floor (inode-based)
@@ -548,7 +548,7 @@ fn handle_open(
 
 /// The chroot path translation (decision #63): strip this run's
 /// scratch-root prefix (`{scratch}/root`) from a resolved path, so
-/// the host-side string the app's chrooted `openat`s resolve to is
+/// the host-side string the app's root-swapped `openat`s resolve to is
 /// checked as the sandbox-side path the grants were built for.
 ///
 /// **The translation can only narrow, never widen**: it fires only on
@@ -949,7 +949,7 @@ mod tests {
     #[test]
     fn strip_scratch_root_narrows_but_never_widens() {
         let root = std::path::Path::new("/var/tmp/.apse/Goose-1/root");
-        // The field case: the app's chrooted openat resolved through
+        // The field case: the app's root-swapped openat resolved through
         // /proc to the host-side scratch path.
         assert_eq!(
             strip_scratch_root(

@@ -4,8 +4,9 @@
 //! out what must survive the swap into a `/var/tmp` scratch, 2) the
 //! fresh tmpfs root + skeleton, 3) the host trees as subpath binds,
 //! 4) the volatile trees rebuilt, 5) the private home/XDG binds,
-//! 6) the per-instance `/etc` files + the profile binds, 7) `chdir`
-//! + `chroot(".")`.
+//! 6) the per-instance `/etc` files + the profile binds, 7) `chdir` +
+//! `pivot_root` (the old root detached by B after it mounts the fresh
+//! procfs — the split swap, S17).
 //!
 //! Everything happens **before** nono (Phase 4) is applied, so the
 //! app's seccomp filter never needs to permit `mount`/`mknod`.
@@ -333,13 +334,111 @@ pub(crate) fn mount(src: &str, target: &str, fstype: &str, flags: u64, data: &st
     Ok(())
 }
 
-pub(crate) fn chroot(path: &str) -> Result<()> {
-    let p = cstr(path);
-    // SAFETY: a valid NUL-terminated path.
-    let rc = unsafe { libc::chroot(p.as_ptr().cast()) };
-    if rc != 0 {
-        bail!("chroot({path}): {}", io::Error::last_os_error())
+/// The root swap, first half (quality-sweep-2026-12-b.md #3,
+/// security review S17): `pivot_root` **without** the old root's
+/// detach — replacing the plain `chroot(".")` it used to be.
+///
+/// `chroot(".")` only makes the old root *unreachable by path*; the
+/// mount stays in the namespace, and the classic
+/// `mkdir x; chroot x; cd ../../..; chroot .` escape works for any
+/// process holding `CAP_SYS_CHROOT` — which this app does (the
+/// userns creator holds the full ns cap set at exec, PLAN §3.1;
+/// `NO_NEW_PRIVS` does not clear `CapEff`). `pivot_root` moves the
+/// old root out of the way; the detach (**second half**,
+/// [`detach_old_root`], run by B) **removes** it from the namespace's
+/// mount table, so the escape has nothing to walk back to — by
+/// construction, not by caps.
+///
+/// **Why the detach is split off** (the kernel's userns procfs
+/// visibility rule, `mount_too_revealing` / `mnt_already_visible`,
+/// fs/namespace.c): in a non-init user ns a fresh procfs may only be
+/// mounted while a *fully-visible* procfs already exists in the
+/// namespace — and the old root's copy is the only one that
+/// satisfies the check. Detaching the old root **before** the fresh
+/// procfs is mounted therefore makes the mount EPERM. The split
+/// (pivot here, procfs mount + detach in B) keeps both invariants:
+/// the app's `/proc` is the **new pid ns** view (B, PID 1 of the new
+/// pid ns, mounts it), and the old root is gone from the mount table
+/// by the time the app execs.
+///
+/// The caller must have `chdir`'d into `new_root` first:
+/// `pivot_root` requires the new root and the put_old location to be
+/// distinct mounts and the CWD to be at or under the new root (a
+/// relative CWD would otherwise pin the old root and make the
+/// detach fail with `EBUSY`). `new_root` must be a **mount point**
+/// (the build's fresh tmpfs is; a bind-carried dir is not — hence
+/// the explicit check). `put_old` is created by the caller as an
+/// empty dir **under** the new root (it must be inside the new
+/// mount for the syscall to be legal).
+///
+/// **The nested-userns trade** (S17's note): with the old root
+/// detached, `current_chrooted()` no longer blocks
+/// `create_user_ns()`, so a nested `unshare(CLONE_NEWUSER)` becomes
+/// possible again — the filter in `policy.rs` denies it (the
+/// S18-style deny list, scoped to the userns-creating syscalls).
+pub(crate) fn pivot_root(new_root: &str, put_old: &str) -> Result<()> {
+    // The new root must be a mount point (pivot_root's requirement);
+    // a plain dir would EINVAL with a cryptic errno.
+    let stat_new = std::fs::symlink_metadata(new_root)
+        .with_context(|| format!("statting the new root {new_root}"))?;
+    if !stat_new.is_dir() {
+        bail!("pivot_root: the new root {new_root} is not a directory");
     }
+    let np = cstr(new_root);
+    let pp = cstr(put_old);
+    // SAFETY: `np`/`pp` are valid NUL-terminated paths; `new_root` is
+    // a mount point and the CWD is at or under it (the caller's
+    // chdir); `put_old` exists and is an empty dir under the new
+    // root (the caller created it). pivot_root(2) moves the mount
+    // tree wholesale — no fds or pointers are derived here.
+    let rc = unsafe { libc::syscall(libc::SYS_pivot_root, np.as_ptr(), pp.as_ptr()) };
+    if rc != 0 {
+        bail!(
+            "pivot_root({new_root}, {put_old}): {}",
+            io::Error::last_os_error()
+        );
+    }
+    Ok(())
+}
+
+/// The root swap, second half (quality-sweep-2026-12-b.md #3,
+/// security review S17): detach the old root from the namespace's
+/// mount table (`umount2(MNT_DETACH)`), run by **B** (the new pid
+/// ns's PID 1) after it has mounted the fresh procfs — see
+/// [`pivot_root`] for why the two halves are split.
+///
+/// Lazy detach: a busy submount cannot fail it, and nothing in the
+/// app's namespace can reach the old root afterwards; the kernel
+/// drops the last references when the namespace's processes exit.
+///
+/// **The path subtlety**: after the pivot the process root is the
+/// new root, so the *host* path `put_old` (`{scratch}/root/…`) no
+/// longer resolves — `{scratch}` lived under the old root. The old
+/// root sits at `<new_root>/.pivot-old` = `/.pivot-old` (the
+/// put_old dir's name, resolved from the new root). Detach via that
+/// new-root-relative path.
+pub(crate) fn detach_old_root(put_old: &str) -> Result<()> {
+    let name = std::path::Path::new(put_old)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let target = format!("/{}", name);
+    let tp = cstr(&target);
+    // SAFETY: `tp` is a valid NUL-terminated path; `target` resolves
+    // to the old root (the pivot moved it to the put_old basename
+    // under the new root). umount2(2) takes the path only — no fds
+    // or pointers are derived here.
+    let rc = unsafe { libc::umount2(tp.as_ptr().cast(), libc::MNT_DETACH) };
+    if rc != 0 {
+        bail!(
+            "umount2({target}, MNT_DETACH): {}",
+            io::Error::last_os_error()
+        );
+    }
+    // The put_old dir itself is gone with the detach; remove the
+    // empty dir from the new root (best-effort — a failure here
+    // leaves one empty dir, harmless).
+    let _ = std::fs::remove_dir(&target);
     Ok(())
 }
 
@@ -818,14 +917,34 @@ pub(crate) fn build_rootfs(cfg: &SandboxConfig, app_dir: Option<&str>) -> Result
     // skeleton `/opt` [host_trees] left unbound for it (see the
     // `skip` above); after bind_profile, before the swap.
     bind_app_dir(&root, &cfg.app_id, app_dir)?;
-    // 7) The swap: the assembled root becomes the process root.
-    //    Every bind source was resolved against the host root
-    //    before this; after it, the scratch — and everything the
-    //    host has that the app must not see — is unreachable by
-    //    path from the new root. That unreachability is the
-    //    isolation.
+    // 7) The swap: the assembled root becomes the process root
+    //    (`pivot_root`), **without** the old root's detach — the
+    //    detach is deferred to B (step 8 in `b_branch`), because the
+    //    kernel's userns procfs visibility rule (`mount_too_revealing`,
+    //    fs/namespace.c) refuses a fresh procfs in a user ns unless a
+    //    *fully-visible* procfs already exists in the namespace, and
+    //    the old root's copy is the only one that satisfies the check
+    //    (quality-sweep-2026-12-b.md #3 / S17). B mounts the fresh
+    //    procfs **while the old root is still mounted** (the check
+    //    passes), then detaches the old root. The split keeps both
+    //    invariants: the app's `/proc` is the **new pid ns** view (B,
+    //    PID 1 of the new pid ns, mounts it — A is still in the init
+    //    pid ns), and the old root is **removed from the mount table**
+    //    by the time the app execs, closing the classic chroot escape
+    //    (S17) by construction, not by caps.
+    //    Every bind source was resolved against the host root before
+    //    this; after it, the scratch — and everything the host has
+    //    that the app must not see — is unreachable by path, and (once
+    //    B detaches) gone from the namespace.
     chdir(&root)?;
-    chroot(".")?;
+    // `pivot_root` needs the put_old location as an empty dir
+    // *inside* the new root (the kernel requires new_root and
+    // put_old to be different mounts; put_old may be any dir under
+    // the new root, and the old root is moved onto it). B detaches
+    // it via the new-root-relative `/.pivot-old`.
+    let put_old = format!("{root}/.pivot-old");
+    std::fs::create_dir(&put_old).with_context(|| format!("creating {put_old}"))?;
+    pivot_root(&root, &put_old)?;
     Ok(())
 }
 

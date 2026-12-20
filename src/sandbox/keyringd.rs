@@ -79,7 +79,7 @@ const DAEMON_RUNTIME_DIR: &str = "/run/apse-keyringd";
 ///    keyed on the mounter's active pidns (`fs/proc/root.c`,
 ///    `FS_USERNS_MOUNT_RESTRICTED`);
 /// 3. **B** does the ipc/uts unshares, builds the rootfs (mounting its
-///    own procfs at `/proc` after the chroot), writes the exec context,
+///    own procfs at `/proc` after the pivot_root swap), writes the exec context,
 ///    applies the Landlock floor, spawns the two daemons as its own
 ///    children, and supervises them.
 ///
@@ -208,7 +208,7 @@ impl DaemonHost {
     /// any namespace work (every path is resolved against the host
     /// root here). The capability set is **not** built here: its
     /// grants include sandbox-only paths (`/run/apse-keyringd`) that
-    /// only exist after the rootfs build, so it is built post-chroot in
+    /// only exist after the rootfs build, so it is built post-swap in
     /// [`run`] (the app's pipeline builds its set in B after the build
     /// for the same reason).
     fn new(cfg: &Config) -> Result<Self> {
@@ -332,8 +332,8 @@ impl DaemonHost {
                     }
                 };
                 // Scratch teardown lives here, in A, *after* the reap:
-                // B has chrooted, so the host-side path no longer
-                // resolves; A never chroots.
+                // B has pivoted, so the host-side path no longer
+                // resolves; A never pivots.
                 let _ = std::fs::remove_dir_all(&self.scratch);
                 Ok(code)
             }
@@ -342,7 +342,7 @@ impl DaemonHost {
 
     /// The B side of the lifecycle: the new pidns's PID 1. Enters the
     /// remaining namespaces (ipc, uts), builds the rootfs (mounting its
-    /// own procfs at `/proc` after the chroot — the mount is permitted
+    /// own procfs at `/proc` after the pivot_root swap — the mount is permitted
     /// here and only here), writes the exec context, applies the
     /// Landlock floor, spawns the two daemons as its own children, and
     /// supervises them. Returns the exit code (or reports the error).
@@ -352,10 +352,10 @@ impl DaemonHost {
         userns::verify_locked(&self.creds)
             .context("verifying the locked credentials (keyring-daemon sandbox)")?;
 
-        // The rootfs build + the swap (ends in chdir+chroot).
+        // The rootfs build + the swap (ends in chdir+pivot_root+detach).
         self.build_rootfs()?;
 
-        // The per-daemon capability sets, built **post-chroot**: the
+        // The per-daemon capability sets, built **post-swap**: the
         // grants include sandbox-only paths (`/run/apse-keyringd`) that
         // only exist now. Landlock matches inodes, so each set is keyed
         // on what that daemon will open; each daemon child applies
@@ -393,14 +393,14 @@ impl DaemonHost {
         }
 
         let code = self.supervise(&mut bus, &mut keyring);
-        // No scratch teardown here: B is chrooted by now, so the
+        // No scratch teardown here: B has pivoted by now, so the
         // host-side path no longer resolves — A removes it after the
         // reap (see `run`).
         Ok(code)
     }
 
     /// The minimal whitelist rootfs (the plan's §5 reductions), ending
-    /// in `chdir` + `chroot(".")`.
+    /// in `chdir` + `pivot_root` + detach.
     fn build_rootfs(&self) -> Result<()> {
         let scratch = self.scratch.to_string_lossy().into_owned();
         let root = format!("{scratch}/root");
@@ -466,8 +466,8 @@ impl DaemonHost {
         // 6) `/run`: a fresh tmpfs holding the daemons' dedicated
         //    runtime dir (0700). `XDG_RUNTIME_DIR` points here (the
         //    absolute `/run/apse-keyringd` the daemons see — but the
-        //    build runs **before** the chroot, so the dir is created
-        //    at its pre-chroot path: the absolute one would resolve
+        //    build runs **before** the swap, so the dir is created
+        //    at its pre-swap path: the absolute one would resolve
         //    against the *host's* `/run` and fail EACCES).
         mounts::mount("none", &format!("{root}/run"), "tmpfs", 0, "mode=755")
             .context("mounting the daemon /run tmpfs")?;
@@ -524,8 +524,8 @@ impl DaemonHost {
         //    instance dir, which would leak `wayland-1`, `dconf/`,
         //    `etc/` into the daemon's reach (§4).
         //
-        //    The build runs **before** the chroot, so every *target*
-        //    here is the pre-chroot `{root}<sandbox path>`; the
+        //    The build runs **before** the swap, so every *target*
+        //    here is the pre-swap `{root}<sandbox path>`; the
         //    sources are host-side.
         let bus_target = format!(
             "{root}{}",
@@ -543,9 +543,9 @@ impl DaemonHost {
             },
         )?;
         // The keyring dir: the host source is an absolute host path
-        // (already correct pre-chroot); the target is the same string
+        // (already correct pre-swap); the target is the same string
         // prefixed with the root (it becomes the identical absolute
-        // path after the chroot).
+        // path after the swap).
         let kr_target = format!("{root}{}", self.keyring_dir);
         std::fs::create_dir_all(&kr_target).with_context(|| {
             format!("creating the keyring dir {kr_target} in the daemon rootfs",)
@@ -559,17 +559,28 @@ impl DaemonHost {
             },
         )?;
 
-        // 9) The swap: the assembled root becomes the process root.
-        //    Every bind source above was resolved against the host root
-        //    before this; after it the host is unreachable by path.
+        // 9) The swap, first half: the assembled root becomes the
+        //    process root (`pivot_root`, **no detach** — the same
+        //    split swap the app's rootfs build uses, quality-sweep-
+        //    2026-12-b.md #3 / S17; the old `chroot(".")` left the
+        //    host mount reachable by the classic chroot escape).
+        //    Every bind source above was resolved against the host
+        //    root before this; after it the host is unreachable by
+        //    path, and the detach (step 11) removes it from the
+        //    namespace's mount table.
         mounts::chdir(&root)?;
-        mounts::chroot(".")?;
+        let put_old = format!("{root}/.pivot-old");
+        std::fs::create_dir(&put_old).with_context(|| format!("creating {put_old}"))?;
+        mounts::pivot_root(&root, &put_old)?;
 
         // 10) `/proc`: a **fresh namespaced procfs** mounted **after**
-        //     the chroot at the absolute `/proc` — a procfs mount on a
+        //     the swap at the absolute `/proc` — a procfs mount on a
         //     subdir of the *host* root is EPERM (the rootless-container
         //     pattern), and `/proc/self/attr/*` must exist for the
-        //     exec-context write.
+        //     exec-context write. Mounted **before** the detach (step
+        //     11): the kernel's userns procfs visibility rule only
+        //     allows the fresh mount while the old root's procfs copy
+        //     still satisfies the check.
         mounts::mount(
             "proc",
             "/proc",
@@ -578,6 +589,13 @@ impl DaemonHost {
             "",
         )
         .context("mounting the daemon /proc procfs")?;
+
+        // 11) The swap, second half: detach the old root from the
+        //     namespace's mount table (`umount2(MNT_DETACH)`), via the
+        //     new-root-relative `/.pivot-old` (the host path no longer
+        //     resolves after the pivot). After this the host is gone
+        //     from the namespace, not merely unreachable by path.
+        mounts::detach_old_root(&put_old).context("detaching the daemon's old root")?;
         Ok(())
     }
 
@@ -1279,7 +1297,7 @@ fn write_machine_id(path: &str, cfg: &Config) -> Result<()> {
 /// `/proc/sys/kernel/*`; Landlock resolves the path itself, so an
 /// absent `/proc` mount just denies the read, no deadlock — and the
 /// dedicated runtime dir (the control dir's home; created in the
-/// rootfs build, post-chroot, so the guard keeps the function total).
+/// rootfs build, post-swap, so the guard keeps the function total).
 ///
 /// Deliberately **Landlock-only** — the seccomp *notify* filter is not
 /// installed (no supervisor; see the module docs + LESSONS #113).
@@ -1369,12 +1387,12 @@ fn home_dir() -> Result<String> {
 
 /// The daemon rootfs's minimal identity files: `/etc/passwd` +
 /// `/etc/group`, each carrying **only the run's own uid/gid** (host
-/// values read here, pre-chroot; a synthetic entry when the NSS
+/// values read here, pre-swap; a synthetic entry when the NSS
 /// lookup fails — the daemons need the numeric identity, not the
 /// name). `dbus-daemon` does one `getpwuid_r` on the connection path
 /// (dbus-userdb.c:308); a failing lookup closes the handshake.
 fn write_identity_files(root: &str) -> Result<()> {
-    // The host's name for the run's uid, read *before* any chroot.
+    // The host's name for the run's uid, read *before* any pivot.
     // On an NSS-backed id the lookup can fail; the synthetic fallback
     // keeps the file total — dbus needs the numeric identity, not
     // the name.

@@ -661,10 +661,20 @@ fn b_branch(state: RunState) -> ! {
         if state.config.network == namespaces::NetworkMode::None {
             namespaces::enter_netns()?;
         }
-        // The fresh procfs must be mounted by B, the
-        // member of the new pid ns, so the view is
-        // namespaced (the app is PID 1).
-        mounts::mount_namespaced()?;
+        // The root swap's second half (quality-sweep-2026-12-b.md
+        // #3 / S17): the build (A) did `pivot_root` **without** the
+        // old root's detach; B mounts the fresh procfs **now** — the
+        // old root is still mounted, so the kernel's userns procfs
+        // visibility rule (`mount_too_revealing`) is satisfied — and
+        // only then detaches the old root. The procfs view is the
+        // **new pid ns** (B is PID 1 of it; the mount is keyed on the
+        // mounter's active pid ns, `fs/proc/root.c`), and by the time
+        // the app execs the old root is gone from the mount table —
+        // the classic chroot escape (S17) has nothing to walk back
+        // to. The mount must precede `verify_locked`, which reads
+        // `/proc/self/status`.
+        mounts::mount_namespaced().context("mounting the fresh procfs")?;
+        mounts::detach_old_root("/.pivot-old").context("detaching the old root")?;
         userns::verify_locked(&state.creds)?;
         // The app's CWD (decision #43): the inherited CWD is the
         // host's launch dir, which no longer resolves once the
@@ -859,7 +869,7 @@ fn s_branch(state: RunState, child: Pid) -> Result<i32> {
                 Ok(caps) => {
                     let stop2 = Arc::clone(&stop);
                     // decision #63: the chroot path translation —
-                    // the app's chrooted openats resolve through
+                    // the app's root-swapped openats resolve through
                     // /proc to the host-side scratch path; the
                     // supervisor strips this prefix before the
                     // coverage check. Same string the build used

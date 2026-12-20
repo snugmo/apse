@@ -215,12 +215,20 @@ assembles:
     `/usr/local/share/apse/apps` (the system tier) — configurable via
     `app_dir_tiers` in `~/.config/apse/config.toml`. So an app
     extracted to the convention needs **no `app_dir` at all**.
-11. **The swap**: `A` `chdir`s into the new root and `chroot`s on it.
-    Every bind was resolved against the host's root before this step;
-    after it, the scratch — and `/var`, `/boot`, `/srv`, `/media`,
-    `/mnt`, `/root`, every other user's home — is unreachable by path.
-    *That* is the isolation the old mask step used to provide, only the
-    protected trees are now **absent** rather than empty.
+11. **The swap**: `A` `chdir`s into the new root and `pivot_root`s on
+    it (the old root is moved aside, **not yet detached**); `B` — PID 1
+    of the new pid ns — mounts the fresh namespaced `/proc` over the
+    plain skeleton dir (the rootless-container pattern; the mount is
+    permitted only while the old root's procfs copy still satisfies the
+    kernel's userns visibility rule), then `umount2(MNT_DETACH)`es the
+    old root. Every bind was resolved against the host's root before
+    this step; after it, the scratch — and `/var`, `/boot`, `/srv`,
+    `/media`, `/mnt`, `/root`, every other user's home — is gone from
+    the namespace's mount table, not merely unreachable by path (the
+    `pivot_root` + detach form, security review S17 — the classic chroot
+    escape has nothing to walk back to). *That* is the isolation the old
+    mask step used to provide, only the protected trees are now
+    **absent** rather than empty.
 
 On top of the filesystem view, the **nono policy** (built identically in
 `S` and re-run in `B` from one pure function, so the two cannot

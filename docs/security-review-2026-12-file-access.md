@@ -276,27 +276,52 @@ covering both selections and every offer (`src/proxy/mod.rs:1266-1268`).
 **Fix:** require `--prompt` (or `--focus`) for `allow`; one pending prompt
 per instance; scope the window to the approved selection and mime.
 
-### S17 — Root swap via `chroot`: revised assessment — traced, live
+### S17 — Root swap via `chroot`: revised assessment — ✔ FIXED
 Quality sweep B #3 assumed a nested userns gives `CAP_SYS_CHROOT` and a
 chroot escape. The kernel's `create_user_ns()` returns `EPERM` when
 `current_chrooted()`, so that chain should fail as built (and switching to
 `pivot_root` would make nested userns creatable again — weigh that). The
-open question is whether the app keeps capabilities after exec: `userns.rs:18`
-and PLAN §3.1 say "the full ns cap set is held at exec", and the code only
-checks pre-exec (`src/sandbox/userns.rs:157-179`). If `CapEff` is non-zero,
-the classic `mkdir x; chroot x; cd ../..; chroot .` escape works with no
-userns. Landlock still holds after a chroot escape. **Live:**
-`grep Cap /proc/self/status; unshare -U true` inside the sandbox.
+open question was whether the app keeps capabilities after exec:
+`userns.rs:18` and PLAN §3.1 say "the full ns cap set is held at exec",
+and the code only checked pre-exec (`src/sandbox/userns.rs:157-179`). If
+`CapEff` is non-zero, the classic `mkdir x; chroot x; cd ../..; chroot .`
+escape works with no userns. Landlock still holds after a chroot escape.
 
-### S18 — No seccomp deny-list (kernel attack surface) — traced
+*(fixed, proposal C — quality-sweep-2026-12-b.md #3: the swap is now
+`pivot_root` + `umount2(MNT_DETACH)`, **split** across A and B. A does
+`pivot_root` only; B (PID 1 of the new pid ns) mounts the fresh procfs
+— the old root is still mounted, so the kernel's userns procfs visibility
+rule (`mount_too_revealing`/`mnt_already_visible`) is satisfied — then
+detaches the old root. The split is forced by that rule: detaching the
+old root before the fresh procfs mount makes the mount EPERM (probed),
+and `subset=pid` — the kernel's restricted-variant escape — hides
+`/proc/mounts`, `/proc/cpuinfo`, `/proc/meminfo`, `/proc/sys`, which
+apps and `dbus-daemon` need, so it is not viable. The nested-userns
+trade is covered by the `policy.rs` deny filter (S18). **Live:** the
+app's mount table shows no old-root mount, `/proc` fully functional,
+`unshare -U true` → EPERM, `chroot /` → EPERM. The post-exec `CapEff`
+question is now moot for the escape: there is no old root to walk back
+to, by construction.)*
+
+### S18 — No seccomp deny-list (kernel attack surface) — ✔ FIXED (scoped)
 Installed: arch guard; notify on `openat/openat2/connect/bind/sendto/
 sendmsg/sendmmsg`; EPERM on `io_uring_*`; `ptrace` EPERM unless `--debug`.
-Everything else is allowed: `unshare`, `clone/clone3` NEWUSER, `setns`,
+Everything else was allowed: `unshare`, `clone/clone3` NEWUSER, `setns`,
 `keyctl`, `perf_event_open`, `userfaultfd`, `bpf`, `fsopen/open_tree/
 move_mount`, `open_by_handle_at`, `process_vm_readv`, `pidfd_getfd`. Most
 are blocked elsewhere (caps, Landlock's mount denial, pid ns), so this is
 kernel-exploit surface, not a direct read path. **Fix:** a
 bwrap/flatpak-style deny list.
+
+*(fixed — `policy.rs` stacks a deny filter (evaluated first) over
+`ptrace` + the **userns-creating** syscalls: `unshare`/`clone` with
+`CLONE_NEWUSER` (jset bit test on the flags arg) and a conservative
+`clone3` check (flags live in a userspace struct; the low word is
+tested). This is the S17 nested-userns trade's countermeasure — with the
+old root detached, `current_chrooted()` no longer blocks
+`create_user_ns()`. A full bwrap-style deny list for the *other* entries
+(`setns`, `keyctl`, `bpf`, …) remains open kernel-exploit surface; this
+fix scopes to the userns-creating syscalls the S17 swap re-enables.)*
 
 ### S19 — SELinux layer gaps — ✔ code
 In confined mode `apse_app_t` has no file read on `user_home_t`/

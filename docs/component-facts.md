@@ -78,12 +78,16 @@ pending canonicalization; when editing one, update the other.)*
   policy, not from mount flags. The build scratch lives on
   `/var/tmp/.apse/<inst>` (a `0700` dir, decision #28) and carries
   the per-instance runtime dir and the per-app state tree to the side
-  before the rebuild. The build ends with `chdir` + `chroot(".")` into
-  the new root: every bind was resolved against the host root before
-  the swap, and after it the scratch (and `/var`, `/boot`, `/srv`,
-  `/media`, `/mnt`, `/root`, other users' homes) is unreachable by
-  path — *that* is the isolation. B mounts the namespaced `/proc` over
-  the plain skeleton dir (the rootless-container pattern). The
+  before the rebuild. The build ends with `chdir` + `pivot_root` into
+  the new root (the old root moved aside, **not yet detached**): every
+  bind was resolved against the host root before the swap. B (PID 1 of
+  the new pid ns) mounts the namespaced `/proc` over the plain skeleton
+  dir (the rootless-container pattern — permitted only while the old
+  root's procfs copy satisfies the kernel's userns visibility rule),
+  then `umount2(MNT_DETACH)`es the old root: after that the scratch
+  (and `/var`, `/boot`, `/srv`, `/media`, `/mnt`, `/root`, other users'
+  homes) is **gone from the mount table**, not merely unreachable by
+  path (the `pivot_root` + detach form, S17) — *that* is the isolation. The
   combined seccomp-notify + Landlock floor is applied three-stage in
   B pre-exec (decision #27); B blocks on A's verdict before exec
   (decision #26); S services the listener (auto-deny, decision #25).

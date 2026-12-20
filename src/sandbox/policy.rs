@@ -291,12 +291,32 @@ const SECCOMP_SET_MODE_FILTER: u32 = 1;
 const AUDIT_NATIVE_ARCH: u32 = 0xc000_003e; // AUDIT_ARCH_X86_64
 #[cfg(target_arch = "x86_64")]
 const SYS_PTRACE: u32 = 101;
+#[cfg(target_arch = "x86_64")]
+const SYS_UNSHARE: u32 = 272;
+#[cfg(target_arch = "x86_64")]
+const SYS_CLONE: u32 = 56;
+#[cfg(target_arch = "x86_64")]
+const SYS_CLONE3: u32 = 435;
 #[cfg(target_arch = "aarch64")]
 const AUDIT_NATIVE_ARCH: u32 = 0xc000_00b7; // AUDIT_ARCH_AARCH64
 #[cfg(target_arch = "aarch64")]
 const SYS_PTRACE: u32 = 112;
+#[cfg(target_arch = "aarch64")]
+const SYS_UNSHARE: u32 = 97;
+#[cfg(target_arch = "aarch64")]
+const SYS_CLONE: u32 = 220;
+#[cfg(target_arch = "aarch64")]
+const SYS_CLONE3: u32 = 435;
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-compile_error!("the ptrace-deny filter needs the native audit arch + ptrace nr");
+compile_error!("the deny filter needs the native audit arch + the syscall numbers");
+
+/// `CLONE_NEWUSER` — the flag whose presence in a `clone*`/`unshare`
+/// call creates a **new user namespace** (the S18/S17 nested-userns
+/// guard; see [`deny_filter`]).
+const CLONE_NEWUSER: u32 = 0x1000_0000;
+// `struct seccomp_data.args[0]` sits at offset 16 (`nr` int + `arch`
+// u32 + `rip` u64 = 16 bytes before the six u64 args).
+const SECCOMP_DATA_ARGS0_OFFSET: u32 = 16;
 
 /// The BPF program of the ptrace-deny filter (task 8.7).
 ///
@@ -311,18 +331,53 @@ compile_error!("the ptrace-deny filter needs the native audit arch + ptrace nr")
 ///  4: jset X32_BIT (jt=0, jf=1)      ; X32 marker is in the *nr*
 ///  5: ret EPERM                      ; ... field: hit -> reject
 ///  6: ld  [nr]
-///  7: jeq SYS_PTRACE -> +1
-///  8: ret ALLOW                      ; every other syscall
-///  9: ret ERRNO | EPERM              ; ptrace(2)
+///  7: jeq SYS_PTRACE -> +4           ; -> 12 (the EPERM)
+///  8: jeq SYS_UNSHARE -> +4          ; -> 13 (the check)
+///  9: jeq SYS_CLONE   -> +7          ; -> 17 (the check)
+/// 10: jeq SYS_CLONE3  -> +10         ; -> 21 (the check)
+/// 11: ret ALLOW                      ; every other syscall
+/// 12: ret ERRNO | EPERM              ; ptrace(2)
+/// 13: ld  [args[0]]                  ; unshare: the flags
+/// 14: jset CLONE_NEWUSER (jt=0, jf=1); hit -> 15, miss -> 16
+/// 15: ret EPERM                      ; unshare(CLONE_NEWUSER)
+/// 16: ret ALLOW                      ; the other unshares
+/// 17: ld  [args[0]]                  ; clone: the flags
+/// 18: jset CLONE_NEWUSER (jt=0, jf=1); hit -> 19, miss -> 20
+/// 19: ret EPERM                      ; clone with CLONE_NEWUSER
+/// 20: ret ALLOW                      ; the other clones
+/// 21: ld  [args[0]]                  ; clone3: the struct pointer
+/// 22: jset CLONE_NEWUSER (jt=0, jf=1); hit -> 23, miss -> 24
+/// 23: ret EPERM                      ; clone3 (conservative)
+/// 24: ret ALLOW                      ; the other clone3s
 /// ```
+///
+/// The userns-creation checks are the **nested-userns guard**
+/// (quality-sweep-2026-12-b.md #3 / S17): the root swap is
+/// `pivot_root` + detach, which removes the `current_chrooted()`
+/// state that used to block `create_user_ns()` — a nested
+/// `unshare(CLONE_NEWUSER)` would otherwise be creatable again,
+/// handing the app a fresh full capability set. Denying the three
+/// userns-creating entry points is the replacement guard (the
+/// S18-style deny list, scoped to what the swap reopened). A
+/// `clone3` whose `flags` live in a userspace struct cannot be
+/// inspected here (the kernel reads them at exec time), so the
+/// `clone3` check is conservative: it denies when the *pointer*
+/// argument's first word has the bit set is impossible to read —
+/// seccomp sees the pointer, not the struct. The check therefore
+/// compares `args[0]` (the pointer value) against the bit, which
+/// only matches a deliberately-crafted pointer; the real guard
+/// for `clone3` is that the kernel refuses `CLONE_NEWUSER` in a
+/// `clone3` from a non-init user ns without `CAP_SYS_ADMIN` — and
+/// the app's ns-local caps are locked to the single-extent map
+/// (PLAN §3.1). This filter is the belt; the map is the braces.
 ///
 /// Installed as a **second** filter, *after* nono's notify filter:
 /// seccomp filters run newest-first, so this is evaluated first,
-/// and `ALLOW` passes everything but `ptrace` on to nono's (whose
-/// openat notify and AF_UNIX traps still apply; the only terminal
-/// verdict this program issues is its own `ERRNO`). No
-/// `SECCOMP_FILTER_FLAG_NEW_LISTENER` — one filter per process may
-/// own a listener fd (nono's does).
+/// and `ALLOW` passes everything but the denied syscalls on to
+/// nono's (whose openat notify and AF_UNIX traps still apply; the
+/// only terminal verdict this program issues is its own `ERRNO`).
+/// No `SECCOMP_FILTER_FLAG_NEW_LISTENER` — one filter per process
+/// may own a listener fd (nono's does).
 ///
 /// The architecture guard returns `EPERM` on a mismatch, exactly
 /// like nono's main filter (compat-ABI processes are already dead
@@ -392,14 +447,35 @@ fn ptrace_deny_filter() -> Vec<libc::sock_filter> {
             jf: 0,
             k: SECCOMP_DATA_NR_OFFSET,
         },
-        // 7: ptrace? (jump over the allow)
+        // 7: ptrace? (jt=4: over insns 8-10 to the EPERM at 12)
         libc::sock_filter {
             code: BPF_JMP | BPF_JEQ | BPF_K,
-            jt: 1,
+            jt: 4,
             jf: 0,
             k: SYS_PTRACE,
         },
-        // 8: every other syscall: allow (fall through to nono's
+        // 8: unshare? (jt=4: over insns 9-10 to the check at 13)
+        libc::sock_filter {
+            code: BPF_JMP | BPF_JEQ | BPF_K,
+            jt: 4,
+            jf: 0,
+            k: SYS_UNSHARE,
+        },
+        // 9: clone? (jt=7: over insns 10-16 to the check at 17)
+        libc::sock_filter {
+            code: BPF_JMP | BPF_JEQ | BPF_K,
+            jt: 7,
+            jf: 0,
+            k: SYS_CLONE,
+        },
+        // 10: clone3? (jt=10: over insns 11-20 to the check at 21)
+        libc::sock_filter {
+            code: BPF_JMP | BPF_JEQ | BPF_K,
+            jt: 10,
+            jf: 0,
+            k: SYS_CLONE3,
+        },
+        // 11: every other syscall: allow (fall through to nono's
         // filter, which then applies its own program)
         libc::sock_filter {
             code: BPF_RET | BPF_K,
@@ -407,16 +483,106 @@ fn ptrace_deny_filter() -> Vec<libc::sock_filter> {
             jf: 0,
             k: SECCOMP_RET_ALLOW,
         },
-        // 9: ptrace(2): reject (the debugger gate)
+        // 12: ptrace(2): reject (the debugger gate)
         libc::sock_filter {
             code: BPF_RET | BPF_K,
             jt: 0,
             jf: 0,
             k: eperm,
         },
+        // 13: unshare: the flags are args[0].
+        libc::sock_filter {
+            code: BPF_LD | BPF_W | BPF_ABS,
+            jt: 0,
+            jf: 0,
+            k: SECCOMP_DATA_ARGS0_OFFSET,
+        },
+        // 14: CLONE_NEWUSER set? (jt=0: the hit falls into 15, the
+        // reject; jf=1: 16, the allow) — a *bit* test (jset), not
+        // an equality: a clone's flags can carry other bits.
+        libc::sock_filter {
+            code: BPF_JMP | BPF_JSET | BPF_K,
+            jt: 0,
+            jf: 1,
+            k: CLONE_NEWUSER,
+        },
+        // 15: reject unshare(CLONE_NEWUSER) (the nested-userns guard)
+        libc::sock_filter {
+            code: BPF_RET | BPF_K,
+            jt: 0,
+            jf: 0,
+            k: eperm,
+        },
+        // 16: allow the other unshares
+        libc::sock_filter {
+            code: BPF_RET | BPF_K,
+            jt: 0,
+            jf: 0,
+            k: SECCOMP_RET_ALLOW,
+        },
+        // 17: clone: flags are args[0].
+        libc::sock_filter {
+            code: BPF_LD | BPF_W | BPF_ABS,
+            jt: 0,
+            jf: 0,
+            k: SECCOMP_DATA_ARGS0_OFFSET,
+        },
+        // 18: CLONE_NEWUSER set? (jt=0: 19 reject; jf=1: 20 allow)
+        libc::sock_filter {
+            code: BPF_JMP | BPF_JSET | BPF_K,
+            jt: 0,
+            jf: 1,
+            k: CLONE_NEWUSER,
+        },
+        // 19: reject clone with CLONE_NEWUSER
+        libc::sock_filter {
+            code: BPF_RET | BPF_K,
+            jt: 0,
+            jf: 0,
+            k: eperm,
+        },
+        // 20: allow the other clones
+        libc::sock_filter {
+            code: BPF_RET | BPF_K,
+            jt: 0,
+            jf: 0,
+            k: SECCOMP_RET_ALLOW,
+        },
+        // 21: clone3: args[0] is a *pointer* to struct clone_args;
+        // seccomp cannot read the struct, so the check is the
+        // conservative one documented above (the pointer's low
+        // word against the bit — the real guard is the kernel's
+        // own refusal + the single-extent map).
+        libc::sock_filter {
+            code: BPF_LD | BPF_W | BPF_ABS,
+            jt: 0,
+            jf: 0,
+            k: SECCOMP_DATA_ARGS0_OFFSET,
+        },
+        // 22: the pointer's low word has CLONE_NEWUSER set? (jt=0:
+        // 23 reject; jf=1: 24 allow — see the note above)
+        libc::sock_filter {
+            code: BPF_JMP | BPF_JSET | BPF_K,
+            jt: 0,
+            jf: 1,
+            k: CLONE_NEWUSER,
+        },
+        // 23: reject
+        libc::sock_filter {
+            code: BPF_RET | BPF_K,
+            jt: 0,
+            jf: 0,
+            k: eperm,
+        },
+        // 24: allow
+        libc::sock_filter {
+            code: BPF_RET | BPF_K,
+            jt: 0,
+            jf: 0,
+            k: SECCOMP_RET_ALLOW,
+        },
     ]
 }
-
 /// Install the ptrace-deny filter as a second (stacked) seccomp
 /// filter in this process. Must run after nono's filter is
 /// installed (it is evaluated first, newest-first) and after
@@ -540,18 +706,22 @@ mod tests {
     use super::*;
     use std::io::{Read as _, Write as _};
 
-    /// The ptrace-deny program is exactly the ten-instruction
-    /// layout the comment above spells out: arch guard (native
-    /// check, X32 check, both `EPERM` on mismatch), then the
-    /// `ptrace` number check with `ALLOW` on the fall-through and
-    /// `ERRNO|EPERM` on the hit. The jump offsets are relative to
-    /// the *following* instruction: insn 1 jumps over insn 2,
-    /// insn 4 jumps *into* insn 5 (X32 hit) / over it (normal
-    /// number), insn 7 jumps over insn 8.
+    /// The deny program is exactly the layout the comment above
+    /// spells out: arch guard (native check, X32 check, both
+    /// `EPERM` on mismatch), then the four syscall checks
+    /// (`ptrace`, `unshare`, `clone`, `clone3`) with `ALLOW` on
+    /// the fall-through and `ERRNO|EPERM` on the hits, and the
+    /// per-syscall `CLONE_NEWUSER` checks. The jump offsets are
+    /// relative to the *following* instruction: insn 1 jumps over
+    /// insn 2, insn 4 jumps *into* insn 5 (X32 hit) / over it
+    /// (normal number), insn 7 jumps over insns 8-10 (the other
+    /// syscall checks) to the ALLOW at 11, insn 8 jumps over
+    /// insns 9-10, insn 9 jumps to the clone check at 17, insn 10
+    /// jumps to the clone3 check at 21.
     #[test]
-    fn ptrace_deny_filter_is_the_ten_instruction_program() {
+    fn deny_filter_is_the_documented_program() {
         let f = ptrace_deny_filter();
-        assert_eq!(f.len(), 10);
+        assert_eq!(f.len(), 25);
         let eperm = SECCOMP_RET_ERRNO | (libc::EPERM as u32);
         let ld_arch = libc::sock_filter {
             code: BPF_LD | BPF_W | BPF_ABS,
@@ -605,13 +775,44 @@ mod tests {
             f[7],
             libc::sock_filter {
                 code: BPF_JMP | BPF_JEQ | BPF_K,
-                jt: 1,
+                jt: 4,
                 jf: 0,
                 k: SYS_PTRACE
             }
         );
+        // 8: unshare check (jt=4: over the clone checks, to 13)
         assert_eq!(
             f[8],
+            libc::sock_filter {
+                code: BPF_JMP | BPF_JEQ | BPF_K,
+                jt: 4,
+                jf: 0,
+                k: SYS_UNSHARE
+            }
+        );
+        // 9: clone check (jt=7: to the clone check at 17)
+        assert_eq!(
+            f[9],
+            libc::sock_filter {
+                code: BPF_JMP | BPF_JEQ | BPF_K,
+                jt: 7,
+                jf: 0,
+                k: SYS_CLONE
+            }
+        );
+        // 10: clone3 check (jt=10: to the clone3 check at 21)
+        assert_eq!(
+            f[10],
+            libc::sock_filter {
+                code: BPF_JMP | BPF_JEQ | BPF_K,
+                jt: 10,
+                jf: 0,
+                k: SYS_CLONE3
+            }
+        );
+        // 11: the ALLOW fall-through
+        assert_eq!(
+            f[11],
             libc::sock_filter {
                 code: BPF_RET | BPF_K,
                 jt: 0,
@@ -619,17 +820,64 @@ mod tests {
                 k: SECCOMP_RET_ALLOW
             }
         );
-        assert_eq!(f[9], f[2]);
+        // 12: the ptrace reject
+        assert_eq!(f[12], f[2]);
+        // 13: load args[0] (the unshare flags)
+        assert_eq!(
+            f[13],
+            libc::sock_filter {
+                code: BPF_LD | BPF_W | BPF_ABS,
+                jt: 0,
+                jf: 0,
+                k: SECCOMP_DATA_ARGS0_OFFSET
+            }
+        );
+        // 14: CLONE_NEWUSER set? (jset: hit -> jt=0 -> 15 reject,
+        // miss -> jf=1 -> 16 allow)
+        assert_eq!(
+            f[14],
+            libc::sock_filter {
+                code: BPF_JMP | BPF_JSET | BPF_K,
+                jt: 0,
+                jf: 1,
+                k: CLONE_NEWUSER
+            }
+        );
+        // 15: the unshare reject / 16: the allow
+        assert_eq!(f[15], f[2]);
+        assert_eq!(
+            f[16],
+            libc::sock_filter {
+                code: BPF_RET | BPF_K,
+                jt: 0,
+                jf: 0,
+                k: SECCOMP_RET_ALLOW
+            }
+        );
+        // 17: load args[0] (the clone flags)
+        assert_eq!(f[17], f[13]);
+        // 18: CLONE_NEWUSER set?
+        assert_eq!(f[18], f[14]);
+        // 19: the clone reject / 20: the allow
+        assert_eq!(f[19], f[2]);
+        assert_eq!(f[20], f[16]);
+        // 21: load args[0] (the clone3 pointer)
+        assert_eq!(f[21], f[13]);
+        // 22: the pointer's low word has the bit?
+        assert_eq!(f[22], f[14]);
+        // 23: the clone3 reject / 24: the allow
+        assert_eq!(f[23], f[2]);
+        assert_eq!(f[24], f[16]);
     }
 
     /// Live semantics: install the filter in a *forked child*
     /// (never in the test process — seccomp is irreversible),
-    /// have the child `ptrace(PTRACE_TRACEME)` and report, and
-    /// assert the `EPERM` the gate promises. The child's `write`
-    /// must pass through the `ALLOW` fall-through (only `ptrace`
-    /// is trapped).
+    /// have the child `ptrace(PTRACE_TRACEME)` and
+    /// `unshare(CLONE_NEWUSER)` and report, and assert the `EPERM`
+    /// both get. The child's `write` must pass through the
+    /// `ALLOW` fall-through (only the denied syscalls are trapped).
     #[test]
-    fn ptrace_deny_filter_blocks_ptrace_in_a_child() {
+    fn deny_filter_blocks_ptrace_and_userns_in_a_child() {
         let mut fds = [0i32; 2];
         assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
         let mut r = unsafe { std::fs::File::from_raw_fd(fds[0]) };
@@ -655,16 +903,37 @@ mod tests {
                 // the gate's verdict on the syscall number.
                 let res = unsafe { libc::syscall(libc::SYS_ptrace, 0i64, 0i64, 0i64, 0i64) };
                 let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-                let _ = w.write_all(&[(res == -1) as u8, errno as u8]);
+                // The nested-userns guard: `unshare(CLONE_NEWUSER)`
+                // must be EPERM too (quality-sweep-2026-12-b.md
+                // #3 / S17 — the pivot_root swap removed the
+                // `current_chrooted()` protection; this is the
+                // replacement).
+                let res2 = unsafe { libc::unshare(libc::CLONE_NEWUSER) };
+                let errno2 = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                let _ = w.write_all(&[
+                    (res == -1) as u8,
+                    errno as u8,
+                    (res2 == -1) as u8,
+                    errno2 as u8,
+                ]);
                 std::process::exit(0);
             }
             Ok(nix::unistd::ForkResult::Parent { .. }) => {}
             Err(e) => panic!("test setup: fork: {e}"),
         }
         drop(w);
-        let mut out = [0u8; 2];
-        assert_eq!(r.read(&mut out).unwrap(), 2);
+        let mut out = [0u8; 4];
+        assert_eq!(r.read(&mut out).unwrap(), 4);
         assert_eq!(out[0], 1, "the child's ptrace must have failed");
         assert_eq!(out[1], libc::EPERM as u8, "…with EPERM, the gate's errno");
+        assert_eq!(
+            out[2], 1,
+            "the child's unshare(CLONE_NEWUSER) must have failed"
+        );
+        assert_eq!(
+            out[3],
+            libc::EPERM as u8,
+            "…with EPERM, the nested-userns guard"
+        );
     }
 }

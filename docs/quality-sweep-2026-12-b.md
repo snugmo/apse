@@ -52,19 +52,37 @@ verify before fixing.
    app's private home, read-write, under one app id. `resolve_app_dir`
    likewise joins `{tier}/..`. Its doc ("the dir name carries no
    traversal") is false. Fix: reject `.`, `..`, and a leading `.`.
-3. **✔ (code) `src/sandbox/mounts.rs:827` — the root swap is
-   `chroot(".")`, not `pivot_root` + detach.** The host root stays mounted
-   in A/B's mount namespace. In unconfined mode a nested
-   `unshare(CLONE_NEWUSER)` is not blocked (the stacked seccomp filter
-   does not trap it; only `apse_t` gets `user_namespace create` in the
-   policy), giving the app `CAP_SYS_CHROOT` and the classic chroot
-   escape. Landlock still holds (inode rules), but the "unreachability is
-   the isolation" claim overstates it. Fix: `pivot_root` +
-   `umount2(old, MNT_DETACH)`, or deny `CLONE_NEWUSER` in the filter.
-   (The escape chain is the reviewer's; the code shape is confirmed.)
-   **Revised** in `docs/security-review-2026-12-file-access.md` S17: the
-   kernel refuses nested userns creation to a chrooted process, so the
-   chain as stated should fail; the open question is post-exec `CapEff`.
+3. **✔ FIXED `src/sandbox/mounts.rs` — the root swap was `chroot(".")`,
+   not `pivot_root` + detach.** The host root stayed mounted in A/B's
+   mount namespace. In unconfined mode a nested `unshare(CLONE_NEWUSER)`
+   was not blocked (the stacked seccomp filter did not trap it; only
+   `apse_t` gets `user_namespace create` in the policy), giving the app
+   `CAP_SYS_CHROOT` and the classic chroot escape. Landlock still held
+   (inode rules), but the "unreachability is the isolation" claim
+   overstated it. **Revised** in
+   `docs/security-review-2026-12-file-access.md` S17: the kernel
+   refuses nested userns creation to a chrooted process, so the chain
+   as stated should fail; the open question is post-exec `CapEff`.
+   *(fixed, proposal C: (1) `policy.rs` stacks a deny filter over
+   `ptrace` + the userns-creating syscalls (`unshare`/`clone`/`clone3`
+   with `CLONE_NEWUSER`), tested; (2) the swap is now `pivot_root` +
+   `umount2(MNT_DETACH)` — but **split**: A does `pivot_root` only, B
+   mounts the fresh procfs, then B detaches the old root. The split is
+   forced by the kernel's userns procfs visibility rule
+   (`mount_too_revealing`/`mnt_already_visible`, fs/namespace.c): a
+   fresh procfs in a non-init userns may only be mounted while a
+   *fully-visible* procfs exists in the namespace, and the old root's
+   copy is the only one that satisfies the check — detaching it before
+   the fresh mount makes the mount EPERM. Mounting it after the pivot
+   (old root still present) and detaching after keeps both invariants:
+   the app's `/proc` is the **new pid ns** view (B, PID 1 of it, mounts
+   it), and the old root is gone from the mount table by the time the
+   app execs. `subset=pid` was probed as an escape but hides
+   `/proc/mounts`, `/proc/cpuinfo`, `/proc/meminfo`, `/proc/sys` —
+   apps and `dbus-daemon` need those, so it is not viable. Verified
+   live: the app's mount table shows no old-root mount
+   (`pivot-old: 0`), `/proc` fully functional, nested `unshare -U`
+   denied, `chroot /` denied.)*
 4. **✔ `src/focus.rs:403` — `--focus` trusts the focused process's own
    argv/environ.** The ancestor walk starts at the focused pid; an app can
    re-exec as `argv[0]="apse" --app-id B --instance-id 1` with a forged
@@ -361,7 +379,7 @@ verify before fixing.
 ## Suggested triage order
 
 1. #1 (shim plant — an escape), #2 (`..` app id), #8 (supervisor stops).
-2. #3 (`pivot_root` or deny `CLONE_NEWUSER`), #4 (`--focus` trust),
-   #5/#6 (audit escaping, memfd classification).
+2. ~~#3 (`pivot_root` or deny `CLONE_NEWUSER`)~~ *(done — proposal C)*,
+   #4 (`--focus` trust), #5/#6 (audit escaping, memfd classification).
 3. #9–#13 (copy-out gate and relay robustness), #14–#18.
 4. #22–#26 (test/CI trust), then #19–#21 and the nits.

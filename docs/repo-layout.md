@@ -175,6 +175,8 @@ things are**; behavior lives in README.md, decisions in PLAN.md.)*
   sync), `context` (the `wp_security_context_v1` exchange)
 - `src/sandbox/` — the in-process sandbox: `userns`, `namespaces`
   (mount/pid/cgroup/ipc/uts/net), `mounts` (private rootfs builder;
+  the **split root swap** — `pivot_root` in A, fresh procfs +
+  `umount2(MNT_DETACH)` of the old root in B, S17;
   the user-fonts **write-immune overlay** at `/run/host/user-fonts`
   + the generated `$XDG_CONFIG_HOME/fontconfig/fonts.conf` —
   decision #60: the upperdir/workdir live in the scratch, so the

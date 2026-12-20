@@ -120,13 +120,15 @@ carrying *only* the binds below — everything else is absent.
 - **app home and XDG dirs** — binds of the per-app state tree over the standard locations — **decision #43** (decision #44: the private home is the only mode): a **private per-app** tree at `$XDG_STATE_HOME/apse/<app-id>/` bound over `$HOME` and the XDG locations (the container-era per-app home volume, re-implemented as binds; carried into the step-1 scratch — #28's trap; binds go home → config → cache → data → **state last**; the app's env is unchanged — the redirect is invisible; B `chdir`s to the app's home before the exec). Targets are new-root paths, never canonicalized.
 - **profile `ro_binds` / `rw_binds`** — explicit binds into the new root — a target under the home or a carried tree lands where that tree already lands (a no-op); a target outside every carried tree becomes a real entry of the new root (e.g. the app's install dir `/opt/rustrover`) — the whitelist's explicit additions
 - **`/var` `/boot` `/srv` `/media` `/mnt` `/root`** — **absent** (no entry) — the isolation: after the swap they are unreachable by path — stronger than the old masks (empty tmpfs); `/var` keeps a skeleton with `run/` only; other users' homes likewise absent (`/home` holds the app's user only)
-Then **the swap**: `A` `chdir`s into the new root and `chroot`s on it
-(every bind source was resolved against the host's root before it).
-Afterwards the scratch — and with it everything unmounted — is
-unreachable *by path*: that is the isolation the masks used to
-provide. The **host** Wayland socket is deliberately *not* visible to
-the app — only the tagged one — so the app cannot bypass the security
-context.
+Then **the swap** (decision #67): `A` `chdir`s into the new root and
+`pivot_root`s on it (every bind source was resolved against the host's
+root before it); `B` mounts the fresh namespaced `/proc` and then
+`umount2(MNT_DETACH)`es the old root. Afterwards the scratch — and with
+it everything unmounted — is **gone from the mount table**, not merely
+unreachable *by path*: that is the isolation the masks used to provide
+(stronger — the classic chroot escape has nothing to walk back to). The
+**host** Wayland socket is deliberately *not* visible to the app — only
+the tagged one — so the app cannot bypass the security context.
 
 All of this happens **before** nono is applied, so seccomp never needs to permit `mount`/`mknod`/`unshare` for the app.
 
@@ -500,6 +502,18 @@ Resolution: explicit profile `app_dir` wins (escape hatch, unchanged), else the 
 
 Field-verified live: SIGTERM **and** SIGKILL to the sidecar both tear the whole tree down (log: `A: the sidecar is gone (pdeathsig) — killing the daemon host … and exiting`); the normal lifecycle is unchanged. The durable rule: **a `pdeathsig` is a wake-up, not a guarantee of death, for a pid-ns init — pair it with an explicit SIGKILL from the ancestor namespace** (the run pipeline does this via `AppKillGuard` + `a_tear_down`; keyringd now does it via `keyring_a_tear_down`).
 
+### Decision #67: The root swap is `pivot_root` + `MNT_DETACH`, **split** across A and B — the detach must follow the fresh procfs mount (2026-12-20).
+
+Quality-sweep-2026-12-b.md #3 / security review S17: the root swap was `chdir` + `chroot(".")`, which left the host root **mounted** in the namespace — the classic `mkdir x; chroot x; cd ../../..; chroot .` escape works for any process holding `CAP_SYS_CHROOT` (the userns creator holds the full ns cap set at exec; `NO_NEW_PRIVS` does not clear `CapEff`). The fix is the bwrap/flatpak form — `pivot_root` + `umount2(old, MNT_DETACH)` — which **removes** the old root from the namespace's mount table, so the escape has nothing to walk back to, by construction.
+
+**The split is forced by the kernel's userns procfs visibility rule** (`mount_too_revealing` / `mnt_already_visible`, fs/namespace.c): in a non-init user ns, a fresh procfs may only be mounted while a *fully-visible* procfs already exists in the namespace — and the old root's copy (the copied host `/proc`, with its `binfmt_misc` child chain) is the only one that satisfies the check. Probed live: detaching the old root **before** the fresh procfs mount makes the mount `EPERM`; `subset=pid` (the kernel's restricted-variant escape, `SB_I_RESTRICTED_VARIANT`) bypasses the check but hides `/proc/mounts`, `/proc/cpuinfo`, `/proc/meminfo`, `/proc/sys` — which apps and `dbus-daemon` need, so it is **not viable**.
+
+**The arrangement that keeps both invariants:**
+- **A** (still in the *init* pid ns — `unshare(CLONE_NEWPID)` only affects the *next* fork): build the rootfs, `chdir`, `pivot_root(root, .pivot-old)` — **no detach**.
+- **B** (PID 1 of the **new** pid ns): mount the fresh namespaced `/proc` — the old root is still mounted, so the visibility check passes, and the mount is keyed on B's active pid ns (`fs/proc/root.c`), so the view is the new pid ns — **then** `umount2("/.pivot-old", MNT_DETACH)` the old root.
+
+After B's detach the old root is gone from the mount table (verified live: the app's mount table shows no `pivot-old` mount, `/proc` fully functional, the host-tree binds carry their own references and still resolve). The **nested-userns trade** (with the old root detached, `current_chrooted()` no longer blocks `create_user_ns()`) is covered by the `policy.rs` deny filter (`unshare`/`clone`/`clone3` with `CLONE_NEWUSER` → `EPERM`), verified live (`unshare -U true` → EPERM, `chroot /` → EPERM). The same split swap is applied to the keyringd micro-sandbox (`keyringd.rs` steps 9–11).
+
 ### Decision #58: Should the instance-id default (`1`) become random or the host PID, to avoid accidental duplicate-instance collisions?
 
 **No — keep the fixed default; fix discoverability and the collision error instead** (2026-12-14). A PID- or random-named instance breaks the by-construction agreement between `run` and its sidecars (`dbus-proxy`/`xwayland` take the same `--instance-id` and share the runtime dir and the MCS category `instance_category(app, inst)`), leaks volatile names into the hostname/cgroup/audit records, and PID reuse still collides. The real wart was the *silent* duplicate failure: the liveness probe's `AddrInUse` now names the fix (`--instance-id <name>`, see `apse ps`). The discovery gap is closed by **`apse ps`** (like `docker ps`/`flatpak ps`): one row per per-instance runtime dir under `$XDG_RUNTIME_DIR/apse/`, probed with decision #40's own liveness rule (so what `ps` calls live is exactly what a new `run` would collide with), STATE/NAME/ROLES/MODIFIED columns, stale dirs listed under `--all` (they outlive the run — they hold the app's state). A live socket `ps` cannot name (a sidecar's, a custom `--listen`) is reported as `other`, never hidden.
@@ -707,8 +721,8 @@ The clipboard branch built the `--proxy` relay and the host-side broker as its o
   3. The host trees — `/usr`, `/etc`, `/opt`: a real dir → a bind; a symlink whose target is a path *inside* the new root (ostree: `/opt` → `/usr`) → the same symlink re-created (**lstat + readlink only — never a follow**; the #99 `usr_t` `lnk_file` grant is what makes the check itself possible); a symlink elsewhere → a bind of its canonical target. All bind *targets* are expressed through the scratch path (`{scratch}/root/<path>`).
   4. The volatile trees, inside the new root — the same code as today, retargeted: `/dev` (+ the fresh devpts instance — `MS_NOSUID` only, #39; `/dev/shm` 1777; the GPU nodes), `/sys` (the `devices`/`class` binds; `/sys/fs` left empty, #12), `/run` (only the instance dir, #28), `/tmp` (sized by the profile). The host's `/run` is never touched at all (a simplification over today, where the fresh `/run` mounts over it).
   5. The binds: the carried `/dev` nodes and `/sys` subpaths, the runtime dir → the instance dir, the per-instance `/etc` files → `/etc/{hosts,hostname}` (task 8.10, unchanged), the state tree → `/home/<user>` + the XDG targets (the home bind goes **first** — under-home XDG targets resolve through it, the existing trick), and the profile `rw_binds`/`ro_binds` (both ends canonicalized; targets pre-created in the new root — `ro_binds` outside `/usr`/`/etc`/`/opt`/the home become **explicit binds**: today they worked only via the self-bind carry, since the current code has no `ro_bind` bind call).
-  6. The root swap: `chdir` into the new root (via the scratch path) + `chroot(".")` — every bind source has been resolved against the *host* root before the swap; afterwards the scratch is unreachable from the new root by path (it sits under the old `/`) — that IS the isolation the masks used to provide. S's host-side `rm -rf` of the scratch still works (S's mount ns never saw A's mounts, as today).
-  7. B — unchanged: the fresh `/proc` (B is the pidns PID 1; it is mounted **before** the capability set is built, so the Landlock `/proc` rule lands on the procfs inode), the chdir to the app's home, `set_exec_context`, the nono apply (filter before the landlock apply, #22/#27), the exec.
+  6. The root swap (decision #67): `chdir` into the new root (via the scratch path) + `pivot_root` — every bind source has been resolved against the *host* root before the swap; the old root is moved aside but **not yet detached** (the kernel's userns procfs visibility rule needs it present for B's fresh `/proc` mount). Afterwards the scratch is unreachable from the new root by path; the detach (step 7) removes it from the mount table. S's host-side `rm -rf` of the scratch still works (S's mount ns never saw A's mounts, as today).
+  7. B: the fresh `/proc` (B is the pidns PID 1; mounted **before** the capability set is built, so the Landlock `/proc` rule lands on the procfs inode — and **before** the old root's detach, which the visibility rule requires), then `umount2(MNT_DETACH)` the old root, the chdir to the app's home, `set_exec_context`, the nono apply (filter before the landlock apply, #22/#27), the exec.
 
   **What goes:** `self_bind_root`; the whole mask subsystem (`mask_paths`/`mask_plan`/`demote`/`REBUILT`, the fail-lout `/home`+`/opt` enumeration, the four mask tests); the #99 build-time follow-read hazard (no walk of `/root` `/srv` `/media` `/mnt` `/boot`, and `/var` is not in the root at all — the only remaining follows are the home/XDG/bind-path canonicalizations, which the #99 grants already cover). §3.3's table is rewritten to this shape.
 
