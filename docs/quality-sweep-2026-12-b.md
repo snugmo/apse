@@ -14,9 +14,9 @@ pre-exec `/dev/null` detach clobbering the spec stdio fds), #16, #17, #18 (the t
 (the duplication — all but the two fake-compositor state structs,
 which are a false abstraction), #25's forked-helper halves, and the
 whole Nits section including the keyringd teardown-sleep bullet
-(this round). **Open:** #1 (the shim-plant escape — architectural),
-#25 (the arm-EOF test's coverage claim). A second sweep, run the evening of
-2026-12-18 after the morning sweep (`docs/quality-sweep-2026-12.md`)
+(this round). **Open:** #1 (the shim-plant escape — architectural). A
+second sweep, run the evening of 2026-12-18 after the morning sweep
+(`docs/quality-sweep-2026-12.md`)
 and the 6.5.9 work landed. Same shape: four parallel read-only review
 passes (`src/proxy/`+`src/wayland/`; `src/sandbox/`+`src/profile/`;
 the rest of `src/`; tests, scripts, CI, packaging and doc drift), each
@@ -386,6 +386,17 @@ verify before fixing.
     relay's release end rejected the poke") — it never exercises the
     EOF-on-reply-read path it documents. The nit now is the test's
     coverage claim, not the handler's spin.)*
+    *(Fixed this round: the test now waits for the poke to arrive on
+    the relay's end *before* closing it, so the poke succeeds and the
+    reply read genuinely sees EOF — the documented branch, end to end.
+    It asserts a decodable `released: false` ack (no selection) and
+    <1 s, proving the EOF branch ran rather than the poke being
+    rejected. The earlier note's claim that the poke/reply sends carry
+    `MSG_NOSIGNAL` was inaccurate: they are `DONTWAIT`-only
+    (`mod.rs:1787`, `mod.rs:811`); the `NOSIGNAL` at `mod.rs:164` is the
+    unrelated held-payload `send`. Harmless here — the peer is a local
+    socketpair and a single 1-byte poke can't fill its buffer — so no
+    code change, just the doc corrected.)*
     *(The forked-helper bits fixed this round: `run_in_child` now
     drains both pipes in a thread *concurrently* with the `waitpid`
     (the old wait-then-drain deadlocked past the ~64 KiB pipe
@@ -446,9 +457,10 @@ teardown-sleep bullet fixed this round — see below)*
   wait on the pidfd instead.~~ *(fixed — `terminate_pid` now polls the
   child's pidfd (bounded by the 2 s grace) when the caller has one;
   the `wait_without_signals` fallback keeps the plain sleep.)*
-- `tests/proxy_integration.rs:4909-4926` — the arm-EOF test's doc
+- ~~`tests/proxy_integration.rs:4909-4926` — the arm-EOF test's doc
   comment is duplicated verbatim (two copies of the same `///` block,
-  introduced by `c08f1f6`).
+  introduced by `c08f1f6`).~~ *(Fixed this round: the arm-EOF rewrite
+  collapsed the two `///` copies into one.)*
 
 ## Suggested triage order
 

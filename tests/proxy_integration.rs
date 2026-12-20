@@ -4885,75 +4885,44 @@ fn copy_out_burst_fail_open_when_no_broker() {
     run_copy_out_burst_session(false);
 }
 
-/// A minimal static `log` sink (the relay's warnings go to stderr,
-/// visible with `--nocapture`), installed by
-/// `arm_release_gives_up_quickly_when_the_holding_relay_dies`.
-struct ArmTestLog;
-impl ::log::Log for ArmTestLog {
-    fn enabled(&self, _: &::log::Metadata) -> bool {
-        true
-    }
-    fn log(&self, record: &::log::Record) {
-        let _ = writeln!(std::io::stderr(), "[{}] {}", record.level(), record.args());
-    }
-    fn flush(&self) {}
-}
-
 /// The arm-socket EOF branch (`handle_arm_request`'s reply wait):
 /// when the holding relay dies mid-release — its socketpair end
 /// closes without ever answering — the handler must stop promptly
 /// instead of spinning on a poll that stays permanently ready on a
-/// closed stream, and answer `released: false`. The map entry here
-/// is one end of a socketpair whose *other* end (the relay's) is
-/// dropped immediately: the poke succeeds (a connected stream never
-/// refuses a send), then the reply read sees EOF. The whole wait
-/// must end well under `ARM_REPLY_TIMEOUT` (2 s); the assertion is
-/// The arm-socket EOF branch (`handle_arm_request`'s reply wait):
-/// when the holding relay dies mid-release — its socketpair end
-/// closes without ever answering — the handler must stop promptly
-/// instead of spinning on a poll that stays permanently ready on a
-/// closed stream, and answer `released: false`. The map entry here
-/// is one end of a socketpair whose *other* end (the relay's) is
-/// dropped immediately: the poke succeeds (a connected stream never
-/// refuses a send), then the reply read sees EOF. The whole wait
-/// must end well under `ARM_REPLY_TIMEOUT` (2 s); the assertion is
-/// 1 s.
+/// closed stream, and answer `released: false`.
 ///
-/// The poke itself is visible in the relay's log: the event loop's
-/// "the holding relay's release end rejected the poke" warning
-/// (stderr under this test's logger) proves the request line reached
-/// the handler and the release map entry was found — the two failure
-/// modes this test guards (the handler never reaching the poke, or
-/// spinning on the dead stream) are excluded by that warning plus
-/// the timing assertion. (The handler's `released: false` ack is not
-/// asserted: on a poke-rejected release end `handle_arm_request`
-/// returns the error instead — the CLI sees a closed socket — and
-/// that error branch is out of this test's scope.)
+/// The map entry here is one end of a socketpair whose *other* end
+/// (the relay's, `relay_side`) stands in for the holding relay. The
+/// rewrite makes the ordering deterministic instead of racy: it
+/// waits until the handler's poke actually arrives on `relay_side`
+/// (proving the poke succeeded), *then* closes `relay_side`, so the
+/// handler's reply read is guaranteed to see a connected-but-now-EOF
+/// stream rather than a pre-closed one (which would reject the poke
+/// itself and never reach the reply wait — the bug the old test had).
+///
+/// That is the branch under test: a `recv` returning 0 must break
+/// the wait (the old code kept looping on a poll that stayed ready
+/// on the closed stream — a 2 s busy-spin, fixed in `630b95e`). The
+/// whole wait must end well under `ARM_REPLY_TIMEOUT` (2 s); the
+/// assertion is 1 s.
+///
+/// Because the poke *succeeds* here, the handler reaches the
+/// `released: false` ack and the CLI sees a well-formed response —
+/// that ack is asserted, proving the EOF branch ran end to end.
 #[test]
 fn arm_release_gives_up_quickly_when_the_holding_relay_dies() {
-    // The relay's warnings go to stderr via the static logger (the
-    // same pattern as the sandbox tests' `ErrLog`; `set_logger` is
-    // once-per-process and the other tests never install one). The
-    // "rejected the poke" warning below is the proof the handler
-    // reached the release path.
-    static ARM_TEST_LOGGER: ArmTestLog = ArmTestLog;
-    ::log::set_logger(&ARM_TEST_LOGGER).ok();
-    ::log::set_max_level(::log::LevelFilter::Warn);
     let release_map = apse::proxy::ReleaseMap::default();
-    // The dead relay's view: its release-socketpair pair. The relay
-    // pokes the mapped end and reads the reply back on it; the pair's
-    // other end is the "relay side" and is dropped right away, so
-    // every read on the mapped end sees EOF. The poke is a DONTWAIT
-    // send, so the mapped end must be nonblocking (the relay's own
-    // end is, by construction).
-    let (relay_end, relay_other_end) = UnixStream::pair().expect("relay socketpair");
+    // The relay's view: its release-socketpair pair. The relay's end
+    // (`relay_side`) stays open but never answers — the handler's
+    // poke lands in its buffer, and the reply read waits for a frame
+    // that never comes. Closing it below makes every read on the
+    // mapped end see EOF, which is the branch under test.
+    let (relay_end, relay_side) = UnixStream::pair().expect("relay socketpair");
     relay_end.set_nonblocking(true).expect("nonblocking");
     release_map
         .lock()
         .unwrap()
         .insert("clipboard", Arc::new(relay_end.into()));
-    // The relay "died" without answering: close its end.
-    drop(relay_other_end);
 
     // Drive the real entry point: the event loop with an arm
     // listener. No relay is ever spawned (no client touches the
@@ -5005,30 +4974,63 @@ fn arm_release_gives_up_quickly_when_the_holding_relay_dies() {
         .write_all(line.as_bytes())
         .expect("send the release request");
 
-    // The handler's failure path drops the connection without an
-    // ack; the read ends at that EOF (a hang would trip the read
-    // timeout and fail the test, never pass silently).
-    let mut sink = [0u8; 64];
-    let n = client.read(&mut sink).expect("read the arm socket's reply");
+    // Wait until the handler's poke actually reaches the relay's end.
+    // This is the ordering fix: the old test closed `relay_side`
+    // before the poke, so the poke was rejected (ConnectionAborted)
+    // and the handler dropped the connection without ever entering
+    // the reply wait — the EOF branch never ran. Reading the poke
+    // here proves it landed, so closing `relay_side` next can only
+    // affect the *reply* read. A 5 s deadline bounds it; the poke is
+    // sent immediately after the request is decoded, so it arrives in
+    // milliseconds.
+    let mut relay_view = relay_side.try_clone().expect("clone the relay end");
+    relay_view
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("read timeout");
+    let mut poke = [0u8; 1];
+    match relay_view.read_exact(&mut poke) {
+        Ok(()) => {}
+        Err(e) => {
+            stop.store(true, Ordering::SeqCst);
+            let _ = loop_thread.join();
+            panic!("the handler never poked the holding relay (reply wait not reached): {e}");
+        }
+    }
+
+    // The poke landed: the handler is now in its reply wait. Close the
+    // relay's end — the "relay dies" moment. The handler's next reply
+    // read sees EOF (the branch under test: `recv` returning 0 must
+    // break the wait, not spin on a poll that stays ready on the
+    // closed stream).
+    drop(relay_view);
+    drop(relay_side);
+
+    // The EOF branch: the handler's reply read returns 0, it breaks
+    // the wait and answers `released: false` — a well-formed ack on a
+    // connection that stays open long enough to read it. A spin on the
+    // dead stream would trip the read timeout (never pass silently);
+    // the timing assertion below bounds the give-up.
+    let mut ack_line = String::new();
+    apse::protocol::read_line(&mut client, &mut ack_line).expect("read the arm socket's ack");
     let elapsed = start.elapsed();
+    let ack = apse::protocol::decode_arm_release_ack(&ack_line)
+        .expect("the ack must decode (the EOF branch answers, it does not drop)");
+    assert!(
+        !ack.released,
+        "a dead relay's release must report released: false, got {ack:?}"
+    );
     assert_eq!(
-        n,
-        0,
-        "the failed release must end with no ack (the CLI sees a \
-         closed socket), got {:?} ({:?})",
-        &sink[..n],
-        String::from_utf8_lossy(&sink[..n])
+        ack.selection, None,
+        "nothing was released, so no selection is named"
     );
 
     stop.store(true, Ordering::SeqCst);
     let _ = loop_thread.join();
 
-    // The handler reached the release poke: the dead relay's end
-    // rejected it and the event loop logged it (the "rejected the
-    // poke" warning above, on stderr). Excluded failure modes: the
-    // handler never reaching the poke (a decode/lookup failure would
-    // log a different error) and spinning on the dead stream (the
-    // timing assertion below).
+    // The give-up must be prompt: well under the 2 s
+    // ARM_REPLY_TIMEOUT. The old busy-spin on the closed stream
+    // (poll permanently ready, recv returning 0 forever) would burn
+    // the full timeout and fail this.
     assert!(
         elapsed < Duration::from_secs(1),
         "the handler must give up on the dead relay promptly (well \
