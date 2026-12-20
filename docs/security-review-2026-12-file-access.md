@@ -1,7 +1,9 @@
 # Security review — reaching the user's files from inside the sandbox
 
-**Status: open — S12 fixed (`6bd9ca0`), S17 fixed (`73afba7`, proposal C —
-quality-sweep-B #3), S18 fixed (scoped, same commit); the rest remain.**
+**Status: open — S2 fixed (`20adf53`), S12 fixed (`6bd9ca0`), S17 fixed
+(`73afba7`, proposal C — quality-sweep-B #3), S18 fixed (scoped, same
+commit); S3, S4, S5, S13 deferred (need more careful handling); the rest
+remain.**
 Started 2026-12-18 as a
 static review (the container it ran in has no compositor, no session bus
 and a read-only cgroupfs, so `apse run` cannot start there). Continues in a
@@ -63,7 +65,7 @@ scratch) with `O_NOFOLLOW`, or embed the shim at build time. **Live:**
 from inside, `cc -shared -fPIC -o $XDG_RUNTIME_DIR/pdeathsig-restore-15.so`
 a constructor that writes a marker file, then restart the xwayland sidecar.
 
-### S2 — `apse dbus-proxy` defaults to a full pass-through of the host session bus — ✔ code
+### S2 — `apse dbus-proxy` defaults to a full pass-through of the host session bus — ✔ code — **fixed**
 `src/dbus_proxy.rs:125-139`: `--filter` is only passed when rules exist;
 with no `--see/--talk/...` the app talks to every host service:
 `org.freedesktop.secrets` (every stored secret), the systemd user manager
@@ -73,6 +75,10 @@ but its default is the unsafe one. **Fix:** always `--filter`; ship a
 default rule set (`--talk=org.freedesktop.portal.*` and similar), make
 pass-through an explicit `--unfiltered`. **Live:** `busctl --user list`,
 `busctl --user call org.freedesktop.secrets ...` through the proxy socket.
+
+*(Fixed in `20adf53`: `--unfiltered` flag added; without it, a default
+rule set (portals, file manager, DBus service) is shipped and `--filter`
+is always passed.)*
 
 ### S3 — The app keeps the launcher's controlling terminal (TIOCSTI injection) — ✔ code, live for impact
 No `setsid` before exec (only `keyringd.rs` calls it); `/dev/tty` is a bind
