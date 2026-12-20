@@ -45,16 +45,11 @@ const POLL_TIMEOUT_MS: i32 = 50;
 
 /// `O_CLOEXEC` is set so neither end can leak across an `exec` into
 /// the app; B closes its write end explicitly before exec anyway.
+/// Delegates to [`apse::fds::create_pipe`] (the single pipe-2
+/// wrapper — quality-sweep-2026-12-b.md #20); the `io_err` shape is
+/// kept for the error message the sandbox pipeline logs.
 pub(crate) fn create_pipe() -> Result<(OwnedFd, OwnedFd)> {
-    let mut fds = [0i32; 2];
-    // SAFETY: `fds` is a valid 2-slot out array for pipe(2).
-    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
-        return Err(io_err("pipe2"));
-    }
-    // SAFETY: pipe2(2) returned two valid fds we now own.
-    let r = unsafe { OwnedFd::from_raw_fd(fds[0]) };
-    let w = unsafe { OwnedFd::from_raw_fd(fds[1]) };
-    Ok((r, w))
+    apse::fds::create_pipe().map_err(|e| anyhow!("pipe2: {e}"))
 }
 
 // ---------------------------------------------------------------------

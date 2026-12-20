@@ -10,11 +10,12 @@ fixed), #9 (both halves), #10, #11, #12, #13, #14,
 pre-exec `/dev/null` detach clobbering the spec stdio fds), #16, #17, #18 (the thread-join half),
 #21, #22, #23, #25 (the Vulkan skip and the example-profile parse),
 #26, #28, #19 (the `OwnedFd` `RunState` conversion), #27 (the
-`AMDGPU_INFO` probe), #24 (the fixed sleeps → condition waits),
-#25's forked-helper halves, and the whole Nits section including the
-keyringd teardown-sleep bullet (this round). **Open:** #1, #20 (the
-remaining duplicates — the test helpers are done), #25 (the arm-EOF
-test's coverage claim). A second sweep, run the evening of
+`AMDGPU_INFO` probe), #24 (the fixed sleeps → condition waits), #20
+(the duplication — all but the two fake-compositor state structs,
+which are a false abstraction), #25's forked-helper halves, and the
+whole Nits section including the keyringd teardown-sleep bullet
+(this round). **Open:** #1 (the shim-plant escape — architectural),
+#25 (the arm-EOF test's coverage claim). A second sweep, run the evening of
 2026-12-18 after the morning sweep (`docs/quality-sweep-2026-12.md`)
 and the 6.5.9 work landed. Same shape: four parallel read-only review
 passes (`src/proxy/`+`src/wayland/`; `src/sandbox/`+`src/profile/`;
@@ -311,6 +312,19 @@ verify before fixing.
     `CaptureSink`, `SourceState`, `OfferState` are duplicated across
     `tests/chain_sandboxed.rs` and `tests/proxy_integration.rs`
     (→ `tests/common/`).
+    *(fixed this round, except the two fake-compositor state structs:
+    the supervision loop moved to `sidecar::supervise_fds`/
+    `LoopOutcome` (the Xwayland satellite now runs the *tested*
+    shared loop — its own copy is gone); the SELinux label helpers
+    (`path_label`/`set_path_label`/`relabel_path_best_effort`) moved
+    to `mcs.rs` and `keyring::relabel_to`, `mounts::relabel_to`,
+    `pdeathsig::current_label`/`set_label` all delegate to them;
+    `supervise::create_pipe` delegates to `fds::create_pipe`;
+    `wait_until`/`CaptureSink` moved to `tests/common/` (with #24).
+    `SourceState`/`OfferState` stay duplicated — the two fakes'
+    per-resource state genuinely differs (the chain fake tracks a
+    global current source, the proxy fake a per-client offer), so a
+    shared struct would be a false abstraction.)*
 21. **`src/cli.rs:162` — `arm` validation** accepts `--focus --app-id foo`
     (half pair silently ignored); `--out` silently ignores `--mime` and
     `--ttl-millis`; messages say `--app/--instance` (`cli.rs:164`,

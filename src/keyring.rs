@@ -337,64 +337,12 @@ fn relabel_keyring_tree(root: &Path) {
     }
 }
 
-/// The setxattr relabel of one path (the `relabel_state_tree`
-/// mechanism, lifted verbatim: the pre-check read has no MAC check
-/// on this kernel, and the relabel path checks ownership,
-/// `relabelfrom`/`relabelto`, the class `validatetrans` and
-/// `associate` — the module's grants cover all of them).
+/// The shared best-effort relabel of one path (quality-sweep-
+/// 2026-12-b.md #20 — the single implementation lives in
+/// [`apse::mcs::relabel_path_best_effort`]; the keyring tree walk
+/// uses it exactly as the state tree does).
 fn relabel_to(p: &Path, want: &str) {
-    use std::os::unix::ffi::OsStrExt as _;
-    let cpath = match std::ffi::CString::new(p.as_os_str().as_bytes()) {
-        Ok(c) => c,
-        Err(_) => return,
-    };
-    let mut buf = [0u8; 256];
-    // SAFETY: `cpath` is a valid, NUL-terminated CString; the
-    // name is a c-string literal; `buf` is valid for its length.
-    let n = unsafe {
-        libc::getxattr(
-            cpath.as_ptr(),
-            c"security.selinux".as_ptr(),
-            buf.as_mut_ptr().cast::<libc::c_void>(),
-            buf.len(),
-        )
-    };
-    if n < 0 {
-        let e = io::Error::last_os_error();
-        if e.kind() != io::ErrorKind::Unsupported {
-            eprintln!("apse: warning: getxattr on {} failed: {e}", p.display());
-        }
-        return; // no selinux xattr on this fs — nothing to relabel
-    }
-    if n > 0 {
-        let cur = String::from_utf8_lossy(&buf[..n as usize])
-            .trim_end_matches('\0')
-            .to_string();
-        if cur == want {
-            return;
-        }
-    }
-    // SAFETY: `cpath` is a valid, NUL-terminated CString (a raw
-    // Rust byte buffer is not one — LESSONS #43); the value
-    // pointer is valid for its exact byte length (the kernel
-    // NUL-terminates the stored value itself, kmemdup_nul).
-    let r = unsafe {
-        libc::setxattr(
-            cpath.as_ptr(),
-            c"security.selinux".as_ptr(),
-            want.as_bytes().as_ptr() as *const libc::c_void,
-            want.len(),
-            0,
-        )
-    };
-    if r != 0 {
-        let e = io::Error::last_os_error();
-        eprintln!(
-            "apse: warning: could not relabel {} to {}: {e}",
-            p.display(),
-            want
-        );
-    }
+    crate::mcs::relabel_path_best_effort(p, want);
 }
 
 /// The passphrase file's default path (the keyring root).

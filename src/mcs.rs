@@ -61,6 +61,91 @@ pub fn current_label() -> Option<(String, String, String, String)> {
     parse_label(&s)
 }
 
+/// Read the `security.selinux` xattr of a path (its current label).
+/// `None` if the xattr is absent (no SELinux on this fs, or the
+/// path does not exist). No MAC check on this kernel
+/// (`selinux_inode_getsecurity` only converts the inode's SID), so
+/// it is safe to call from any label.
+///
+/// The single `getxattr` wrapper for the relabel paths (the state
+/// tree, the keyring tree, the pdeathsig shim — quality-sweep-
+/// 2026-12-b.md #20). The *path* must be a `CString`: the kernel
+/// reads it as a NUL-terminated string, and a raw Rust byte buffer
+/// is not guaranteed to carry a NUL at `len` (a reused allocator
+/// block carries stale bytes past it — the kernel walks into them
+/// and the call fails `ENOENT` on a mangled path; LESSONS #43).
+pub fn path_label(path: &std::path::Path) -> Option<String> {
+    use std::os::unix::ffi::OsStrExt;
+    let cpath = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut buf = [0u8; 256];
+    // SAFETY: `cpath` is a valid NUL-terminated C string; `buf` is
+    // valid for `buf.len()` bytes.
+    let n = unsafe {
+        libc::getxattr(
+            cpath.as_ptr(),
+            c"security.selinux".as_ptr(),
+            buf.as_mut_ptr() as *mut libc::c_void,
+            buf.len(),
+        )
+    };
+    (0 < n).then(|| {
+        let n = n as usize;
+        String::from_utf8_lossy(&buf[..n])
+            .trim_end_matches('\0')
+            .to_string()
+    })
+}
+
+/// Set a path's `security.selinux` xattr to the exact context
+/// `want` — the 7.2 setxattr relabel path
+/// (`selinux_inode_setxattr`): `relabelto` (subject → the new
+/// label), `relabelfrom` (subject → the old one), and
+/// `filesystem:associate` (the new SID → the mount's SID), all
+/// checked against the caller, so the caller needs the module's
+/// grants for the *pair* of labels. The kernel NUL-terminates the
+/// value itself (`kmemdup_nul`), so the exact length is passed for
+/// it; the *path* is read as a C string (see [`path_label`],
+/// LESSONS #43).
+pub fn set_path_label(path: &std::path::Path, want: &str) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let cpath = std::ffi::CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL byte in path"))?;
+    // SAFETY: `cpath` is a valid NUL-terminated C string; `want`
+    // is a valid byte sequence of length `want.len()` (the kernel
+    // appends the NUL).
+    let r = unsafe {
+        libc::setxattr(
+            cpath.as_ptr(),
+            c"security.selinux".as_ptr(),
+            want.as_bytes().as_ptr() as *const libc::c_void,
+            want.len(),
+            0,
+        )
+    };
+    if r != 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+/// Best-effort relabel of one path to `want`: skip when it already
+/// carries the label, warn (never fail) when the label cannot be
+/// set. The shared relabel step of the tree walks (the state tree,
+/// the keyring tree — quality-sweep-2026-12-b.md #20).
+pub fn relabel_path_best_effort(path: &std::path::Path, want: &str) {
+    if path_label(path).as_deref() == Some(want) {
+        return; // already labelled
+    }
+    if let Err(e) = set_path_label(path, want) {
+        eprintln!(
+            "apse: warning: could not relabel {} to {}: {e}",
+            path.display(),
+            want
+        );
+    }
+}
+
 /// Parse a `user:role:type:range` context string.
 ///
 /// The kernel NUL-terminates the selinuxfs attr strings, and

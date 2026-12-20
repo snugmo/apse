@@ -182,73 +182,19 @@ fn shim_context() -> Option<String> {
     Some(format!("{user}:object_r:apse_shim_t:s0"))
 }
 
-/// Read the `security.selinux` xattr of a path (its current label).
-/// `None` if the xattr is absent (no SELinux on this fs, or the
-/// path does not exist). No MAC check on this kernel
-/// (`selinux_inode_getsecurity` only converts the inode's SID), so
-/// it is safe to call from any label.
+/// Read a path's `security.selinux` xattr — delegates to
+/// [`crate::mcs::path_label`] (the single implementation,
+/// quality-sweep-2026-12-b.md #20); kept as this module's name
+/// because the shim relabel and the satellites read through it.
 pub(crate) fn current_label(so: &std::path::Path) -> Option<String> {
-    use std::os::unix::ffi::OsStrExt;
-    // A `CString`: the kernel reads the path as a NUL-terminated
-    // string, and a raw Rust `String` buffer does not guarantee a
-    // NUL at `len` (a reused allocator block can carry stale
-    // bytes past it — the kernel then walks into them and the
-    // call fails ENOENT on a mangled path; LESSONS #43).
-    let path = std::ffi::CString::new(so.as_os_str().as_bytes()).ok()?;
-    let mut buf = [0u8; 256];
-    // SAFETY: `path` is a valid NUL-terminated C string; `buf` is
-    // valid for `buf.len()` bytes.
-    let n = unsafe {
-        libc::getxattr(
-            path.as_ptr(),
-            c"security.selinux".as_ptr(),
-            buf.as_mut_ptr() as *mut libc::c_void,
-            buf.len(),
-        )
-    };
-    (0 < n).then(|| {
-        let n = n as usize;
-        String::from_utf8_lossy(&buf[..n])
-            .trim_end_matches('\0')
-            .to_string()
-    })
+    crate::mcs::path_label(so)
 }
 
-/// Set a path's `security.selinux` xattr to the exact context
-/// `want` — the 7.2 setxattr relabel path
-/// (`selinux_inode_setxattr`): `relabelto` (subject → the new
-/// label), `relabelfrom` (subject → the old one), and
-/// `filesystem:associate` (the new SID → the mount's SID), all
-/// checked against the caller, so the caller needs the module's
-/// grants for the *pair* of labels. The kernel NUL-terminates
-/// the value itself (`kmemdup_nul`), so the exact length is
-/// passed for it; the *path* is read as a C string, so it must
-/// be a `CString` (a raw Rust byte buffer is not guaranteed to
-/// carry a NUL at `len` — on a reused allocator block the
-/// kernel walks into the stale tail and the call fails `ENOENT`
-/// on a mangled path, while every Rust-level log of the path
-/// looks correct; LESSONS #43).
+/// Set a path's `security.selinux` xattr — delegates to
+/// [`crate::mcs::set_path_label`] (the single implementation,
+/// quality-sweep-2026-12-b.md #20).
 pub(crate) fn set_label(path: &std::path::Path, want: &str) -> std::io::Result<()> {
-    use std::os::unix::ffi::OsStrExt;
-    let path = std::ffi::CString::new(path.as_os_str().as_bytes())
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL byte in path"))?;
-    // SAFETY: `path` is a valid NUL-terminated C string; `want`
-    // is a valid byte sequence of length `want.len()` (the
-    // kernel appends the NUL).
-    let r = unsafe {
-        libc::setxattr(
-            path.as_ptr(),
-            c"security.selinux".as_ptr(),
-            want.as_bytes().as_ptr() as *const libc::c_void,
-            want.len(),
-            0,
-        )
-    };
-    if r != 0 {
-        Err(std::io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
+    crate::mcs::set_path_label(path, want)
 }
 
 /// Set the shim's SELinux label to the module's `apse_shim_t`

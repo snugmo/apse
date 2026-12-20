@@ -61,9 +61,8 @@ use std::os::unix::process::CommandExt as _;
 use std::process;
 
 use anyhow::{Context, Result};
-use log::{debug, info, warn};
-use nix::sys::signal::{SigSet, SigmaskHow, Signal};
-use rustix::event::{PollFd, PollFlags, poll};
+use log::{info, warn};
+use nix::sys::signal::{SigSet, SigmaskHow};
 
 /// The name of the `x/` subdir of the per-instance runtime dir that
 /// holds the X socket and the MIT auth file (decision #47).
@@ -463,66 +462,22 @@ pub fn run(cfg: Config) -> Result<()> {
         sand_x, cfg.socket_name, sand_x, cfg.auth_name
     );
 
-    loop {
-        let mut polls = [
-            PollFd::new(&sigfd, PollFlags::IN),
-            PollFd::new(&pidfd, PollFlags::IN),
-        ];
-        match poll(&mut polls, None) {
-            Ok(_) => {}
-            Err(rustix::io::Errno::INTR) => continue,
-            Err(e) => return Err(anyhow::anyhow!("poll(2) in the xwayland loop: {e}")),
+    // The shared supervision loop (quality-sweep-2026-12-b.md #20 —
+    // this was an untested inline copy of the D-Bus proxy's loop;
+    // it now runs the same, tested `sidecar::supervise_fds`).
+    match crate::sidecar::supervise_fds(&sigfd, &pidfd, &mut child, "xwayland") {
+        // Clean stop or a clean child exit: the satellite exits 0.
+        Ok(crate::sidecar::LoopOutcome::Stopped) | Ok(crate::sidecar::LoopOutcome::Exited(0)) => {
+            Ok(())
         }
-
-        // A signal asked us to stop?
-        if polls[0].revents().intersects(PollFlags::IN) {
-            // `poll` reported the signalfd readable, but the record
-            // can be gone by the time we read (a concurrent read on
-            // the same fd, or the kernel's poll/read race): a
-            // nonblocking signalfd read then returns EAGAIN → `None`.
-            // That is "nothing to act on", not a failure — just
-            // re-poll.
-            let Some(siginfo) = sigfd
-                .read_signal()
-                .map_err(|e| anyhow::anyhow!("reading the signalfd: {e}"))?
-            else {
-                continue;
-            };
-            let action = match Signal::try_from(siginfo.ssi_signo as i32) {
-                Ok(signal) => crate::sidecar::action(signal),
-                // A signal number outside nix's enum (the real-time
-                // range 34-64): blocked, routed here, ignored.
-                Err(_) => {
-                    debug!(
-                        "ignoring signal number {} (real-time range)",
-                        siginfo.ssi_signo
-                    );
-                    "continue"
-                }
-            };
-            if action == "stop" {
-                info!("xwayland: stop signal; terminating the child and exiting");
-                crate::sidecar::terminate_child(&mut child);
-                return Ok(());
-            }
+        // The child failed: the satellite exits with its code. The
+        // `exit` lives here, *outside* the seam, so the harness
+        // tests can drive the loop without taking the test process
+        // with it (the same shape as the D-Bus proxy's call site).
+        Ok(crate::sidecar::LoopOutcome::Exited(code)) => {
+            std::process::exit(code);
         }
-
-        // Xwayland exited on its own?
-        if polls[1].revents().intersects(PollFlags::IN) {
-            match child.wait() {
-                Ok(status) => {
-                    // `None` = killed by a signal (exit 0 would
-                    // read as a clean exit and hide the crash).
-                    let code = status.code().unwrap_or(1);
-                    info!("xwayland: child exited with {code}; exiting");
-                    if code != 0 {
-                        std::process::exit(code);
-                    }
-                    return Ok(());
-                }
-                Err(e) => return Err(anyhow::anyhow!("waiting on the Xwayland child: {e}")),
-            }
-        }
+        Err(e) => Err(e),
     }
 }
 

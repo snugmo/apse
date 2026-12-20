@@ -125,6 +125,96 @@ pub fn lifetime_socketpair(what: &str) -> Result<(OwnedFd, OwnedFd)> {
     Ok((side, child))
 }
 
+/// What [`supervise_fds`] decided.
+#[derive(Debug, PartialEq, Eq)]
+pub enum LoopOutcome {
+    /// A stop signal: the child was terminated and reaped.
+    Stopped,
+    /// The child exited on its own with this exit code (a
+    /// signal-killed child reports 1 — `code().unwrap_or(1)`; a
+    /// signal death must never read as a clean exit 0).
+    Exited(i32),
+}
+
+/// The `poll(signalfd, pidfd)` loop both satellites share: block
+/// until a stop signal or the child's exit, terminating the child on
+/// the stop path and returning the decision. Extracted from
+/// `dbus_proxy::supervise_fds` (quality-sweep-2026-12-b.md #20 —
+/// the Xwayland satellite ran an untested inline copy of it). The
+/// `process::exit` on a failed child exit stays in the *caller* —
+/// the seam never takes the process down, so the fork-based harness
+/// tests can drive it against a fake child. The fds belong to the
+/// caller; `what` names the satellite in the log/error messages.
+pub fn supervise_fds(
+    sigfd: &nix::sys::signalfd::SignalFd,
+    pidfd: &std::os::fd::OwnedFd,
+    child: &mut process::Child,
+    what: &str,
+) -> Result<LoopOutcome> {
+    loop {
+        let mut polls = [
+            rustix::event::PollFd::new(sigfd, rustix::event::PollFlags::IN),
+            rustix::event::PollFd::new(pidfd, rustix::event::PollFlags::IN),
+        ];
+        match rustix::event::poll(&mut polls, None) {
+            Ok(_) => {}
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(e) => {
+                return Err(anyhow::anyhow!("poll(2) in the {what} loop: {e}"));
+            }
+        }
+
+        // A signal asked us to stop?
+        if polls[0].revents().intersects(rustix::event::PollFlags::IN) {
+            // `poll` reported the signalfd readable, but the record
+            // can be gone by the time we read (a concurrent read on
+            // the same fd, or the kernel's poll/read race): a
+            // nonblocking signalfd read then returns EAGAIN → `None`.
+            // That is "nothing to act on", not a failure — just
+            // re-poll.
+            let Some(siginfo) = sigfd
+                .read_signal()
+                .map_err(|e| anyhow::anyhow!("reading the signalfd: {e}"))?
+            else {
+                continue;
+            };
+            let action = match Signal::try_from(siginfo.ssi_signo as i32) {
+                Ok(signal) => crate::sidecar::action(signal),
+                // A signal number outside nix's enum (the real-time
+                // range 34-64): blocked, routed here, ignored.
+                Err(_) => {
+                    debug!(
+                        "ignoring signal number {} (real-time range)",
+                        siginfo.ssi_signo
+                    );
+                    "continue"
+                }
+            };
+            if action == "stop" {
+                log::info!("{what}: stop signal; terminating the child and exiting");
+                crate::sidecar::terminate_child(child);
+                return Ok(LoopOutcome::Stopped);
+            }
+        }
+
+        // The child exited on its own?
+        if polls[1].revents().intersects(rustix::event::PollFlags::IN) {
+            match child.wait() {
+                Ok(status) => {
+                    // `None` = killed by a signal (exit 0 would
+                    // read as a clean exit and hide the crash).
+                    let code = status.code().unwrap_or(1);
+                    log::info!("{what}: child exited with {code}; exiting");
+                    return Ok(LoopOutcome::Exited(code));
+                }
+                Err(e) => {
+                    return Err(anyhow::anyhow!("waiting on the {what} child: {e}"));
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

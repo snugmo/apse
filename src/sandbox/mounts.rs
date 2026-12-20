@@ -194,62 +194,12 @@ fn relabel_state_tree(root: &Path) {
     }
 }
 
+/// The shared best-effort relabel of one path (quality-sweep-
+/// 2026-12-b.md #20 — the single implementation lives in
+/// [`apse::mcs::relabel_path_best_effort`]; this is the sandbox's
+/// alias, kept so the tree walks read as relabels).
 pub(crate) fn relabel_to(p: &Path, want: &str) {
-    use std::os::unix::ffi::OsStrExt;
-    let cpath = match std::ffi::CString::new(p.as_os_str().as_bytes()) {
-        Ok(c) => c,
-        Err(_) => return,
-    };
-    // The pre-check read: on this kernel `getxattr "security.selinux"`
-    // has no MAC check (`selinux_inode_getsecurity` only converts the
-    // inode's SID to a context string), so it is safe from any label.
-    let mut buf = [0u8; 256];
-    // SAFETY: `cpath` is a valid, NUL-terminated CString; the
-    // name is a c-string literal; `buf` is valid for its length.
-    let n = unsafe {
-        libc::getxattr(
-            cpath.as_ptr(),
-            c"security.selinux".as_ptr(),
-            buf.as_mut_ptr().cast::<libc::c_void>(),
-            buf.len(),
-        )
-    };
-    if n < 0 {
-        let e = io::Error::last_os_error();
-        if e.kind() != io::ErrorKind::Unsupported {
-            eprintln!("apse: warning: getxattr on {} failed: {e}", p.display());
-        }
-        return; // no selinux xattr on this fs — nothing to relabel
-    }
-    if n > 0 {
-        let cur = String::from_utf8_lossy(&buf[..n as usize])
-            .trim_end_matches('\0')
-            .to_string();
-        if cur == want {
-            return;
-        }
-    }
-    // SAFETY: `cpath` is a valid, NUL-terminated CString (a raw
-    // Rust byte buffer is not one — LESSONS #43); the value
-    // pointer is valid for its exact byte length (the kernel
-    // NUL-terminates the stored value itself, kmemdup_nul).
-    let r = unsafe {
-        libc::setxattr(
-            cpath.as_ptr(),
-            c"security.selinux".as_ptr(),
-            want.as_bytes().as_ptr() as *const libc::c_void,
-            want.len(),
-            0,
-        )
-    };
-    if r != 0 {
-        let e = io::Error::last_os_error();
-        eprintln!(
-            "apse: warning: could not relabel {} to {}: {e}",
-            p.display(),
-            want
-        );
-    }
+    apse::mcs::relabel_path_best_effort(p, want);
 }
 
 /// One home/XDG bind of the private-home model (decision #43): the
