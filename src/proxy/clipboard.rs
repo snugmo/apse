@@ -52,12 +52,14 @@ use super::{ForwardAction, first_fd_arg};
 /// The clipboard policy for sandboxed clients.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ClipboardPolicy {
-    /// Pass-through (the default): `wl_data_offer.receive` requests
-    /// are relayed unchanged (subject to the fd sanity check).
+    /// Pass-through: `wl_data_offer.receive` requests are relayed
+    /// unchanged (subject to the fd sanity check). The explicit
+    /// `--clipboard-policy allow` opt-out; S6 made `deny` the default.
     Allow,
     /// A `receive` is relayed only if the data it reads is provably
     /// the app's own (a read-back of a selection or drag the app
-    /// itself set); every other read is dropped.
+    /// itself set); every other read is dropped. The default since
+    /// S6 (the proxy's `--clipboard-policy` default).
     Deny,
 }
 

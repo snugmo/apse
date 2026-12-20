@@ -31,7 +31,9 @@
 //! * **Selection receive-gate** ([`clipboard`]): with the `deny` policy it
 //!   gates `receive` on both selection protocols, relaying only reads of data
 //!   the app set itself, and (with a broker) asks the user before dropping a
-//!   read of host data.
+//!   read of host data. `deny` is the CLI default since S6 (the relay itself
+//!   is policy-agnostic — the caller chooses), and the proxy defaults its
+//!   broker socket to `$XDG_RUNTIME_DIR/apse-broker`.
 //! * **Copy-out gate** (6.5.9, `--copy-out-gate`): holds the app's
 //!   `set_selection` per selection and releases it on demand through the
 //!   per-instance arm socket.

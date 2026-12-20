@@ -23,7 +23,7 @@ mod wayland;
 use anyhow::{Context, Result};
 use clap::Parser;
 use env_logger::Env;
-use log::{Level, info, log_enabled};
+use log::{Level, info, log_enabled, warn};
 use std::io::Write as _;
 use std::path;
 use std::sync::Arc;
@@ -412,9 +412,13 @@ fn run_proxy(args: &WaylandArgs) -> Result<()> {
     };
     // The audit identity. Always on; `RUST_LOG=warn` suppresses the stream.
     let audit = apse::proxy::AuditConfig::new(app_id.clone(), instance_id.clone());
-    // The optional prompt broker: when a denied read lands, the
-    // relay asks here (a fresh connection per ask) before dropping.
-    let broker = match &args.broker_socket {
+    // The prompt broker: when a denied read lands, the relay asks
+    // here (a fresh connection per ask) before dropping. Default
+    // (S6): `$XDG_RUNTIME_DIR/apse-broker` — the socket the
+    // `apse broker` unit binds and `apse arm --in` defaults to — so
+    // a relay prompts by default. A missing broker only fails
+    // closed: a denied read stays dropped instead of being asked.
+    let broker = match args.broker_socket.as_deref() {
         Some(p) => {
             let p = resolve_listener_path(p)?;
             if args.notify_copy_out {
@@ -438,7 +442,43 @@ fn run_proxy(args: &WaylandArgs) -> Result<()> {
                 ..Default::default()
             })
         }
-        None => None,
+        None => {
+            // Default (S6): `$XDG_RUNTIME_DIR/apse-broker`, the socket
+            // the `apse broker` unit binds and `apse arm --in`
+            // defaults to. An unresolvable runtime dir or an absent
+            // broker must not keep the relay from starting — the gate
+            // then simply never asks (every failure path fails
+            // closed anyway), so this only loses the prompt.
+            let path = runtime_dir(
+                "XDG_RUNTIME_DIR must be set: the default prompt-broker \
+                 socket lives in $XDG_RUNTIME_DIR/apse-broker",
+            )
+            .map(|xdg| xdg.join("apse-broker"));
+            match path {
+                Ok(p) => {
+                    info!(
+                        "Prompt broker: {} (default; denied reads are asked before \
+                         dropping — run `apse broker` to enable prompting; a missing or \
+                         slow broker fails closed)",
+                        p.display()
+                    );
+                    Some(apse::proxy::BrokerConfig {
+                        socket: p,
+                        app: app_id.clone(),
+                        instance: instance_id.clone(),
+                        notify_copy_out: args.notify_copy_out,
+                        ..Default::default()
+                    })
+                }
+                Err(e) => {
+                    warn!(
+                        "the default prompt-broker socket cannot be resolved ({e}); \
+                         denied reads stay dropped without a prompt"
+                    );
+                    None
+                }
+            }
+        }
     };
     match apse::proxy::event_loop(
         &public,

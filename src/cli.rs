@@ -133,11 +133,16 @@ impl Cli {
                 }
                 let clipboard = apse::proxy::ClipboardPolicy::parse(&w.clipboard_policy)
                     .map_err(|e| anyhow::anyhow!("{e}"))?;
-                if !w.proxy && clipboard != apse::proxy::ClipboardPolicy::Allow {
-                    bail!(
-                        "--clipboard-policy {} is only valid together with --proxy; \
-                         the tag-and-park mode has no relay to filter",
-                        w.clipboard_policy,
+                // S6: the CLI default is `deny`, which tag-and-park
+                // cannot honour (no relay to filter) — but rejecting
+                // the *default* would make plain `apse wayland` fail
+                // to parse. Any valid policy is accepted as inert in
+                // this mode (the clipboard is ungated either way);
+                // an invalid one is still rejected by the parse above.
+                if !w.proxy && clipboard == apse::proxy::ClipboardPolicy::Deny {
+                    log::warn!(
+                        "--clipboard-policy deny has no effect in tag-and-park mode \
+                         (there is no relay to gate); the clipboard is ungated either way"
                     );
                 }
             }
@@ -380,19 +385,19 @@ pub(crate) struct WaylandArgs {
     )]
     pub(crate) allow_globals: Vec<String>,
     /// (Proxy mode only) clipboard policy for the sandboxed apps:
-    /// `allow` (the default) relays `wl_data_offer.receive` requests
-    /// unchanged; `deny` relays a receive only when it reads data the
-    /// app itself put on the clipboard — every other read is dropped
-    /// silently (the app sees an empty clipboard; its own copy-and-
-    /// paste keeps working). In both policies a receive whose fd is
-    /// not an in-memory channel (memfd/pipe/socket) is a fatal
-    /// protocol error: compositors do not inspect the fd they are
-    /// handed, so the check is what stops an app from directing
-    /// clipboard data into a file
+    /// `deny` (the default, S6) relays a receive only when it reads
+    /// data the app itself put on the clipboard — every other read is
+    /// dropped silently (the app sees an empty clipboard; its own
+    /// copy-and-paste keeps working); `allow` relays
+    /// `wl_data_offer.receive` requests unchanged. In both policies a
+    /// receive whose fd is not an in-memory channel (memfd/pipe/socket)
+    /// is a fatal protocol error: compositors do not inspect the fd
+    /// they are handed, so the check is what stops an app from
+    /// directing clipboard data into a file
     #[arg(
         long,
         env = "APSE_CLIPBOARD_POLICY",
-        default_value = "allow",
+        default_value = "deny",
         value_name = "POLICY"
     )]
     pub(crate) clipboard_policy: String,
@@ -400,7 +405,11 @@ pub(crate) struct WaylandArgs {
     /// clipboard gate drops a foreign read, the proxy asks the broker
     /// (which prompts the user on the host); an approved read opens
     /// the gate's intent window (1500 ms) and goes through. When the
-    /// broker is missing or times out, the read is dropped anyway
+    /// broker is missing or times out, the read is dropped anyway.
+    /// Defaults to `$XDG_RUNTIME_DIR/apse-broker` (the socket the
+    /// `apse broker` unit binds and `apse arm --in` defaults to), so
+    /// a relay prompts by default; pass an explicit path to override
+    /// (S6)
     #[arg(long, env = "APSE_BROKER_SOCKET")]
     pub(crate) broker_socket: Option<path::PathBuf>,
     /// (Proxy mode only) notify the host broker — a desktop
@@ -1420,7 +1429,7 @@ mod tests {
     }
 
     #[test]
-    fn wayland_clipboard_policy_defaults_to_allow_and_accepts_deny() {
+    fn wayland_clipboard_policy_defaults_to_deny_and_accepts_allow() {
         without_apse_env(|| {
             let base = [
                 "apse",
@@ -1437,22 +1446,28 @@ mod tests {
                 "--sandbox-engine",
                 "apse",
             ];
+            // S6: the default is the gate (deny).
             let args = parse_wayland(&base).expect("the default policy must parse");
-            assert_eq!(args.clipboard_policy, "allow");
+            assert_eq!(args.clipboard_policy, "deny");
             let cli = Cli::try_parse_from(base).expect("the default policy validates");
             cli.validate().expect("the default policy validates");
+            // The pass-through remains an explicit opt-out.
             let mut argv: Vec<&str> = base.to_vec();
-            argv.extend(["--clipboard-policy", "deny"]);
-            let args = parse_wayland(&argv).expect("an explicit deny must parse");
-            assert_eq!(args.clipboard_policy, "deny");
-            let cli = Cli::try_parse_from(argv).expect("an explicit deny validates");
-            cli.validate().expect("an explicit deny validates");
+            argv.extend(["--clipboard-policy", "allow"]);
+            let args = parse_wayland(&argv).expect("an explicit allow must parse");
+            assert_eq!(args.clipboard_policy, "allow");
+            let cli = Cli::try_parse_from(argv).expect("an explicit allow validates");
+            cli.validate().expect("an explicit allow validates");
         });
     }
 
     #[test]
-    fn wayland_clipboard_policy_deny_requires_proxy() {
+    fn wayland_clipboard_policy_deny_is_inert_without_proxy() {
         without_apse_env(|| {
+            // S6 flipped the default to `deny`, so tag-and-park must
+            // not reject it (the default would otherwise fail to
+            // parse) — a valid policy value is accepted as inert in
+            // this mode, and an invalid one is still rejected.
             let cli = Cli::try_parse_from([
                 "apse",
                 "wayland",
@@ -1467,11 +1482,29 @@ mod tests {
                 "--sandbox-engine",
                 "apse",
             ])
-            .expect("clap cannot test a flag's value against another flag; validate() does");
+            .expect("the default policy value must parse");
+            cli.validate()
+                .expect("--clipboard-policy deny without --proxy is inert, not an error");
+
+            let cli = Cli::try_parse_from([
+                "apse",
+                "wayland",
+                "--listen",
+                "/run/apse/wayland-1",
+                "--clipboard-policy",
+                "sometimes",
+                "--app-id",
+                "a",
+                "--instance-id",
+                "i",
+                "--sandbox-engine",
+                "apse",
+            ])
+            .expect("clap cannot test a flag's value; validate() does");
             let err = cli
                 .validate()
-                .expect_err("--clipboard-policy deny without --proxy must be rejected");
-            assert!(err.to_string().contains("--proxy"), "{err}");
+                .expect_err("an invalid policy value is rejected in any mode");
+            assert!(err.to_string().contains("sometimes"), "{err}");
         });
     }
 
