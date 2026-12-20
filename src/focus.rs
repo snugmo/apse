@@ -11,13 +11,15 @@
 //! instance listener's inode (the fd table's `socket:[N]` links) in
 //! `/proc/net/unix` (the socket file itself is never opened; this
 //! kernel answers that with ENXIO). The dir name `<app>-<inst>`
-//! splits ambiguously, so a candidate is adopted only when an
-//! `apse` process (the pid itself or an ancestor) names the same
-//! pair via `--app-id`/`--instance-id`; anything else is a
-//! refuse-to-guess error. The *why* (a wrong guess is the
-//! cross-instance leak the arm's prompt closes) and the reply
-//! framing live in `PLAN.md` (decision #53) and `LESSONS.md` #94 —
-//! keep this module doc a map, not a re-statement.
+//! splits ambiguously, so a candidate is adopted only when a
+//! **trusted** `apse` process names the same pair via
+//! `--app-id`/`--instance-id` — trust requires the process to run
+//! this binary from outside the target's pid namespaces, because
+//! argv/environ are the app's to forge (quality-sweep-2026-12-b.md
+//! #4); anything else is a refuse-to-guess error. The *why* (a wrong
+//! guess is the cross-instance leak the arm's prompt closes) and the
+//! reply framing live in `PLAN.md` (decision #53) and `LESSONS.md`
+//! #94 — keep this module doc a map, not a re-statement.
 
 use anyhow::{Result, anyhow, bail};
 use serde_json::Value;
@@ -335,7 +337,7 @@ pub(super) fn split_candidates(name: &str) -> Vec<(String, String)> {
 /// The `--app-id`/`--instance-id` pair in a NUL-separated argv, if
 /// present (both are required to count; the run pipeline and the
 /// relay always carry both).
-pub(super) fn argv_app_instance(argv: &str) -> Option<(String, String)> {
+fn argv_app_instance(argv: &str) -> Option<(String, String)> {
     let args: Vec<&str> = argv.split('\0').filter(|s| !s.is_empty()).collect();
     let get = |flag: &str| -> Option<String> {
         args.iter()
@@ -349,12 +351,6 @@ pub(super) fn argv_app_instance(argv: &str) -> Option<(String, String)> {
     }
 }
 
-fn argv_is_apse(argv: &str) -> bool {
-    let first = argv.split('\0').next().unwrap_or("");
-    let base = first.rsplit('/').next().unwrap_or(first);
-    base == "apse"
-}
-
 /// Chain (3)+(4): resolve a pid to (app, instance).
 ///
 /// `environ` is `/proc/<pid>/environ`; `fd_links` is the
@@ -363,17 +359,20 @@ fn argv_is_apse(argv: &str) -> bool {
 /// argv first, then its ancestor chain (parents first), each a
 /// NUL-separated argv.
 ///
-/// A candidate (app, instance) is adopted only when an `apse` process
-/// (the pid itself or an ancestor) names the same pair via
-/// `--app-id`/`--instance-id`. A dir name with exactly one legal split
-/// is taken without an ancestor; anything more ambiguous is a
-/// refuse-to-guess error.
+/// A candidate (app, instance) is adopted only when a **trusted**
+/// `apse` process names the same pair via `--app-id`/`--instance-id`.
+/// Trust is decided by the caller (see [`ChainLink`]): argv alone is
+/// app-controlled — a sandboxed app can re-exec itself as
+/// `argv[0]="apse" --app-id B --instance-id 1` and forge the pair
+/// (quality-sweep-2026-12-b.md #4). A dir name with exactly one legal
+/// split is taken without an apse process; anything more ambiguous is
+/// a refuse-to-guess error.
 pub(super) fn resolve_pid_to_instance(
     pid: u32,
     environ: &str,
     fd_links: &[(path::PathBuf, String)],
     unix: &str,
-    self_and_ancestors: &[(u32, String)],
+    self_and_ancestors: &[ChainLink],
 ) -> Result<(String, String)> {
     // Collect the instance dir names this pid is associated with:
     // its own environ (the direct-app case) and its bound Unix
@@ -399,11 +398,12 @@ pub(super) fn resolve_pid_to_instance(
         );
     }
 
-    // The exact (app, instance) named by an `apse` process, if any.
+    // The exact (app, instance) named by a *trusted* `apse` process,
+    // if any (the trust test is the caller's — see [`ChainLink`]).
     let apse_pair = self_and_ancestors
         .iter()
-        .find(|(_, argv)| argv_is_apse(argv))
-        .and_then(|(_, argv)| argv_app_instance(argv));
+        .filter(|l| l.trusted)
+        .find_map(|l| argv_app_instance(&l.argv));
 
     if let Some((app, inst)) = apse_pair {
         for name in &names {
@@ -421,8 +421,8 @@ pub(super) fn resolve_pid_to_instance(
         );
     }
 
-    // No apse process names a pair: only a uniquely-split name is
-    // safe to take.
+    // No trusted apse process names a pair: only a uniquely-split
+    // name is safe to take.
     for name in &names {
         let c = split_candidates(name);
         if c.len() == 1 {
@@ -430,18 +430,49 @@ pub(super) fn resolve_pid_to_instance(
         }
     }
     bail!(
-        "the instance dir name(s) {:?} are ambiguous and no apse process \
-         names the exact pair: refusing to guess (use --app-id/--instance-id)",
+        "the instance dir name(s) {:?} are ambiguous and no trusted apse \
+         process names the exact pair: refusing to guess (use \
+         --app-id/--instance-id)",
         names
     )
 }
 
+/// One link of the focused pid's ancestor chain: its argv plus the
+/// trust verdict of the caller's test.
+///
+/// The argv alone is **app-controlled**: a sandboxed app can re-exec
+/// itself as `argv[0]="apse" --app-id B --instance-id 1` with a
+/// forged environ, and the ancestor walk starts at the focused pid —
+/// so the chain is only as trustworthy as its links' provenance
+/// (quality-sweep-2026-12-b.md #4). The trust test ([`trusted_link`])
+/// requires the process to be outside the target's pid namespace and
+/// its `/proc/<p>/exe` to be the *same binary* that is resolving
+/// (canonically compared). The focused pid's own link is never
+/// trusted: the app controls it wholesale.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ChainLink {
+    pub pid: u32,
+    pub argv: String,
+    pub trusted: bool,
+}
+
 /// The pid's own argv plus its ancestor chain (parents first), read
 /// from `/proc`. Stopped at a missing entry (process gone) or PID 1.
-pub(super) fn self_and_ancestor_chain(pid: u32) -> Vec<(u32, String)> {
+///
+/// Every link is stamped with its trust verdict ([`link_trusted`]):
+/// the focused pid's own link is never trusted (the app controls it
+/// wholesale — #4), and an ancestor is trusted only when it runs
+/// **this** binary from **outside** the target's pid namespace.
+pub(super) fn self_and_ancestor_chain(pid: u32) -> Vec<ChainLink> {
+    let self_exe = std::env::current_exe().ok();
+    let target_pids = pid_namespace_pids(pid);
     let mut chain = Vec::new();
     if let Ok(argv) = fs::read_to_string(format!("/proc/{pid}/cmdline")) {
-        chain.push((pid, argv));
+        chain.push(ChainLink {
+            pid,
+            argv,
+            trusted: false,
+        });
     }
     let mut cur = pid;
     let mut seen: HashSet<u32> = HashSet::new();
@@ -454,13 +485,108 @@ pub(super) fn self_and_ancestor_chain(pid: u32) -> Vec<(u32, String)> {
         match ppid {
             Some(p) if p > 0 => {
                 let argv = fs::read_to_string(format!("/proc/{p}/cmdline")).unwrap_or_default();
-                chain.push((p, argv));
+                let trusted = link_trusted(p, &target_pids, self_exe.as_deref());
+                chain.push(ChainLink {
+                    pid: p,
+                    argv,
+                    trusted,
+                });
                 cur = p;
             }
             _ => break,
         }
     }
     chain
+}
+
+/// The pid-namespace inode of `pid` (`/proc/<pid>/ns/pid_for_children`
+/// is the *child* ns; `ns/pid` is this process's), or `None` when it
+/// cannot be read. Two processes share a namespace iff their inodes
+/// match.
+fn pid_ns_inode(pid: u32) -> Option<u64> {
+    let link = fs::read_link(format!("/proc/{pid}/ns/pid")).ok()?;
+    // The target reads as `pid:[<inode>]`.
+    let s = link.to_str()?;
+    let inner = s.strip_prefix("pid:[")?.strip_suffix(']')?;
+    inner.parse().ok()
+}
+
+/// The set of pid-namespace inodes the target lives in: its own plus
+/// every pid in its (already-forked) tree — the app's descendants are
+/// part of the attack surface too. Ancestor links are trusted only
+/// when they live in none of them.
+fn pid_namespace_pids(pid: u32) -> HashSet<u64> {
+    let mut inodes = HashSet::new();
+    if let Some(i) = pid_ns_inode(pid) {
+        inodes.insert(i);
+    }
+    collect_tree_ns_inodes(pid, &mut inodes);
+    inodes
+}
+
+/// Breadth-first over `/proc/<pid>/task/*/children` (each line is a
+/// whitespace-separated pid list), stamping every descendant's pid-ns
+/// inode. Bounded by the `seen` set (a pid cannot cycle) and by the
+/// tree's own size.
+fn collect_tree_ns_inodes(root: u32, inodes: &mut HashSet<u64>) {
+    let mut queue = vec![root];
+    let mut seen: HashSet<u32> = HashSet::new();
+    while let Some(p) = queue.pop() {
+        if !seen.insert(p) {
+            continue;
+        }
+        let children = match fs::read_to_string(format!("/proc/{p}/task")) {
+            Ok(t) => t,
+            Err(_) => continue,
+        };
+        for tid in children
+            .lines()
+            .filter_map(|l| l.trim().parse::<u32>().ok())
+        {
+            let kids =
+                fs::read_to_string(format!("/proc/{p}/task/{tid}/children")).unwrap_or_default();
+            for c in kids
+                .split_whitespace()
+                .filter_map(|c| c.parse::<u32>().ok())
+            {
+                if let Some(i) = pid_ns_inode(c) {
+                    inodes.insert(i);
+                }
+                queue.push(c);
+            }
+        }
+    }
+}
+
+/// The trust test for one ancestor link (quality-sweep-2026-12-b.md
+/// #4): trusted only when
+///
+/// 1. its `/proc/<p>/exe` resolves (canonically) to **this** binary —
+///    a re-exec'd fake (`argv[0]="apse"`) run from a copy of the
+///    binary elsewhere fails the comparison, and the running binary
+///    itself passes trivially;
+/// 2. it lives **outside** every pid namespace of the target's tree —
+///    an in-namespace ancestor is the app's own process (the classic
+///    `unshare --fork` re-exec case), never a real `apse run`.
+fn link_trusted(pid: u32, target_ns: &HashSet<u64>, self_exe: Option<&path::Path>) -> bool {
+    let Some(self_exe) = self_exe else {
+        return false;
+    };
+    let exe = match fs::canonicalize(format!("/proc/{pid}/exe")) {
+        Ok(e) => e,
+        Err(_) => return false,
+    };
+    let self_canon = match fs::canonicalize(self_exe) {
+        Ok(e) => e,
+        Err(_) => return false,
+    };
+    if exe != self_canon {
+        return false;
+    }
+    match pid_ns_inode(pid) {
+        Some(i) => !target_ns.contains(&i),
+        None => false,
+    }
 }
 
 /// Extract the ppid (field 4) from `/proc/<pid>/stat`, skipping the
@@ -700,16 +826,29 @@ mod tests {
         assert_eq!(argv_app_instance(app), None);
     }
 
+    /// A chain link as the tests construct them: the trust verdict
+    /// is what [`resolve_pid_to_instance`] consults, the argv alone
+    /// no longer counts (#4).
+    fn link(pid: u32, argv: &str, trusted: bool) -> ChainLink {
+        ChainLink {
+            pid,
+            argv: argv.to_string(),
+            trusted,
+        }
+    }
+
     #[test]
     fn resolve_direct_app_via_environ_and_ancestor() {
         let environ = "XDG_RUNTIME_DIR=/run/user/1000/apse/foot-1\0";
-        let chain = vec![(42u32, "python3\0probe.py\0".to_string())];
-        // The app's own argv is not apse; the ancestor names the pair.
+        let chain = vec![link(42, "python3\0probe.py\0", false)];
+        // The app's own argv is not apse; a *trusted* ancestor names
+        // the pair.
         let chain2 = vec![
-            (42u32, "python3\0probe.py\0".to_string()),
-            (
-                500u32,
-                "apse\x00run\x00--app-id\x00foot\x00--instance-id\x001\x00python3\x00".to_string(),
+            link(42, "python3\0probe.py\0", false),
+            link(
+                500,
+                "apse\x00run\x00--app-id\x00foot\x00--instance-id\x001\x00python3\x00",
+                true,
             ),
         ];
         let (app, inst) = resolve_pid_to_instance(42, environ, &[], "", &chain2).unwrap();
@@ -731,22 +870,39 @@ mod tests {
             "Num       RefCount Protocol Flags Type St Inode Path\n",
             "0: 00000002 00000000 00010000 0001 22 3829107 /run/user/1000/apse/firefox-2/wayland-1\n"
         );
-        // The relay *is* the apse process; its own argv names the pair.
-        let chain = vec![(
-            99u32,
-            "apse\x00wayland\x00--proxy\x00--app-id\x00firefox\x00--instance-id\x002\x00"
-                .to_string(),
+        // The relay *is* a trusted apse process; its argv names the
+        // pair.
+        let chain = vec![link(
+            99,
+            "apse\x00wayland\x00--proxy\x00--app-id\x00firefox\x00--instance-id\x002\x00",
+            true,
         )];
         let (app, inst) = resolve_pid_to_instance(99, environ, &fd_links, unix, &chain).unwrap();
         assert_eq!((app, inst), ("firefox".to_string(), "2".to_string()));
     }
 
+    /// #4: an ancestor that *looks* like `apse run --app-id my
+    /// --instance-id app-2` but is not trusted (the focused app
+    /// re-exec'd itself as such) must not name the pair — the
+    /// resolver falls through to the unique-split path, which refuses
+    /// an ambiguous name.
+    #[test]
+    fn resolve_ignores_an_untrusted_apse_argv() {
+        let environ = "XDG_RUNTIME_DIR=/run/user/1000/apse/my-app-2\0";
+        let forged = link(42, "apse\0run\0--app-id\0my\0--instance-id\0app-2\0", false);
+        assert!(resolve_pid_to_instance(42, environ, &[], "", &[forged]).is_err());
+        // Same argv, trusted: it names the pair.
+        let real = link(500, "apse\0run\0--app-id\0my\0--instance-id\0app-2\0", true);
+        let (app, inst) = resolve_pid_to_instance(42, environ, &[], "", &[real]).unwrap();
+        assert_eq!((app, inst), ("my".to_string(), "app-2".to_string()));
+    }
+
     #[test]
     fn resolve_refuses_when_ambiguous_and_unnamed() {
-        // An ambiguous dir name (two '-') with no apse process naming
-        // it: refuse to guess.
+        // An ambiguous dir name (two '-') with no trusted apse process
+        // naming it: refuse to guess.
         let environ = "XDG_RUNTIME_DIR=/run/user/1000/apse/my-app-2\0";
-        let chain = vec![(42u32, "some-other-process\0arg\0".to_string())];
+        let chain = vec![link(42, "some-other-process\0arg\0", false)];
         assert!(resolve_pid_to_instance(42, environ, &[], "", &chain).is_err());
     }
 
@@ -754,5 +910,38 @@ mod tests {
     fn resolve_refuses_when_not_an_apse_instance() {
         let environ = "HOME=/home/u\0";
         assert!(resolve_pid_to_instance(42, environ, &[], "", &[]).is_err());
+    }
+
+    /// #4's trust test against the real `/proc`: this test process
+    /// (a) shares its own pid ns with a *target that is itself* (the
+    /// degenerate case: nothing in the tree may be trusted then), and
+    /// (b) is trusted for an *outside* target when `self_exe` is the
+    /// running binary. A pid that does not exist is never trusted.
+    #[test]
+    fn trust_test_rejects_the_own_tree_and_missing_pids() {
+        let me = std::process::id();
+        let self_exe = std::env::current_exe().unwrap();
+        let my_ns = pid_ns_inode(me).expect("own pid ns");
+
+        // The target IS this process: its own ns is in the set, so
+        // no ancestor of it can be trusted on that basis.
+        let in_tree: HashSet<u64> = [my_ns].into_iter().collect();
+        assert!(!link_trusted(me, &in_tree, Some(self_exe.as_path())));
+
+        // A target in a *different* ns: this process is outside it,
+        // and its exe is the running binary — trusted.
+        let outside: HashSet<u64> = [my_ns + 0xdead_beef].into_iter().collect();
+        assert!(link_trusted(me, &outside, Some(self_exe.as_path())));
+
+        // A wrong self_exe (a different binary) is never trusted.
+        let other = std::path::Path::new("/bin/sh");
+        if other.exists() {
+            assert!(!link_trusted(me, &outside, Some(other)));
+        }
+
+        // A missing pid is never trusted.
+        assert!(!link_trusted(u32::MAX, &outside, Some(self_exe.as_path())));
+        // Without a self_exe: never trusted.
+        assert!(!link_trusted(me, &outside, None));
     }
 }

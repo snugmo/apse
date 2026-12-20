@@ -88,7 +88,10 @@ things are**; behavior lives in README.md, decisions in PLAN.md.)*
     the focused window's node/pid to an apse instance via the window
     pid's in-sandbox `XDG_RUNTIME_DIR` (`/proc/<pid>/environ`, with a
     `/proc/net/unix` socket-inode fallback; refusing to guess when it
-    isn't an apse process, decision #53)
+    isn't an apse process, decision #53). An `--app-id`/`--instance-id`
+    pair in the ancestor chain counts only from a **trusted** link —
+    running this binary from outside the target's pid namespaces
+    (sweep-B #4: argv/environ are the app's to forge)
   - `dbus_proxy.rs` — the Phase-7.2 D-Bus sidecar: owns an
     `xdg-dbus-proxy` child (signalfd + pidfd `poll(2)` loop; stops it on
     TERM/INT/HUP); the child's lifetime is a private socketpair handed

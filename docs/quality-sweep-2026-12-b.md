@@ -4,7 +4,7 @@
 correctness findings remain.** Fixed so far (2026-12-18/19): #2, #14,
 #15 (both halves: the `kill(-1)` sentinel + waitpid-error→0, and the
 pre-exec `/dev/null` detach clobbering the spec stdio fds), #16, #17, #18 (the thread-join half),
-#5, #6, #7, #8 (re-verified: it was NOT actually fixed), #9 (both halves), #10, #11, #12, #13, #21, #22, #23, #25 (the Vulkan skip and the example-profile parse),
+#4, #5, #6, #7, #8 (re-verified: it was NOT actually fixed), #9 (both halves), #10, #11, #12, #13, #21, #22, #23, #25 (the Vulkan skip and the example-profile parse),
 #26, #28, and the whole Nits section except the keyringd teardown
 sleeps. A second sweep, run the evening of
 2026-12-18 after the morning sweep (`docs/quality-sweep-2026-12.md`)
@@ -65,12 +65,19 @@ verify before fixing.
    **Revised** in `docs/security-review-2026-12-file-access.md` S17: the
    kernel refuses nested userns creation to a chrooted process, so the
    chain as stated should fail; the open question is post-exec `CapEff`.
-4. **`src/focus.rs:403` — `--focus` trusts the focused process's own
+4. **✔ `src/focus.rs:403` — `--focus` trusts the focused process's own
    argv/environ.** The ancestor walk starts at the focused pid; an app can
    re-exec as `argv[0]="apse" --app-id B --instance-id 1` with a forged
    `XDG_RUNTIME_DIR` and make `apse arm --out --focus` release (or `--in`
    arm) instance B. Fix: trust only an ancestor outside the target's pid
    namespace whose `/proc/<p>/exe` is this binary.
+   *(fixed: the chain now carries a trust verdict per link — the
+   focused pid's own link is never trusted, and an ancestor counts
+   only when its canonicalised `/proc/<p>/exe` is the running binary
+   AND it lives outside every pid namespace of the target's tree
+   (the target's own ns plus all its descendants'); `argv` alone no
+   longer names a pair. Tests on both the resolver and the trust
+   test.)*
 5. **✔ `src/proxy/audit.rs:190` — the app-controlled mime string is written
    into audit lines unescaped** (and shown raw in the broker prompt);
    spaces/newlines can forge `key=value` fields or whole records. Fix:
