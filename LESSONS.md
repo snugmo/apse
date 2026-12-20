@@ -1902,3 +1902,19 @@ write-up.
     gate reads the record (EAGAIN → re-poll) before returning, exactly
     like the supervision loops already do.
     — *sidecar readiness gates, 2026-12-19; `src/fds.rs`.*
+135. **A mirrored CLI struct needs a lockstep parse test, and `flatten`
+    is the wrong tool when the two structs disagree on a required field.**
+    `apse shell` (decision #68 task 13.5) must carry every `run` flag, so
+    `ShellArgs` mirrors `RunArgs` field-by-field. The obvious `#[command
+    (flatten)] run: RunArgs` is wrong: `RunArgs.command` is
+    `required = true` (a `run` needs a command), and `shell`'s payload is
+    optional (`$SHELL` → `/bin/sh`), so flatten would inherit the
+    requirement and move every flag path to `args.run.<flag>`. The mirror
+    plus `to_run_args()` costs a little duplication, but the drift that
+    duplication invites is caught by `shell_flags_match_run_defaults`:
+    parse the same argv under both subcommands and compare every field.
+    Durable rule: when one struct must stay flag-identical to another but
+    differs in *one* field's optionality, mirror it explicitly and pin the
+    equivalence with a parse test — do not flatten.
+    — *`apse shell`, 2026-12-20; `src/cli.rs` (`ShellArgs`,
+    `shell_flags_match_run_defaults`).*
