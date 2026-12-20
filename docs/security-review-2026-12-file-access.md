@@ -286,13 +286,20 @@ the abstract scope (handle SysV IPC separately); private netns option.
 **Live:** `grep ' @' /proc/net/unix`; a two-thread connect-swap program;
 `xdpyinfo -display :0` under `ipc="full"`.
 
-### S16 — `apse decide` without `--prompt` resolves the *oldest* prompt — traced
+### S16 — `apse decide` without `--prompt` resolves the *oldest* prompt — ✔ code — **fixed (a)**
 `src/broker.rs:216-228`: app A keeps a dropped read pending; the user
 presses their `decide --decision allow` keybinding meaning to paste into
 app B; A gets the approval. An approval also opens a 1500 ms window
 covering both selections and every offer (`src/proxy/mod.rs:1266-1268`).
 **Fix:** require `--prompt` (or `--focus`) for `allow`; one pending prompt
 per instance; scope the window to the approved selection and mime.
+
+*(Fixed (a) this round: `Cli::validate` rejects `--decision` without
+`--prompt` — the CLI can no longer resolve the oldest prompt at all;
+the id comes from the listing. The broker core keeps its
+oldest-by-default protocol behavior (the integration tests exercise it
+directly). The proper fix (b) — one pending prompt per instance + the
+1500 ms window scoped to the approved selection/mime — remains open.)*
 
 ### S17 — Root swap via `chroot`: revised assessment — ✔ FIXED
 Quality sweep B #3 assumed a nested userns gives `CAP_SYS_CHROOT` and a

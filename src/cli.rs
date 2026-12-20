@@ -149,6 +149,21 @@ impl Cli {
             Command::Decide(d) => {
                 if let Some(s) = &d.decision {
                     apse::protocol::parse_decision(s).map_err(|e| anyhow::anyhow!("{e}"))?;
+                    // S16: a decision must name its prompt. Without
+                    // this, `decide --decision allow` resolves the
+                    // *oldest* pending prompt — a keybinding meant
+                    // for app B's prompt would approve app A's stale
+                    // one (and open its 1500 ms release window). The
+                    // listing path (no `--decision`) stays untargeted;
+                    // the id comes from the listing.
+                    if d.prompt.is_none() {
+                        bail!(
+                            "--decision requires --prompt <ID>: an untargeted \
+                             decision would resolve the *oldest* pending prompt, \
+                             which may be a different app's (S16). Run `apse \
+                             decide` (no flags) to list the pending ids."
+                        );
+                    }
                 }
             }
             Command::Arm(a) => {
@@ -448,7 +463,9 @@ pub(crate) struct DecideArgs {
     #[arg(long, value_name = "DECISION")]
     pub(crate) decision: Option<String>,
     /// The id of the pending prompt to decide (from the listing).
-    /// Omitted: the oldest pending prompt.
+    /// **Required** with `--decision` (S16): an untargeted decision
+    /// would resolve the *oldest* pending prompt, which may be a
+    /// different app's. Omitted: lists the pending prompts.
     #[arg(long, value_name = "ID")]
     pub(crate) prompt: Option<u32>,
 }
@@ -1541,13 +1558,39 @@ mod tests {
             assert!(err.to_string().contains("sometimes"), "{err}");
 
             for d in ["allow", "deny"] {
-                let args = parse_decide(&["apse", "decide", "--decision", d])
+                let args = parse_decide(&["apse", "decide", "--decision", d, "--prompt", "1"])
                     .expect("a valid keyword must parse");
                 assert_eq!(args.decision.as_deref(), Some(d));
-                let cli = Cli::try_parse_from(["apse", "decide", "--decision", d])
+                let cli = Cli::try_parse_from(["apse", "decide", "--decision", d, "--prompt", "1"])
                     .expect("a valid keyword must validate");
                 cli.validate().expect("a valid keyword must validate");
             }
+        });
+    }
+
+    /// S16: `--decision` without `--prompt` is rejected — an
+    /// untargeted decision would resolve the *oldest* pending prompt,
+    /// which may be a different app's (the keybinding-meant-for-B
+    /// approves-A's scenario).
+    #[test]
+    fn decide_decision_requires_a_prompt_id() {
+        without_apse_env(|| {
+            for d in ["allow", "deny"] {
+                let cli = Cli::try_parse_from(["apse", "decide", "--decision", d])
+                    .expect("parses at parse time; validate() enforces --prompt");
+                let err = cli
+                    .validate()
+                    .expect_err("--decision without --prompt must be rejected");
+                assert!(err.to_string().contains("--prompt"), "{err}");
+            }
+            // With --prompt it validates.
+            let cli =
+                Cli::try_parse_from(["apse", "decide", "--decision", "allow", "--prompt", "7"])
+                    .expect("parses");
+            cli.validate().expect("--prompt satisfies the requirement");
+            // The listing path (no --decision) stays untargeted.
+            let cli = Cli::try_parse_from(["apse", "decide"]).expect("parses");
+            cli.validate().expect("listing needs no --prompt");
         });
     }
 

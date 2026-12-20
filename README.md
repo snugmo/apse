@@ -396,9 +396,13 @@ The *user's* answer travels over a **second, session-scoped socket**
 
 ```sh
 apse decide                       # list the pending prompts (oldest first, each with an id)
-apse decide --decision allow      # resolve the oldest (or =deny)
-apse decide --prompt 3 --decision allow   # resolve a named one
+apse decide --prompt 3 --decision allow   # resolve a named one (=deny)
 ```text
+
+A decision **must** name its prompt (`--prompt <ID>`): an untargeted
+decision would resolve the *oldest* pending prompt, which may be a
+different app's — the keybinding meant for app B's prompt would then
+approve app A's stale one.
 
 If the decision socket cannot be bound, the broker degrades: interactive
 prompts are denied at once (`no-decision-socket`) instead of waited on;
