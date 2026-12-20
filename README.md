@@ -54,7 +54,7 @@ how *filesystem, D-Bus and network* are discriminated. Containment is
 layered:
 
 - **Unprivileged user namespace** — the app is its **real uid** — never root, never another user. The single-extent self-map (`<uid> <uid> 1`) leaves in-ns `0` *unmapped*, so no `setuid`/`setgid` to a privileged id is possible and there is no privilege escalation path
-- **Private rootfs (mount namespace)** — a **whitelist**: a fresh tmpfs root carrying only explicit binds (decision #54) — the app's content trees (`/usr`, `/etc`, …) read-only, its `$HOME` and XDG dirs a **private per-app state tree** (decision #43); everything else (`/root`, `/boot`, `/var`, `/srv`, `/media`, `/mnt`, other users' homes) is simply *absent*
+- **Private rootfs (mount namespace)** — a **whitelist**: a fresh tmpfs root carrying only explicit binds (decision #54) — the app's content trees (`/usr`, `/etc`, …) read-only, its `$HOME` and XDG dirs a **private per-(app, instance) state tree** (decisions #43/#68); everything else (`/root`, `/boot`, `/var`, `/srv`, `/media`, `/mnt`, other users' homes) is simply *absent*
 - **Landlock (nono)** — a **default-deny** filesystem floor: even paths the rootfs *shows* (e.g. `/etc`) cannot be opened or written outside the grants; AF_UNIX sockets: connect/send need a socket grant (per-instance dir, profile sockets) **or** a `ReadWrite` fs grant (the app's own socket — decision #59a), bind needs the fs grant
 - **seccomp-notify (nono)** — `openat`, `connect`, `bind`, … are routed to the supervisor and **auto-denied** by default — the choke point for both file and network
 - **cgroup + cgroup namespace** — the app lives in its own per-instance sub-cgroup and sees only `0::/`; scoped under systemd (via D-Bus) for visibility/accounting, or a raw-cgroup fallback
@@ -111,7 +111,7 @@ assembles:
    dir, decision #28) — the only place outside the new root. It carries
    the pieces the rebuild would destroy — the `/dev` nodes, the
    `sys/devices`, `sys/class` and `sys/dev` trees, the per-instance runtime dir
-   (item 6), and the per-app state tree (item 8) — out to the side
+   (item 6), and the per-instance state tree (item 8) — out to the side
    first; the per-instance `etc/` files (item 9) are written into the
    runtime dir here.
 2. The **new root**: a fresh tmpfs (mode `755`) on the scratch's
@@ -160,11 +160,17 @@ assembles:
    deliberately *invisible* here — the app can reach only the tagged
    socket.
 7. `/tmp` — a fresh tmpfs, sized by the profile (`tmp_size_mib`).
-8. The app's **home and XDG dirs** (decisions #43/#44): a **private
-   per-app state tree** under `$XDG_STATE_HOME/apse/<app-id>/` (home,
-   config, cache, data, state subdirs — persistent across runs,
-   disconnected from the real home and the host desktop) is bound over
-   `$HOME` and the XDG locations.
+8. The app's **home and XDG dirs** (decisions #43/#44, per-
+   (app, instance) since decision #68): a **private per-instance state
+   tree** under `$XDG_STATE_HOME/apse/<app>-<instance>/` (home, config,
+   cache, data, state subdirs — persistent across runs, disconnected
+   from the real home and the host desktop) is bound over `$HOME` and
+   the XDG locations. The per-instance key is the same `<app>-<instance>`
+   form the runtime dir uses; two instances of one app get **separate**
+   trees (the podman `podman run` analog — separate writable layers), and
+   `apse shell` lands in the *same* tree as the app (one environment).
+   A pre-instance tree (an older per-app one) is left in place, not
+   auto-moved.
 9. **Per-instance `/etc` files** (task 8.10, decision #61): `hosts`
    and `hostname` are generated into the per-instance runtime dir
    (`$XDG_RUNTIME_DIR/apse/<app>-<instance>/etc/`) and bound over the
@@ -457,7 +463,7 @@ cross-instance leak the prompt exists to close).
 
 ## The `apse` binary
 
-Nine subcommands (the relay logic lives in `src/proxy/`, the broker in
+Ten subcommands (the relay logic lives in `src/proxy/`, the broker in
 `src/broker.rs`, the wire protocol in `src/protocol.rs`, the `--focus`
 resolution in `src/focus.rs`, the instance listing in `src/ps.rs`, the
 sandbox in `src/sandbox/`):
@@ -497,7 +503,20 @@ sandbox in `src/sandbox/`):
    never the desktop's);
    everything after `--` is the command, e.g. `apse run -- /bin/sh -c
    'id'`.
-2. **`wayland`** — set up a tagged Wayland socket (tag-and-park), or
+2. **`shell`** — a shell inside the *same* (app, instance) sandbox as
+   the running app (decision #68 route 2: the `run` pipeline re-run
+   with a shell payload — **not** `setns`-into the live process, which
+   hits the capability wall: joining a nested mount ns needs
+   `CAP_SYS_ADMIN` in the target ns). It shares the per-instance state
+   tree, rootfs, and MCS pair with the app — the "agent harness /
+   sidecar beside the main app" use case, the `podman exec` analog.
+   Same flags as `run` (they stay in lockstep — a parse test asserts
+   it); the payload is optional and defaults to `$SHELL`, then
+   `/bin/sh`: `apse shell --app-id ff` opens a shell in ff's sandbox,
+   `apse shell -- /bin/bash -l` runs a specific one. A run-time
+   collision check refuses if another *live* instance already holds
+   the same (app, instance) (the `apse ps` liveness rule).
+3. **`wayland`** — set up a tagged Wayland socket (tag-and-park), or
    with `--proxy` run the transparent relay. Options: `--app-id` /
    `--instance-id` / `--sandbox-engine` (required, non-empty; `APSE_*`
    env vars honoured); `--listen <path>` (required unless
@@ -507,17 +526,17 @@ sandbox in `src/sandbox/`):
    allow|deny` (default `deny`), `--copy-out-gate`, `--broker-socket
    <path>` (default `$XDG_RUNTIME_DIR/apse-broker` in proxy mode),
    `--notify-copy-out` (the relay's policies, all proxy-only).
-3. **`broker`** — the clipboard prompt broker (host user service):
+4. **`broker`** — the clipboard prompt broker (host user service):
    `--listen <path>` (required unless `--socket-activation`; the
    `APSE_SOCKET_PATH` environment variable is honoured) /
    `--socket-activation`, `--auto-decide <allow|deny>` (test hook),
    `--broker-timeout-millis` (default 30000,
    `APSE_BROKER_TIMEOUT_MILLIS` honoured).
-4. **`decide`** — one-shot client of the broker's decision socket:
+5. **`decide`** — one-shot client of the broker's decision socket:
    `--decision allow|deny` (without it, lists the pending prompts) and
    `--prompt <id>` (omit: the oldest). Intended for a keybinding or a
    notification action.
-5. **`arm`** — one-shot client, in two directions: **`--in`**
+6. **`arm`** — one-shot client, in two directions: **`--in`**
    (6.5.8, the default when neither flag is given) is the broker's
    `clipboard-arm` kind (the per-instance paste arm; see the broker
    section above) — pre-authorize one clipboard *read* for one apse
@@ -533,7 +552,7 @@ sandbox in `src/sandbox/`):
    any) and `--ttl-millis <MS>` (default 10000) apply to `--in` only,
    and `--broker-socket <path>` (default `$XDG_RUNTIME_DIR/apse-broker`;
    `APSE_BROKER_SOCKET` honoured) is used by `--in` only.
-6. **`dbus-proxy`** — a host sidecar wrapping `xdg-dbus-proxy` that
+7. **`dbus-proxy`** — a host sidecar wrapping `xdg-dbus-proxy` that
    bridges the session bus to a per-instance public D-Bus socket (the
    app's `DBUS_SESSION_BUS_ADDRESS` points at it): `--app-id` /
    `--instance-id` (default `app` / `1`), `--bus-address` (default the
@@ -541,7 +560,7 @@ sandbox in `src/sandbox/`):
    (default `bus.sock`), repeatable `--see` / `--talk` / `--own`
    (bus-name rules) and `--call` / `--broadcast` (`NAME=RULE` rules),
    `--proxy-bin` (default `xdg-dbus-proxy` on `PATH`).
-7. **`xwayland`** — the optional host-side satellite giving the
+8. **`xwayland`** — the optional host-side satellite giving the
    sandboxed app a per-instance X display (a host-side Xwayland client
    of the desktop compositor; the X socket and the MIT auth file live in
    the instance runtime dir's `x/` subdir — decision #47 — and the app's
@@ -551,7 +570,7 @@ sandbox in `src/sandbox/`):
    `--wayland-display` (default the `WAYLAND_DISPLAY` environment
    variable), `--xwayland-bin` (default `Xwayland`), `--rootless`
    (default true — there is no `--no-rootless` flag).
-8. **`ps`** — list the instances on this host (like `docker ps` /
+9. **`ps`** — list the instances on this host (like `docker ps` /
    `flatpak ps`): one row per per-instance runtime dir under
    `$XDG_RUNTIME_DIR/apse/`, each probed with the same liveness rule
    the bind skeleton uses (a socket that refuses connections is
@@ -565,7 +584,7 @@ sandbox in `src/sandbox/`):
    because they hold the app's persistent state). A duplicate
    `--instance-id` now fails with a pointer to `ps` and the fix
    (`--instance-id <name>`).
-9. **`keyring`** — the segregated Secret Service sidecar (task 6.6):
+10. **`keyring`** — the segregated Secret Service sidecar (task 6.6):
    owns a **private `dbus-daemon` session bus** in the instance runtime
    dir (`bus-priv.sock`, owner-only) and a `gnome-keyring-daemon` on
    it, so a sandboxed app that hard-requires `org.freedesktop.secrets`
@@ -589,7 +608,7 @@ sandbox in `src/sandbox/`):
    The keyring *files* live in a dedicated host-side tree —
    `$XDG_DATA_HOME/apse-keyring/<app-id>/` (keyring files under
    `keyrings/`, persistent across runs) — **deliberately not the
-   per-app state tree**, whose subdirs the sandbox binds over its
+   per-instance state tree**, whose subdirs the sandbox binds over its
    home and XDG dirs (decision #43): a keyring file (or the plaintext
    passphrase) inside a tree the sandbox can reach would defeat the
    whole boundary. Pair it with `run --keyring`.
@@ -665,7 +684,7 @@ tmp_size_mib = 2048        # size of the fresh /tmp (0 = kernel default)
 ro_binds = ["/opt/rustrover"]
 
 # Extra writable binds, on top of the app's private
-# per-app home/XDG tree (decision #43).
+# per-instance home/XDG tree (decisions #43/#68).
 rw_binds = []
 
 # A standalone app you downloaded and extracted (not installed):
@@ -888,11 +907,14 @@ and — optionally, where the local `apse` SELinux module is installed
 (phase 8.2) — a **type-confinement layer**: the stack runs `apse_t`
 (supervisor/pipeline/sidecars), the sandboxed app `apse_app_t` (a
 compromised app is confined to its allow-set), each instance in its own
-MCS category `cN` (base MLS constrain: a `cN` subject may only
-signal/ptrace/transition a same-`cN` process — *stronger* than podman's
-two-category `cNNN,cMMM` model). In every mode, filesystem containment
-comes from the namespaces + landlock rootfs — the MCS layer is
-process-level, not file-level (see below).
+**MCS category pair** `s0:c{app},c{512+instance}` — a coupled two-half
+pair (decision #68): the low half is the app dimension, the high half
+the full `(app, instance)` tuple, both over a deterministic
+`foldhash` (base MLS constrain: a subject may only
+signal/ptrace/transition a process whose pair it dominates — the same
+two-category shape podman uses, `container_file_t:s0:c123,c234`). In
+every mode, filesystem containment comes from the namespaces + landlock
+rootfs — the MCS layer is process-level, not file-level (see below).
 
 **What it does NOT protect (residual risk, by design or by necessity):**
 
@@ -918,10 +940,11 @@ process-level, not file-level (see below).
   in the GPU stack (driver/firmware) is an escape path this project does
   not mitigate — the price of "no VNC, no re-encoding".
 - **Your own home directory.** The app is your real uid, so the files it
-  creates are yours on the host; (decision #43) its `$HOME` and XDG dirs
-  are a **private per-app state tree**
-  (`$XDG_STATE_HOME/apse/<app-id>/`), so a compromised app can tamper
-  only with its own persistent state.
+  creates are yours on the host; (decision #43, per-(app, instance)
+  since decision #68) its `$HOME` and XDG dirs are a **private
+  per-instance state tree** (`$XDG_STATE_HOME/apse/<app>-<instance>/`),
+  so a compromised app can tamper only with its own persistent state —
+  and two instances of one app cannot clobber each other's state.
 - **Portal attribution.** When the `apse dbus-proxy` sidecar (Phase 7.2)
   sits in front of the session bus, portal calls are proxied to the
   *host's* portal, which attributes them to the **host** desktop, not
@@ -942,14 +965,18 @@ process-level, not file-level (see below).
   supervisor nonetheless services the app's *children* as well (decision
   #32), so a multi-process app does not deadlock.
 - **SELinux MCS is process-level, not file-level.** The per-instance
-  category `cN` isolates the instances' **processes** (a `cN` subject
-  can only reach a same-`cN` process), but not the **objects** they
-  create: under the live policy's `default_range … target low` rule, a
-  `dir`/`file`/`sock_file` created under the `s0` runtime parent takes
-  the *parent's* low level — `s0` — and any `cN` dominates plain `s0`,
-  so every instance (and the `s0` broker) can read and write them;
-  file/dir separation between instances comes from the namespaces +
-  landlock rootfs (LESSONS #29). Relatedly, this kernel's process class
+  category pair `s0:c{app},c{512+instance}` isolates the instances'
+  **processes** (a subject can only reach a process whose pair it
+  dominates), but not the **objects** they create: under the live
+  policy's `default_range … target low` rule, a `dir`/`file`/`sock_file`
+  created under the `s0` runtime parent takes the *parent's* low level —
+  `s0` — and any pair dominates plain `s0`, so every instance (and the
+  `s0` broker) can read and write them; file/dir separation between
+  instances comes from the namespaces + landlock rootfs (LESSONS #29).
+  The one exception is the per-instance **state tree**, which decision
+  #68 (task 13.4) explicitly relabels to `apse_state_t` at the
+  instance's pair — so the state trees *are* MCS-separated (a failed
+  relabel degrades to `s0`, fail-open, logged). Relatedly, this kernel's process class
   splits `signal` into `signull` (kill 0), `sigkill` and `signal`, and
   the base MLS constrain does **not** cover `signull`; a module CIL
   cannot add one, so the supervisor's kill -0 liveness probe is not
@@ -1012,8 +1039,9 @@ grant), with the socket's path also bound into the rootfs (the fresh
   transitively. The module deliberately does *not* join the base
   `domain` attribute (v2.25's rejection stands — the wave was oversights
   + NSS, not the escape surface). It deliberately does *not* do
-  **file-level** separation (created
-  objects are `s0`, not `cN`) nor the `signull` (kill -0) category gap —
+  **file-level** separation (created objects are `s0`, not the instance's
+  pair) — with the per-instance **state tree** as the one explicit
+  exception (task 13.4) — nor the `signull` (kill -0) category gap,
   both unfixable in a module CIL (see the residual-risk bullets).
   Uninstalled, the stack runs unconfined exactly as before: the module
   is a second containment layer on top of the namespaces + nono, not a
@@ -1065,3 +1093,20 @@ explicitly framed as "the flatpak `/app` idea, **apse-shaped**" — the
 shaping is the divergence. Convergent vocabulary, divergent
 architecture: a sandbox that borrowed flatpak's best naming
 conventions, not a packaging system in denial.
+
+**And a container runtime?** The `(app, instance)` tuple is exactly
+the *container-instance* key Docker/podman use — the app is the image
+and configuration, the instance is what separates two parallel `podman
+run`s of the same arguments (decision #68). apse deliberately adopts
+that *semantics* — the per-instance runtime dir, cgroup, hostname,
+keyring bus, MCS category pair, and now the per-instance state tree —
+and `apse shell` is the `podman exec` analog. What it does **not**
+adopt is the runtime *product*: no image registry, no `--rm`, no
+lifecycle/ports/compose, no redistribution story. The focus differs:
+Docker/podman make backend services **redistributable and
+instantiatable across machines**; apse sandboxes **desktop apps without
+losing the features they need** — clipboard between windows, hardware
+accelerated rendering, persistent user state across reboots — and it
+**borrows the host's read-only libraries** rather than shipping a
+Flatpak-style runtime. The container analogy is a *naming* convergence
+that makes the instance semantics coherent, not a product roadmap.

@@ -7,12 +7,20 @@ things are**; behavior lives in README.md, decisions in PLAN.md.)*
 ## File map
 
 - `src/main.rs` — binary entry: logging, CLI parse, subcommand dispatch
-  (`run`/`wayland`/`broker`/`decide`/`arm`/`dbus-proxy`/`keyring`/`xwayland`/`ps`). SIGHUP
+  (`run`/`shell`/`wayland`/`broker`/`decide`/`arm`/`dbus-proxy`/`keyring`/`xwayland`/`ps`). The `run`
+  and `shell` bodies share one pipeline (`run_sandbox`: profile →
+  config → GPU/Vulkan → wayland → `SandboxConfig` → `run_sandboxed`,
+  decision #68 task 13.5); `shell` resolves its payload with
+  `shell_command` (`$SHELL`, then `/bin/sh`). SIGHUP
   semantics are mode-dependent: `run` terminates the app and exits 129
   (decision
   #33); the `wayland` modes rebuild (in-place re-exec in `--listen`
   mode, clean exit for a systemd restart when socket-activated)
 - `src/cli.rs` — clap subcommand tree: `run` (sandboxed execution),
+  `shell` (the `run` pipeline with a shell payload — `ShellArgs`
+  mirrors `RunArgs`' flags, `command` optional, defaulting to
+  `$SHELL`/`/bin/sh`; `to_run_args()` converts to the shared
+  pipeline's argument type),
   `wayland` (tag-and-park or `--proxy`, incl. `--tagged-socket`,
   `--allow-globals`, `--clipboard-policy`, `--copy-out-gate`,
   `--broker-socket`,
@@ -101,15 +109,23 @@ things are**; behavior lives in README.md, decisions in PLAN.md.)*
     bounded and stop-wakeable (sweep-B #17, LESSONS #134); public
     `bus.sock` in the per-instance runtime dir, owner-only
 - `mcs.rs` — per-instance MCS categories (phase 8.2, confined mode
-  only): one category `cN` of the user's `s0-s0:c0.c1023` range per
-  (app-id, instance-id) via a stable FNV-1a hash; the one-time
-  self-narrowing re-exec (`self_reexec_with_category`, loop-guarded by
-  range equality, degrading to no-MCS on a failed exec-context write),
-  the `setexecfilecon` carry-over into the app/`xserver_t` execs
-  (`set_exec_context`), and the range-preserving re-exec
-  (`preserve_range`, which skips a pending explicit exec context so the
-  narrowing is never clobbered). No-op when the current label is not
-  `apse_t`
+  only): one **category pair** `s0:c{app},c{512+instance}` of the
+  user's `s0-s0:c0.c1023` range per (app-id, instance-id) — a coupled
+  two-half pair over a deterministic `foldhash` (decision #68 task
+  13.1 replaced the hand-rolled FNV-1a; the low half is the app
+  dimension, the high half the whole tuple, so the instance dimension
+  stays alive even at a shared static default instance-id); the
+  one-time self-narrowing re-exec (`self_reexec_with_category`,
+  loop-guarded by range equality, degrading to no-MCS on a failed
+  exec-context write), the `setexecfilecon` carry-over into the
+  app/`xserver_t` execs (`set_exec_context`), the range-preserving
+  re-exec (`preserve_range`, which skips a pending explicit exec
+  context so the narrowing is never clobbered), and the **run-time
+  collision backstop** (`check_no_live_pair_collision` + `parse_pair`,
+  task 13.6: before narrowing, refuse if another *live* instance holds
+  the same pair — the `apse ps` liveness rule; best-effort, an
+  unreadable apse dir skips the check). No-op when the current label
+  is not `apse_t`
 - `src/sockets.rs` — the shared Unix-socket bind skeleton: the
   liveness probe (a path a *live* process serves is refused —
   decision #40's probe, decision #50 for X — a stale socket is
@@ -217,11 +233,18 @@ things are**; behavior lives in README.md, decisions in PLAN.md.)*
   home before the exec (#43: the private per-app home is the only mode
   since #44) — the inherited CWD is the host's launch dir, which the
   build replaces, and fork+`chdir(cwd)`+exec apps (foot's `slave_spawn`)
-  would otherwise die on the vanished path — sd-notify, #33)
+  would otherwise die on the vanished path; the state tree itself is
+  **per-(app, instance)** since decision #68 task 13.3 —
+  `app_state_dir` is `$XDG_STATE_HOME/apse/<app>-<instance>` (the same
+  `cgroup_name_for` form as the runtime dir), and `prepare_app_state`
+  relabels *this instance's* tree to `apse_state_t` at the instance's
+  MCS pair (`relabel_instance_state_tree`, task 13.4; fail-open — a
+  failed relabel leaves it at `s0`, logged) — sd-notify, #33)
 - `src/profile/` — per-app TOML profiles (`gpu`, `ro_binds`, `rw_binds`,
   `app_dir` (decision #63 — a standalone app dir rename-bound at
   `/opt/apse/<app-id>`), `env`, …; `deny_unknown_fields`; the app's
-  home is always the private per-app tree — #43/#44) — plus the
+  home is always the private per-(app, instance) tree — #43/#44,
+  #68) — plus the
   optional **global** `~/.config/apse/config.toml` (`Config`, decision
   #64: the `app_dir_tiers` discovery list) and `resolve_app_dir` (the
   app-dir resolution: explicit `app_dir`, else the first tier with
@@ -250,8 +273,8 @@ things are**; behavior lives in README.md, decisions in PLAN.md.)*
   Debug/Display/Deref) so it zeroizes on drop; never derived,
   never entering the sandbox; the daemon has no `--dir` — it is steered by
   `XDG_DATA_HOME`, and the keyring store lives in a dedicated
-  `$XDG_DATA_HOME/apse-keyring/<app>` tree, **not** the per-app state
-  tree the sandbox binds). signalfd + pidfd poll loop; `pre_exec`
+  `$XDG_DATA_HOME/apse-keyring/<app>` tree, **not** the per-instance
+  state tree the sandbox binds). signalfd + pidfd poll loop; `pre_exec`
   resets the signal mask and arms `PR_SET_PDEATHSIG` (LESSONS #109).
   `run --keyring` points the app's `DBUS_SESSION_BUS_ADDRESS` at the
   instance-dir socket. The micro-sandbox half (`src/sandbox/keyringd.rs`,

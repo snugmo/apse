@@ -1,6 +1,7 @@
 //! apse — the subcommand CLI: logging, CLI parse (`src/cli.rs`),
-//! and dispatch to the subcommands (`run`, `wayland`, `broker`,
-//! `decide`, `arm`, `dbus-proxy`, `xwayland`, `ps`).
+//! and dispatch to the subcommands (`run`, `shell`, `wayland`,
+//! `broker`, `decide`, `arm`, `dbus-proxy`, `xwayland`, `keyring`,
+//! `ps`).
 //!
 //! SIGHUP is mode-dependent (PLAN.md decision #33): `run` terminates
 //! the app and exits 129 (no in-place rebuild of a live sandbox);

@@ -13,7 +13,7 @@ Current: **v2.39** (proposed 2026-12-14). The latest landed work is **task 8.12*
 - **6.4** (the varlink tier) — parked until a released systemd ships `PIDs` in scope contexts (re-checked 2026-11-04: v263 still in development; Fedora 45's 262.1 has no user-bus varlink socket).
 - **6.5.9** (the per-instance copy-out gate) — **complete** (v2.38; field-verified on the dev VM 2026-12-18, enforcing): the core hold/release chain — a sandboxed `wl-copy` through the `--copy-out-gate` relay is held (audit `gate=held`, the host clipboard unchanged), `apse arm --out --app-id/--instance-id` releases it (audit `gate=released`, the copy lands on the host clipboard), a never-armed hold lapses on the 30 s TTL (audit `gate=expired`, app alive, host clipboard untouched), and the app's exit expires the hold ("nothing pending" on a later arm) — **zero AVCs**; the `--focus` leg (sandboxed window resolved and released, host window refused — the `--proxy`-mode node-pid case) and the notification UX (the d-bus `Notify` call observed via `dbus-monitor`; no notification daemon installed on this box) are field-verified too, and the two-sandboxed-instance full chain (source `--out` → destination `--in`, a third instance's read still prompting) is an integration test (`tests/chain_sandboxed.rs`). The confined-mode arm-socket labeling (cf. decision #48) needs **no new grant**: the socket is born `user_tmp_t` under the `user_tmp_t` runtime parent (the kernel's default label), which the module already grants the relay. Deferred denial classes (user's call, accepted — not sandbox use cases): fish's completion *executing* the enumerated *daemon/init* admin tools (the v2.32 `application_exec_type` grant covers the dedicated user-tool types, so only the excluded daemon/init remainder stays denied), the `find /` class, the metadata sweeps (`getfattr -R`; the python3 man readlink sweep), and the `ping`/`traceroute` raw/ICMP socket class (a sniffing capability in a shared netns — a separate policy decision if it ever becomes a use case).
 - **Phase 12** (device passthrough — WebAuthn/FIDO2 keys and conditional-access camera/mic) — parked feature idea recorded 2026-12-18 in §7 (Phase 12); not scheduled, no decisions made yet.
-- **Phase 13** (per-instance state, the coupled two-half MCS category over `foldhash`, and `apse shell`) — proposed 2026-12-20 (decision #68); not scheduled. The S19 SELinux-gap fix and the "are we a container runtime?" introspection: extend the `(app, instance)` container-instance key to the MCS category and the state tree, replace the hand-rolled FNV-1a with `foldhash`, and add `apse shell` (exec into the instance). Tasks 13.1–13.6 in §7.
+- **Phase 13** (per-instance state, the coupled two-half MCS category over `foldhash`, and `apse shell`) — **complete 2026-12-20** (decision #68): `5925ccd` (13.1 foldhash), `017ba94` (13.2 the pair), `4f3c932`+`99d19a1` (13.3/13.4 the per-instance state tree and its relabel — closes S19 part 1), `65a12e0` (13.5 `apse shell`), `f73c7b6` (13.6 the collision backstop). 13.7 (the `user_tmp_t` breadth question — S19 part 2) stays a note-only investigation. See §7 Phase 13.
 - **Revisit later:** splitting `README.md` (now ~1000 lines / 10 sections) into multiple files — parked until a few more tasks land; the reasoning (one coherent architecture/threat-model doc, the `docs/` layer already absorbs depth, the split cost is anchor/link breakage) and the likely first candidates (the procedural "Running the relay" / "Adding an app" sections, and the opinion-essay flatpak comparison) are recorded in the 2026-12-17 conversation — re-assess size and section roles once the next batch of tasks is in.
 
 The podman/quadlet layer is deleted (`9a909ec`); the remaining container-era artifacts (`docker-bake.hcl`, `systemd/`, `selinux/`) are deleted in the same rework. Containment moves into the `apse` binary itself: it becomes a CLI tool that, per app, creates Linux namespaces, builds a private rootfs, applies landlock + seccomp via the [`nono`](https://docs.rs/nono) library, and `exec()`s the app — with `apse` itself staying on the host as the **supervisor** (tagged Wayland socket, seccomp-notify handler, signal forwarding, systemd integration). systemd integration and SELinux policy are written **from scratch** in later phases.
@@ -1151,7 +1151,8 @@ D-Bus-mediated authenticators and audio), the broker's prompt machinery
 > 13.4 (the SELinux labels) are the behavioural core; 13.5 (`apse
 > shell`) is the UX that makes 13.3 coherent.
 
-- [ ] **13.1 — Replace the hand-rolled FNV-1a with `foldhash`.** Add
+- [x] **13.1 — Replace the hand-rolled FNV-1a with `foldhash`.** (done
+  2026-12-20, `5925ccd`) Add
   `foldhash = "0.2"` to `Cargo.toml` (zero-dep, already in the tree via
   `hashbrown` ← `serde_json`; the `Cargo.toml` comment records the
   justification the way the `zeroize` pin does). In `src/mcs.rs`,
@@ -1165,7 +1166,8 @@ D-Bus-mediated authenticators and audio), the broker's prompt machinery
   identical across separate invocations. No behavioural change yet —
   the category is still a single `cN`; only the hash underneath moved.
 
-- [ ] **13.2 — The coupled two-half pair.** Add `app_category(app) ->
+- [x] **13.2 — The coupled two-half pair.** (done 2026-12-20,
+  `017ba94`) Add `app_category(app) ->
   u32` (`foldhash(app)` mod 512) alongside `instance_category(app,
   instance)` (now the high half, `foldhash("{app}\0{inst}")` mod 512).
   Add `category_pair(app, inst) -> (u32, u32)` and a
@@ -1182,7 +1184,8 @@ D-Bus-mediated authenticators and audio), the broker's prompt machinery
   same pair (they call `self_reexec_with_category`, so they follow
   automatically — confirm none hard-codes the single-`cN` format).
 
-- [ ] **13.3 — The state tree becomes per-(app, instance).** Change
+- [x] **13.3 — The state tree becomes per-(app, instance).** (done
+  2026-12-20, `4f3c932`) Change
   `app_state_dir` (`src/sandbox/mounts.rs:108`) from
   `$XDG_STATE_HOME/apse/<app-id>` to `$XDG_STATE_HOME/apse/<app>-<inst>`
   (the same `instance_name` form the runtime dir uses — `sidecar.rs:26`
@@ -1198,7 +1201,8 @@ D-Bus-mediated authenticators and audio), the broker's prompt machinery
   now asserts the per-instance path; two instances of one app get two
   separate trees (a write in instance 1 is invisible to instance 2).
 
-- [ ] **13.4 — The SELinux labels for the per-instance state tree.**
+- [x] **13.4 — The SELinux labels for the per-instance state tree.**
+  (done 2026-12-20, `99d19a1`)
   `relabel_state_tree` (`src/sandbox/mounts.rs:163`) currently forces
   the whole tree to `apse_state_t:s0` ("reachable from every
   instance"). With per-instance trees it labels each instance's tree at
@@ -1217,7 +1221,8 @@ D-Bus-mediated authenticators and audio), the broker's prompt machinery
   readable by instance 2 (a cross-instance read AVCs or is denied);
   zero AVCs on a normal run.
 
-- [ ] **13.5 — `apse shell` (exec into the instance).** A new
+- [x] **13.5 — `apse shell` (exec into the instance).** (done
+  2026-12-20, `65a12e0`) A new
   subcommand that re-runs the `run` pipeline (same rootfs/mounts/policy/
   state tree, decision #68 route 2) with a shell payload instead of the
   app's command: `apse shell --app-id <app> --instance-id <inst>
@@ -1233,7 +1238,8 @@ D-Bus-mediated authenticators and audio), the broker's prompt machinery
   versa); the shell is sandboxed (no host `/home`, the tagged Wayland
   socket reachable like the app's).
 
-- [ ] **13.6 — Docs + the collision backstop.** Update the README
+- [x] **13.6 — Docs + the collision backstop.** (done 2026-12-20 —
+  backstop `f73c7b6`; the docs live in the commit that follows it) Update the README
   (the state-tree section → per-instance; the MCS section → the coupled
   pair; a short "are we a container runtime?" framing note in the
   intro/threat model — Docker/podman redistribute backend services

@@ -77,8 +77,8 @@ pending canonicalization; when editing one, update the other.)*
   semantics come from the app's real uid plus nono's landlock/seccomp
   policy, not from mount flags. The build scratch lives on
   `/var/tmp/.apse/<inst>` (a `0700` dir, decision #28) and carries
-  the per-instance runtime dir and the per-app state tree to the side
-  before the rebuild. The build ends with `chdir` + `pivot_root` into
+  the per-instance runtime dir and the per-instance state tree to the
+  side before the rebuild. The build ends with `chdir` + `pivot_root` into
   the new root (the old root moved aside, **not yet detached**): every
   bind was resolved against the host root before the swap. B (PID 1 of
   the new pid ns) mounts the namespaced `/proc` over the plain skeleton
@@ -113,23 +113,31 @@ pending canonicalization; when editing one, update the other.)*
   systemd-resolved symlink host-side) is copied in and bound over the
   new root's `/etc/resolv.conf` without canonicalizing the dangling
   target, keeping `getaddrinfo` working in the sandbox.
-- **Per-instance MCS (phase 8.2, `src/mcs.rs`):** in confined mode
-  (module installed + binary relabeled to `apse_exec_t`), each instance
-  runs in its own category `cN` of the user's `s0-s0:c0.c1023` range (a
-  stable hash of app-id+instance-id — the `run` pipeline and the
+- **Per-instance MCS (phase 8.2, `src/mcs.rs`; the pair is decision
+  #68 task 13.2):** in confined mode (module installed + binary
+  relabeled to `apse_exec_t`), each instance runs in its own **category
+  pair** `s0:c{app},c{512+instance}` of the user's `s0-s0:c0.c1023`
+  range — a coupled two-half pair over a deterministic `foldhash` (the
+  low half is the app dimension, the high half the whole `(app,
+  instance)` tuple, so the instance dimension stays alive even at a
+  shared static default instance-id; the `run` pipeline and the
   standalone proxy/satellites agree by construction). Every apse process
-  narrows to single-level `s0:cN` by a `apse_t` self-`dyntransition`
-  re-exec **before** it creates or binds anything, so every forked child
-  inherits `cN` (a process takes its creator's full range); B and the
-  satellites carry it into their execs via setexecfilecon. The broker
+  narrows to the pair by a `apse_t` self-`dyntransition` re-exec
+  **before** it creates or binds anything, so every forked child
+  inherits the pair (a process takes its creator's full range); B and
+  the satellites carry it into their execs via setexecfilecon. Before
+  the narrowing, a **run-time collision backstop** (`check_no_live_pair_
+  collision`, task 13.6) refuses if another *live* instance holds the
+  same pair (the `apse ps` liveness rule; best-effort). The broker
   narrows to single-level `s0` (`mcs::self_reexec_to_s0`). The isolation
-  is **process-level, not object-level** (LESSONS #29): a `cN` subject
-  can signal/ptrace/transition only a *same-`cN`* process (a single
-  category is incomparable with any other — *stronger* than podman's
-  `cNNN,cMMM`), but objects created under the `s0` runtime parent take
-  the parent's low level, so the instance dir and everything the app
-  writes are reachable from every `cN` — file/dir separation comes from
-  the namespaces + landlock rootfs, not SELinux. One known gap: this
+  is **process-level, not object-level** (LESSONS #29): a subject can
+  signal/ptrace/transition only a process whose pair it dominates, but
+  objects created under the `s0` runtime parent take the parent's low
+  level, so the instance dir and everything the app writes are
+  reachable from every pair — file/dir separation comes from the
+  namespaces + landlock rootfs, not SELinux. The one exception is the
+  per-instance **state tree**, which is explicitly relabeled to
+  `apse_state_t` at the instance's pair (task 13.4). One known gap: this
   kernel's `signull` (kill 0) is outside the base mlsconstrain and a
   module CIL can't add one, so the `terminate_app` kill -0 probe is not
   category-scoped (LESSONS
@@ -165,6 +173,17 @@ pending canonicalization; when editing one, update the other.)*
   connection and tag), or a clean exit for a systemd restart when
   socket-activated (the activated fd may not survive an `execve`). See
   `proxy::run_signal_loop` / `proxy::re_exec`.
+- **`apse shell` (decision #68 task 13.5):** a shell inside the *same*
+  (app, instance) sandbox as the running app — the `run` pipeline
+  re-run with a shell payload (route 2), **not** `setns`-into the live
+  process (route 1 hits the capability wall: joining a nested mount ns
+  needs `CAP_SYS_ADMIN` in the target ns). `ShellArgs` mirrors
+  `RunArgs`' flags (a parse test asserts they stay in lockstep); the
+  payload is optional, defaulting to `$SHELL`, then `/bin/sh`
+  (`shell_command`). It shares the per-instance state tree, rootfs, and
+  MCS pair with the app — the `podman exec` analog, the "agent harness /
+  sidecar beside the main app" use case. The `run` and `shell` bodies
+  share one pipeline (`run_sandbox` in `src/main.rs`).
 - The signalfd loops (the proxy relay and the phase-7.2/7.3 satellites;
   the broker has none — it is a `poll(2)` main loop) block **every** signal except the
   seven kernel-generated fatal faults. The mask must be built from

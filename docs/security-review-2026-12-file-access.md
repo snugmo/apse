@@ -4,7 +4,9 @@
 (`a91d7ed`), S7 fixed (`c4818e2`), S8 fixed (`40b842b`), S12 fixed
 (`6bd9ca0`), S13 fixed (`bbd2093`), S16 fixed (a) (`56cccde` (a) and
 `5a3c0d5` (b)), S17 fixed (`73afba7`, proposal C —
-quality-sweep-B #3), S18 fixed (scoped, same commit); S4, S5 deferred
+quality-sweep-B #3), S18 fixed (scoped, same commit), S19 fixed part 1
+(`4f3c932` state tree, `99d19a1` relabel, `f73c7b6` collision
+backstop — parts 2 and 3 remain); S4, S5 deferred
 (need more careful handling); the rest remain.**
 Started 2026-12-18 as a
 static review (the container it ran in has no compositor, no session bus
@@ -38,7 +40,7 @@ Related: `docs/quality-sweep-2026-12-b.md` (#1 is S1 below; #2 is S12;
 |---|---|---|---|---|---|
 | Real `$HOME` docs | absent from rootfs | no grant | **none for reads** (S14) | no file read on `user_home_t` ✔ | S1, S2, S3, S4 (inherited fd), S9 |
 | `~/.ssh` | absent | no grant | none for reads | no read on `ssh_home_t` ✔ | as above; `SSH_AUTH_SOCK` in env (S5) |
-| Another app's state | absent | no grant | none for reads | **none** — all apps share `apse_state_t` s0 (S19) | S12 removes mount + Landlock at once |
+| Another app's state | absent | no grant | none for reads | per-(app, instance) tree at the instance's MCS pair (S19 part 1 ✔) | S12 removes mount + Landlock at once |
 | Host session bus / Secret Service | socket absent | no pathname-connect mediation (Landlock ≤ V6) | AF_UNIX check, racy (S15) | — | S2 (dbus-proxy pass-through), S4 + S15 chain |
 | Other apps' clipboard/screen | — | — | — | — | S6 ✔, S7 ✔, S8 ✔ (deny-set; Xwayland's untagged connection still open — S9) |
 
@@ -400,7 +402,7 @@ old root detached, `current_chrooted()` no longer blocks
 (`setns`, `keyctl`, `bpf`, …) remains open kernel-exploit surface; this
 fix scopes to the userns-creating syscalls the S17 swap re-enables.)*
 
-### S19 — SELinux layer gaps — ✔ code
+### S19 — SELinux layer gaps — ✔ code — **fixed part 1** (`4f3c932`, `99d19a1`, `f73c7b6`; decision #68 / Phase 13)
 In confined mode `apse_app_t` has no file read on `user_home_t`/
 `ssh_home_t` (good — a real third layer for home and `~/.ssh`). But:
 `relabel_state_tree` labels **all** apps' trees `apse_state_t:s0`
@@ -411,6 +413,27 @@ type of most `$XDG_RUNTIME_DIR` and `/tmp` content. And confined mode is
 optional; unconfined runs have no SELinux layer at all. **Fix idea:**
 per-app MCS categories on the state tree (needs file-level MCS, which the
 README says the module can't do today) or per-app types.
+
+**Status (2026-12-20).** Three parts, tracked separately:
+
+1. **State-tree separation — FIXED.** The state tree is per-(app,
+   instance) (`$XDG_STATE_HOME/apse/<app>-<instance>`, `4f3c932`) and
+   `prepare_app_state` relabels it at the instance's MCS pair
+   `s0:c{app},c{512+instance}` (`99d19a1`) — the MCS category itself is
+   now the coupled two-half pair (`017ba94`, `5925ccd`), so file-level
+   separation falls out of the stock `mlsconstrain file { read } ( h1
+   dom h2 )` on the `mcs_constrained_type` apse types. A run-time
+   collision backstop (`f73c7b6`) refuses a `run` whose (app, instance)
+   pair is already held by a live instance, so two live processes never
+   share a pair. The README's "the module can't do file-level MCS" note
+   was wrong and is corrected there.
+2. **`user_tmp_t` breadth — OPEN, deferred to PLAN task 13.7** (note-only
+   investigation): `apse_app_t`'s broad RW on `user_tmp_t` — the type of
+   most `$XDG_RUNTIME_DIR` and `/tmp` content — is not separated by the
+   per-instance pair; whether it can be narrowed or moved to the
+   supervisor side is the open question.
+3. **Confined mode optional — OPEN.** Unconfined runs still have no
+   SELinux layer at all.
 
 ## Low / information leaks
 
