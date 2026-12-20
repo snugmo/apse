@@ -1,9 +1,10 @@
 # Security review — reaching the user's files from inside the sandbox
 
 **Status: open — S2 fixed (`20adf53`), S3 fixed (`bbd2093`), S12 fixed
-(`6bd9ca0`), S13 fixed (`bbd2093`), S17 fixed (`73afba7`, proposal C —
-quality-sweep-B #3), S18 fixed (scoped, same commit); S4, S5 deferred
-(need more careful handling); the rest remain.**
+(`6bd9ca0`), S13 fixed (`bbd2093`), S16 fixed (a) (`56cccde`; the proper
+fix (b) remains), S17 fixed (`73afba7`, proposal C — quality-sweep-B
+#3), S18 fixed (scoped, same commit); S4, S5 deferred (need more
+careful handling); the rest remain.**
 Started 2026-12-18 as a
 static review (the container it ran in has no compositor, no session bus
 and a read-only cgroupfs, so `apse run` cannot start there). Continues in a
