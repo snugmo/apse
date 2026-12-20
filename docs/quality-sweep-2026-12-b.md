@@ -377,6 +377,11 @@ verify before fixing.
     `AMDGPU_INFO` probe passes a zeroed struct, which the driver likely
     rejects with `EINVAL` (unverified against kernel source): a healthy
     sandbox would print `FAIL`.
+    *(fixed — confirmed against `/usr/include/drm/amdgpu_drm.h`: a
+    zeroed `query` is `AMDGPU_INFO_ACCEL_WORKING`, whose u32 return the
+    kernel writes to `return_pointer` = address 0 → `EFAULT`. The probe
+    now sends a real query (`AMDGPU_INFO_MEMORY`, 0x19) with a ctypes
+    buffer as `return_pointer` and parses the six u64s back.)*
 28. **`systemd/user/apse-broker.service`** — `NotifyAccess=main` without
     `Type=notify`, so the broker's `READY=1` is ignored. *(fixed in
     `506cd0c`.)*

@@ -60,8 +60,38 @@ ioctl("DRM_IOCTL_GET_UNIQUE", 0xC0106401, bytearray(16))
 # false-pass on virtio-gpu's capset ioctl space. This is THE ioctl
 # RADV's init depends on; if it fails, RADV drops the device with
 # "no physical devices".
-info = bytearray(32)
-ioctl("DRM_IOCTL_AMDGPU_INFO", 0x40206445, info)
+#
+# The struct must carry a *real* query, not a zeroed one: a zeroed
+# `query` is AMDGPU_INFO_ACCEL_WORKING (0x00), whose return is a u32
+# the kernel writes to `return_pointer` — address 0 here, so the
+# kernel's copy_to_user fails and the ioctl errors with EFAULT. Use
+# AMDGPU_INFO_MEMORY (0x19): the kernel fills a userspace buffer
+# (allocated below) and writes its size + pointer back into the arg
+# struct, so a success proves the whole ioctl path works.
+import ctypes
+AMDGPU_INFO_MEMORY = 0x19
+# A real userspace buffer for the kernel to write into (ctypes gives a
+# real address; a bytearray's data does not live at the object's address).
+mem_buf = (ctypes.c_ubyte * 64)()
+mem_addr = ctypes.addressof(mem_buf)
+# drm_amdgpu_memory: avail_vram, total_vram, avail_gtt, total_gtt,
+# vis_vram_usage, gtt_usage — six u64s. We advertise 48 bytes.
+mem_size = 6 * 8
+info = struct.pack(
+    "=QII",
+    mem_addr,             # return_pointer: a real userspace address
+    mem_size,             # return_size: bytes the kernel may write
+    AMDGPU_INFO_MEMORY,
+) + bytes(16)             # the union, zeroed (unused by this query)
+ok = ioctl("DRM_IOCTL_AMDGPU_INFO", 0x40206445, bytearray(info))
+if ok:
+    avail_vram, total_vram, avail_gtt, total_gtt, vis_usage, gtt_usage = struct.unpack(
+        "=QQQQQQ", bytes(mem_buf)[: 6 * 8]
+    )
+    print(
+        "    memory: avail_vram=%d total_vram=%d avail_gtt=%d total_gtt=%d"
+        % (avail_vram, total_vram, avail_gtt, total_gtt)
+    )
 
 # DRM_IOCTL_MODE_GETRESOURCES = _IOWR('d', 0xa0, struct drm_mode_card_res)
 # = 0xC04064A0 (sizeof drm_mode_card_res = 64) — the KMS resource query
