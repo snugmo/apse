@@ -190,7 +190,11 @@ things are**; behavior lives in README.md, decisions in PLAN.md.)*
   `library_path` validated inside the mirrored `/usr`),
   `policy` (the nono `CapabilitySet` + three-stage apply, #27),
   `supervise` (notify-fd handoff, app-pid report, verdict pipe, the
-  S-side supervisor loop, #23/#25/#26; pathname AF_UNIX ops fall back
+  S-side supervisor loop, #23/#25/#26; every verdict built from a
+  `/proc/<pid>/mem` read goes through `verdict_valid` (nono's
+  `notif_id_valid`) first — a dropped notification is skipped, a
+  failed check fails closed, sweep-B #7; `recv_fd` receives with
+  `MSG_CMSG_CLOEXEC`; pathname AF_UNIX ops fall back
   to the **fs grants** — `socket_op_allowed`, decision #59a: a socket
   inside a `ReadWrite` grant is the app's own, so bind/connect/send on
   it are allowed; without this every `bind(2)` was denied everywhere),

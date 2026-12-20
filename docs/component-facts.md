@@ -198,7 +198,12 @@ pending canonicalization; when editing one, update the other.)*
   `recv_notif` error is *not* fatal on its own: `ENOENT` (the trapped
   thread died between `poll` and `recv` — routine in signal-heavy
   apps) and `EINTR` just `continue` the loop; only a genuinely broken
-  listener ends it (sweep-B #8).
+  listener ends it (sweep-B #8). Every verdict built from a
+  `/proc/<pid>/mem` read (the open path, the connect/bind sockaddr,
+  the send destinations) re-checks liveness with nono's
+  `notif_id_valid` first (`verdict_valid`): a notification that is no
+  longer pending is dropped silently, a failed check fails closed
+  with EPERM (sweep-B #7).
 - SIGTERM/SIGINT are **forwarded to the app** (SIGTERM, then SIGKILL
   after 2 s, since pidns-init ignores default-action signals, #13/#33);
   SIGHUP also terminates the app and exits 129. S sends `READY=1` to

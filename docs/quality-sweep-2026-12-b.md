@@ -4,7 +4,7 @@
 correctness findings remain.** Fixed so far (2026-12-18/19): #2, #14,
 #15 (both halves: the `kill(-1)` sentinel + waitpid-error→0, and the
 pre-exec `/dev/null` detach clobbering the spec stdio fds), #16, #17, #18 (the thread-join half),
-#5, #6, #8 (re-verified: it was NOT actually fixed), #9 (both halves), #10, #11, #12, #13, #21, #22, #23, #25 (the Vulkan skip and the example-profile parse),
+#5, #6, #7, #8 (re-verified: it was NOT actually fixed), #9 (both halves), #10, #11, #12, #13, #21, #22, #23, #25 (the Vulkan skip and the example-profile parse),
 #26, #28, and the whole Nits section except the keyringd teardown
 sleeps. A second sweep, run the evening of
 2026-12-18 after the morning sweep (`docs/quality-sweep-2026-12.md`)
@@ -95,10 +95,19 @@ verify before fixing.
    classification core split into `fd_kind_named`/`fd_class_named` so
    the test drives it with the synthetic `memfd:`-shaped target on a
    real regular file. Test: `fd_kind_rejects_a_file_named_memfd`.)*
-7. **Minor, unranked (sandbox reviewer):** the supervisor never calls
+7. **✔ Minor, unranked (sandbox reviewer):** the supervisor never calls
    nono's `notif_id_valid` after reading target memory (TOCTOU on
    pathname `AF_UNIX` mediation, which Landlock does not back for
    `connect`); `recv_fd` lacks `MSG_CMSG_CLOEXEC`.
+   *(fixed: `verdict_valid` (nono's `notif_id_valid`) runs before
+   every verdict that was built from `/proc/<pid>/mem` reads — the
+   open path, the connect/bind sockaddr, the send destinations; a
+   dropped notification is skipped silently, a failed check fails
+   closed with EPERM. The residual TOCTOU window is inherent to
+   user-notify without fd injection — the Landlock floor holds
+   regardless; documented at the helper. `recv_fd` now passes
+   `MSG_CMSG_CLOEXEC`, so the listener fd cannot leak across an
+   exec.)*
 
 ## Correctness
 

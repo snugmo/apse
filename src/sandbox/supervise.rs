@@ -28,9 +28,9 @@ use anyhow::{Context, Result, anyhow};
 use nono::capability::{AccessMode, CapabilitySet, UnixSocketOp};
 use nono::sandbox::{
     SYS_BIND, SYS_CONNECT, SYS_OPENAT, SYS_OPENAT2, SYS_SENDMMSG, SYS_SENDMSG, SYS_SENDTO,
-    SeccompNotif, UnixSocketKind, classify_access_from_flags, continue_notif, read_mmsghdr_dests,
-    read_msghdr_dest, read_notif_path, read_notif_sockaddr, read_open_how, recv_notif,
-    resolve_notif_path, respond_notif_errno, validate_openat2_size,
+    SeccompNotif, UnixSocketKind, classify_access_from_flags, continue_notif, notif_id_valid,
+    read_mmsghdr_dests, read_msghdr_dest, read_notif_path, read_notif_sockaddr, read_open_how,
+    recv_notif, resolve_notif_path, respond_notif_errno, validate_openat2_size,
 };
 
 /// A seccomp-notify listener has exactly one reader at a time; the
@@ -295,7 +295,12 @@ pub(crate) fn recv_fd(sock: RawFd) -> Result<Option<OwnedFd>> {
         msg_controllen: space as usize,
         msg_flags: 0,
     };
-    let n = unsafe { libc::recvmsg(sock, &mut msg, 0) };
+    // `MSG_CMSG_CLOEXEC`: the received descriptor must carry
+    // `O_CLOEXEC` in *this* process from birth (quality-sweep-
+    // 2026-12-b.md #7). Without it the SCM_RIGHTS fd is created
+    // without the flag, and any `exec` in S's future would leak the
+    // app's seccomp listener fd into the child.
+    let n = unsafe { libc::recvmsg(sock, &mut msg, libc::MSG_CMSG_CLOEXEC) };
     if n < 0 {
         return Err(io_err("recvmsg(SCM_RIGHTS) from the handoff child"));
     }
@@ -454,6 +459,38 @@ fn handle_notif(
     }
 }
 
+/// The TOCTOU liveness re-check (quality-sweep-2026-12-b.md #7): the
+/// verdict arguments (path, sockaddr, msghdr, `open_how`) were read
+/// from the app's memory via `/proc/<pid>/mem`, and the app could
+/// have died between the trap and the read. `notif_id_valid` reports
+/// whether the notification is still pending; when it is not, the
+/// syscall already completed or failed on its own and answering it
+/// would fail (ESRCH) — the verdict is dropped.
+///
+/// Returns `Ok(false)` when the notification is gone (drop the
+/// verdict), `Ok(true)` when still pending, or `Err` when the check
+/// itself failed — the caller then fails closed with EPERM rather
+/// than act on a verdict whose liveness is unknown.
+///
+/// The check narrows the window, it does not close it (the kernel
+/// re-resolves the syscall's own arguments at continue time); that
+/// residual is inherent to seccomp-user-notify without fd injection,
+/// and the Landlock floor (inode-based, not path-string-based) holds
+/// regardless.
+fn verdict_valid(fd: RawFd, notif: &SeccompNotif) -> Result<bool> {
+    match notif_id_valid(fd, notif.id).map_err(anyhow::Error::from)? {
+        true => Ok(true),
+        false => {
+            log::debug!(
+                "supervisor: notification {} (pid {}) is no longer pending; verdict dropped",
+                notif.id,
+                notif.pid
+            );
+            Ok(false)
+        }
+    }
+}
+
 /// `openat`/`openat2`: resolve the target path, classify the access
 /// mode, and confirm it lies inside a granted subtree.
 fn handle_open(
@@ -468,6 +505,13 @@ fn handle_open(
 
     let raw = read_notif_path(pid, path_ptr)
         .with_context(|| format!("reading the open path from pid {pid} (notif {})", notif.id))?;
+    // The path was read from the app's memory after the trap: the
+    // app could have died (or rewritten the buffer) meanwhile (#7).
+    // The liveness re-check gates the verdict; a failed check fails
+    // closed (the caller's error arm answers EPERM).
+    if !verdict_valid(fd, notif)? {
+        return Ok(());
+    }
     let resolved = resolve_notif_path(pid, dirfd, &raw)?;
     // The chroot path-translation (decision #63): the app runs
     // chrooted into the new root, so a *relative* openat resolves
@@ -549,6 +593,14 @@ fn handle_connect_bind(fd: RawFd, notif: &SeccompNotif, caps: &CapabilitySet) ->
     match read_notif_sockaddr(pid, addr_ptr, addrlen) {
         Ok(sa) => match sa.family as i32 {
             libc::AF_UNIX => {
+                // The sockaddr was read from the app's memory after
+                // the trap: re-check liveness before the verdict
+                // (quality-sweep-2026-12-b.md #7 — pathname AF_UNIX
+                // is the mediation Landlock does not back). A failed
+                // check fails closed through the caller's error arm.
+                if !verdict_valid(fd, notif)? {
+                    return Ok(());
+                }
                 // Only a *pathname* AF_UNIX socket is mediatable;
                 // abstract and unnamed are denied (#25).
                 match (sa.unix_kind, sa.unix_path.as_ref()) {
@@ -656,6 +708,14 @@ fn handle_send(fd: RawFd, notif: &SeccompNotif, caps: &CapabilitySet) -> Result<
         },
         _ => Vec::new(),
     };
+
+    // The destination(s) were read from the app's memory after the
+    // trap: re-check liveness before the verdict (#7 — same TOCTOU
+    // window as connect/bind; a failed check fails closed through the
+    // caller's error arm).
+    if !verdict_valid(fd, notif)? {
+        return Ok(());
+    }
 
     for dest in &dests {
         let Some((name_ptr, namelen)) = dest else {
