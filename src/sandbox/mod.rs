@@ -26,8 +26,7 @@ use nix::errno::Errno;
 use nix::sys::wait::{WaitStatus, waitpid};
 use nix::unistd::{ForkResult, Pid, fork};
 use std::ffi::OsString;
-use std::os::fd::AsRawFd;
-use std::os::fd::RawFd;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::FileTypeExt;
 use std::os::unix::process::CommandExt;
 use std::sync::Arc;
@@ -161,12 +160,22 @@ struct RunState<'a> {
     shim: Option<std::path::PathBuf>,
     sandbox_runtime: String,
     tagged: Option<crate::wayland::TaggedWayland>,
-    pr: RawFd,
-    pw: RawFd,
-    sa: RawFd,
-    ss: RawFd,
-    ar: RawFd,
-    aw: RawFd,
+    /// The B→A pipe's read end (A keeps it; S/B drop it).
+    ///
+    /// All six channel fds are `OwnedFd`s: `fork(2)` copies the fd
+    /// *table*, so each branch's drop closes only its own copy of
+    /// an end — the old `supervise::leak` + bare `libc::close`
+    /// pattern (quality-sweep-2026-12-b.md #19) existed to keep the
+    /// raw fd numbers stable across the fork, which `OwnedFd`
+    /// preserves anyway (the number rides along in the copied
+    /// table). The branches close the ends they are done with
+    /// explicitly (drop), so no end outlives its last user.
+    pr: OwnedFd,
+    pw: OwnedFd,
+    sa: OwnedFd,
+    ss: OwnedFd,
+    ar: OwnedFd,
+    aw: OwnedFd,
 }
 
 /// Build the pre-fork state shared by S/A/B (the [`RunState`]
@@ -379,19 +388,16 @@ fn build_run_state<'a>(command: &'a [OsString], config: &'a SandboxConfig) -> Re
     //     blocks on it before execing, which makes the handoff
     //     deterministic (the listener is `O_CLOEXEC` in B's table, and
     //     `pidfd_getfd` on B only works pre-exec — decision #26).
-    // The raw fd numbers are identical in S and A after the fork; each
-    // process closes the ends it does not use and leaks the ones it keeps
-    // (`supervise::leak`), so an `OwnedFd` drop never closes a shared end.
+    // The ends are `OwnedFd`s: `fork(2)` copies the fd table, so each
+    // branch's drop closes only its own copy of an end; every end is
+    // closed explicitly when its last user is done with it (quality-
+    // sweep-2026-12-b.md #19 — the old `supervise::leak` + raw
+    // `libc::close` pattern is gone).
     let (pipe_read, pipe_write) = supervise::create_pipe().context("creating the B→A pipe")?;
     let (sock_a, sock_s) = apse::fds::create_socketpair().context("creating the S↔A socketpair")?;
     let (ack_read, ack_write) =
         supervise::create_pipe().context("creating the A→B verdict pipe")?;
-    let pr = supervise::leak(pipe_read);
-    let pw = supervise::leak(pipe_write);
-    let sa = supervise::leak(sock_a);
-    let ss = supervise::leak(sock_s);
-    let ar = supervise::leak(ack_read);
-    let aw = supervise::leak(ack_write);
+    let (pr, pw, sa, ss, ar, aw) = (pipe_read, pipe_write, sock_a, sock_s, ack_read, ack_write);
     Ok(RunState {
         command,
         config,
@@ -426,15 +432,22 @@ fn a_branch(state: RunState) -> ! {
     // verdict's reader and must *inherit* it, so A closes its
     // copy only *after* the fork (mirroring `pw`). A never
     // uses S's socketpair end, so close that now (before
-    // forking B, so B does not inherit it).
-    unsafe { libc::close(state.ss) };
+    // forking B, so B does not inherit it). A *borrow* of the
+    // end (not a move): the close is the explicit `close(2)`
+    // below — a moved-out field would partially move `state`
+    // and block the `b_branch(state)` move further down.
+    let RunState { ss, .. } = &state;
+    // SAFETY: `ss` is A's own copy of the socketpair end (the
+    // fork gave this process its own table); the close frees
+    // this process's reference only.
+    let _ = unsafe { libc::close(ss.as_raw_fd()) };
     log::debug!(
         "A[{}]: arm=A (kept pr={} pw={} sa={} aw={})",
         std::process::id(),
-        state.pr,
-        state.pw,
-        state.sa,
-        state.aw
+        state.pr.as_raw_fd(),
+        state.pw.as_raw_fd(),
+        state.sa.as_raw_fd(),
+        state.aw.as_raw_fd()
     );
     // decision #42: the pdeathsig cascade, first link
     // (A←S): whenever S dies the kernel queues SIGUSR1 at us.
@@ -485,7 +498,9 @@ fn a_branch(state: RunState) -> ! {
         std::process::exit(126);
     }
     // The second fork: B is the app and is PID 1 of the new
-    // pid namespace.
+    // pid namespace. `state` is moved into `b_branch` on the
+    // child path; the parent path below only borrows the handoff
+    // fds it keeps.
     // SAFETY: fork(2) from a single-threaded point in the process
     // lifecycle; the parent only handles `app` below.
     let app = match unsafe { fork() } {
@@ -532,7 +547,7 @@ fn a_branch(state: RunState) -> ! {
             // blocking on the read: otherwise our copy would be
             // the pipe's last writer, holding the read open past
             // B's death instead of seeing EOF.
-            unsafe { libc::close(state.pw) };
+            drop(state.pw);
             // Read the listener's fd number B wrote and complete
             // the handoff (decision #23): extract a copy of B's
             // listener via `pidfd_getfd` (the one process Yama
@@ -541,7 +556,7 @@ fn a_branch(state: RunState) -> ! {
             // (decision #26) while B is still pre-exec. On
             // failure we tell B to die: the Landlock floor B
             // installed still holds.
-            unsafe { libc::close(state.ar) };
+            drop(state.ar);
             // SAFETY: setting the SIGPIPE disposition to IGN is
             // safe here: B (and the app it execs) already
             // inherited the default disposition from the fork
@@ -554,13 +569,17 @@ fn a_branch(state: RunState) -> ! {
                 "A[{}]: arm=A2, B pid {} (kept pr={} sa={} aw={}); waiting for the fd number",
                 std::process::id(),
                 child.as_raw(),
-                state.pr,
-                state.sa,
-                state.aw
+                state.pr.as_raw_fd(),
+                state.sa.as_raw_fd(),
+                state.aw.as_raw_fd()
             );
-            let handed_off = match supervise::read_fdnum(state.pr) {
+            let handed_off = match supervise::read_fdnum(state.pr.as_raw_fd()) {
                 Ok(Some(num)) => {
-                    let ok = match supervise::extract_and_send(child.as_raw(), num, state.sa) {
+                    let ok = match supervise::extract_and_send(
+                        child.as_raw(),
+                        num,
+                        state.sa.as_raw_fd(),
+                    ) {
                         Ok(listener) => {
                             // 5.4: report B's host-visible pid to S,
                             // right after the listener, so S can
@@ -568,7 +587,7 @@ fn a_branch(state: RunState) -> ! {
                             // pid ns, so this is the pid S sees).
                             // If the send fails the run continues
                             // un-signalled: the floors still hold.
-                            let _ = supervise::send_app_pid(state.sa, child.as_raw());
+                            let _ = supervise::send_app_pid(state.sa.as_raw_fd(), child.as_raw());
                             drop(listener);
                             true
                         }
@@ -577,25 +596,25 @@ fn a_branch(state: RunState) -> ! {
                             false
                         }
                     };
-                    let _ = supervise::send_ack(state.aw, if ok { 1 } else { 0 });
+                    let _ = supervise::send_ack(state.aw.as_raw_fd(), if ok { 1 } else { 0 });
                     ok
                 }
                 Ok(None) => {
                     // B died before writing (setup failure):
                     // tell it not to exec — the write may hit
                     // a closed pipe, which is exactly the point.
-                    let _ = supervise::send_ack(state.aw, 0);
+                    let _ = supervise::send_ack(state.aw.as_raw_fd(), 0);
                     false
                 }
                 Err(e) => {
                     log::debug!("A: reading the listener fd number failed: {e:#}");
-                    let _ = supervise::send_ack(state.aw, 0);
+                    let _ = supervise::send_ack(state.aw.as_raw_fd(), 0);
                     false
                 }
             };
-            unsafe { libc::close(state.pr) };
-            unsafe { libc::close(state.aw) };
-            unsafe { libc::close(state.sa) };
+            drop(state.pr);
+            drop(state.aw);
+            drop(state.sa);
             if !handed_off {
                 log::debug!("A: no supervisor (handoff failed; B will not exec)");
             }
@@ -631,14 +650,19 @@ fn a_branch(state: RunState) -> ! {
 // other ends are closed now so none reaches the
 // exec'd app (decisions #23, #26).
 fn b_branch(state: RunState) -> ! {
-    unsafe { libc::close(state.pr) };
-    unsafe { libc::close(state.sa) };
-    unsafe { libc::close(state.aw) };
+    // Destructure the three ends B does not keep (so they close
+    // and never reach the exec'd app) while `pw`/`ar` stay
+    // reachable for the handoff — a partial move would block the
+    // later uses.
+    let RunState { pr, sa, aw, .. } = state;
+    drop(pr);
+    drop(sa);
+    drop(aw);
     log::debug!(
         "B[{}]: arm=B (kept pw={} ar={})",
         std::process::id(),
-        state.pw,
-        state.ar
+        state.pw.as_raw_fd(),
+        state.ar.as_raw_fd()
     );
     // The app keeps its historical (unblocked)
     // signal behavior: undo the inherited pre-fork
@@ -733,9 +757,9 @@ fn b_branch(state: RunState) -> ! {
         // *number* to the B→A pipe instead; A (B's
         // parent) extracts it via `pidfd_getfd` and
         // forwards it to S.
-        supervise::write_fdnum(state.pw, notify.as_raw_fd())
+        supervise::write_fdnum(state.pw.as_raw_fd(), notify.as_raw_fd())
             .context("handing the listener fd number to A")?;
-        unsafe { libc::close(state.pw) };
+        drop(state.pw);
         // Deterministic handoff (decision #26): the
         // listener is `O_CLOEXEC` in our table, and
         // A's `pidfd_getfd` on us succeeds only while
@@ -745,9 +769,9 @@ fn b_branch(state: RunState) -> ! {
         // If the verdict is a failure, exec is futile
         // anyway (every openat the dynamic loader
         // makes would be answered `ENOSYS`), so exit.
-        match supervise::wait_ack(state.ar, 10_000) {
+        match supervise::wait_ack(state.ar.as_raw_fd(), 10_000) {
             Ok(1) => {
-                unsafe { libc::close(state.ar) };
+                drop(state.ar);
                 // Close our copy; S's (the one it
                 // services) is the only one left.
                 drop(notify);
@@ -796,11 +820,16 @@ fn b_branch(state: RunState) -> ! {
 // (blocking; A sends it once B has handed up the fd
 // number, or A exits early and `ss` sees EOF).
 fn s_branch(state: RunState, child: Pid) -> Result<i32> {
-    unsafe { libc::close(state.pr) };
-    unsafe { libc::close(state.pw) };
-    unsafe { libc::close(state.sa) };
-    unsafe { libc::close(state.ar) };
-    unsafe { libc::close(state.aw) };
+    // Destructure the five ends S does not keep (decisions #23,
+    // #26): they close here and only `ss` remains.
+    let RunState {
+        pr, pw, sa, ar, aw, ..
+    } = state;
+    drop(pr);
+    drop(pw);
+    drop(sa);
+    drop(ar);
+    drop(aw);
     // 5.4/Phase 6: this thread already has the forwardable
     // signals (TERM/INT/HUP) blocked (pre-fork, so every thread
     // inherits it — no default-action delivery can kill the
@@ -811,7 +840,7 @@ fn s_branch(state: RunState, child: Pid) -> Result<i32> {
     log::debug!(
         "S[{}]: arm=S (kept ss={}); waiting for the listener",
         std::process::id(),
-        state.ss
+        state.ss.as_raw_fd()
     );
     // 5.2: the tagged Wayland socket is held *by this branch*
     // (S, the supervisor) from here until the process exits:
@@ -840,11 +869,11 @@ fn s_branch(state: RunState, child: Pid) -> Result<i32> {
     // decision #41: armed once the handoff completes, held to
     // the end of the run (see the struct's docs).
     let mut kill_guard = AppKillGuard::disarmed();
-    let handoff_ok = match supervise::recv_fd(state.ss) {
+    let handoff_ok = match supervise::recv_fd(state.ss.as_raw_fd()) {
         Ok(Some(notify)) => {
             // 5.4: A reported B's host-visible pid right after
             // the listener (same socket, same order).
-            let app_pid = match supervise::recv_app_pid(state.ss) {
+            let app_pid = match supervise::recv_app_pid(state.ss.as_raw_fd()) {
                 Ok(Some(p)) => Some(p),
                 _ => {
                     log::debug!("S: no app pid reported; forwarding disabled");
@@ -855,7 +884,7 @@ fn s_branch(state: RunState, child: Pid) -> Result<i32> {
             // instant, any exit of this process must not
             // leave its lineage behind (see the guard).
             kill_guard.sub_cgroup = Some(state.sub_cgroup.clone());
-            unsafe { libc::close(state.ss) };
+            drop(state.ss);
             log::debug!(
                 "S[{}]: got the listener (fd {})",
                 std::process::id(),
@@ -912,7 +941,7 @@ fn s_branch(state: RunState, child: Pid) -> Result<i32> {
             // EOF (B died before the handoff) or a recv error:
             // nothing to supervise; the floor still holds in
             // whatever B ran.
-            unsafe { libc::close(state.ss) };
+            drop(state.ss);
             log::debug!("S: no supervisor (handoff did not complete)");
             // 5.4: arm the forwarder anyway (there is no app
             // pid to signal): a TERM/INT in this short window

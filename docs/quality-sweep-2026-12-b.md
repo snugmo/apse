@@ -9,8 +9,9 @@ fixed), #9 (both halves), #10, #11, #12, #13, #14,
 #15 (both halves: the `kill(-1)` sentinel + waitpid-error→0, and the
 pre-exec `/dev/null` detach clobbering the spec stdio fds), #16, #17, #18 (the thread-join half),
 #21, #22, #23, #25 (the Vulkan skip and the example-profile parse),
-#26, #28, and the whole Nits section except the keyringd teardown
-sleeps. **Open:** #1, #19, #20, #24 (stale line cites — re-verified,
+#26, #28, #19 (the `OwnedFd` `RunState` conversion, this round), and
+the whole Nits section except the keyringd teardown
+sleeps. **Open:** #1, #20, #24 (stale line cites — re-verified,
 see the item), #25 (the arm-EOF test's coverage claim and the
 forked-helper halves), #27, and the keyringd teardown-sleep nit. A second sweep, run the evening of
 2026-12-18 after the morning sweep (`docs/quality-sweep-2026-12.md`)
@@ -295,6 +296,11 @@ verify before fixing.
     (fork copies the fd table, so a drop closes only that process's copy —
     `supervise::leak`'s rationale is a misconception) removes ~17 bare
     `unsafe` closes and the SAFETY-note gap in one change.
+    *(fixed — the six channel fds are `OwnedFd`s now; the branches
+    destructure-and-drop the ends they do not keep, `supervise::leak`
+    is gone, and A's `ss` close is the one remaining explicit
+    `close(2)` — a borrow, because a move would partially-move
+    `state` and block the `b_branch(state)` move.)*
 20. **Duplication:** `xwayland::run`'s supervision loop is an untested
     copy of `dbus_proxy`'s `supervise_fds`/`LoopOutcome` (move to
     `sidecar.rs`); `keyring::relabel_to` re-implements

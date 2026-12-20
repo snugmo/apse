@@ -57,16 +57,6 @@ pub(crate) fn create_pipe() -> Result<(OwnedFd, OwnedFd)> {
     Ok((r, w))
 }
 
-/// Leak an `OwnedFd`, returning its raw number. The raw fd stays open in
-/// every forked copy until a branch closes it explicitly; `forget`ing
-/// the wrapper means no later drop (on either side of a fork) can close
-/// a shared end.
-pub(crate) fn leak(fd: OwnedFd) -> RawFd {
-    let raw = fd.as_raw_fd();
-    std::mem::forget(fd);
-    raw
-}
-
 // ---------------------------------------------------------------------
 // The fd-number pipe (B → A)
 // ---------------------------------------------------------------------
