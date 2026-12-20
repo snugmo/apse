@@ -45,25 +45,66 @@ use std::io;
 /// The categories available in the user's `s0-s0:c0.c1023` range.
 const NUM_CATEGORIES: u32 = 1024;
 
-/// One stable category per (app-id, instance-id) — the same input
-/// yields the same category in every process (the `run` pipeline and
-/// the standalone proxy must agree). foldhash (`FixedState`, fixed
-/// seed — deterministic across processes), decision #68 task 13.1:
-/// replaces the hand-rolled FNV-1a, whose low bits carry the input's
-/// low-bit structure. `finish()` is avalanche-complete, so the modulo
-/// samples uniform bits.
-pub fn instance_category(app_id: &str, instance_id: &str) -> u32 {
-    use std::hash::{BuildHasher, Hasher};
-    let mut h = foldhash::fast::FixedState::with_seed(CATEGORY_SEED).build_hasher();
-    h.write(format!("{app_id}\0{instance_id}").as_bytes());
-    (h.finish() % NUM_CATEGORIES as u64) as u32
-}
+/// The category space is split in two halves (decision #68, task
+/// 13.2): the low half `c0..c511` carries the **app** dimension, the
+/// high half `c512..c1023` carries the **full-instance** dimension.
+/// A label carries both (`s0:c{a},c{512+b}`); MCS dominance is
+/// per-category, so a subject dominates an object iff both halves
+/// match — same app + same instance allowed, same app + different
+/// instance denied (high half differs), different app denied (low
+/// half differs). The two halves are *independent*: an app-half
+/// collision does not corrupt the instance-half and vice versa, and
+/// a full collision needs two independent hash hits at once.
+const HALF: u32 = NUM_CATEGORIES / 2;
 
 /// The fixed seed for the category hash (decision #68). Any constant
 /// works — the hash is not adversarial-resistant (the app/instance
 /// ids are the user's own strings, decision #68) — but it must be
 /// stable: every process computing a category must use the same one.
-const CATEGORY_SEED: u64 = 0x6170_7365_5f63_6174; // "apse_cat"
+/// The two halves use different seeds so their hashes are independent.
+const APP_SEED: u64 = 0x6170_7365_5f61_7070; // "apse_app"
+const INST_SEED: u64 = 0x6170_7365_5f69_6e73; // "apse_ins"
+
+/// foldhash of `input` under `seed`, mod `HALF` — one half of the
+/// category pair. `FixedState` is deterministic across processes (the
+/// category's stability contract); `finish()` is avalanche-complete,
+/// so the modulo samples uniform bits.
+fn category_half(input: &str, seed: u64) -> u32 {
+    use std::hash::{BuildHasher, Hasher};
+    let mut h = foldhash::fast::FixedState::with_seed(seed).build_hasher();
+    h.write(input.as_bytes());
+    (h.finish() % HALF as u64) as u32
+}
+
+/// The **app** dimension (the low half, `c0..c511`): a stable
+/// category per app-id, independent of the instance. The same app-id
+/// yields the same value in every process.
+pub fn app_category(app_id: &str) -> u32 {
+    category_half(app_id, APP_SEED)
+}
+
+/// The **full-instance** dimension (the high half, `c512..c1023`
+/// before the offset): a stable category per (app-id, instance-id).
+/// It is a function of the *whole* tuple, so it differs per app even
+/// when the instance-id is a shared static default (the realistic
+/// case — every app at `instance-id=1`): the coupling is what keeps
+/// the instance dimension alive there (decision #68).
+pub fn instance_category(app_id: &str, instance_id: &str) -> u32 {
+    category_half(&format!("{app_id}\0{instance_id}"), INST_SEED)
+}
+
+/// The instance's MCS range, in the canonical single-level form the
+/// kernel reports and the re-exec loop guard compares: `s0:c{a},c{512+b}`
+/// with `a = app_category(app)`, `b = instance_category(app, inst)`.
+/// The two halves are disjoint by construction (`a < 512 <= 512+b`),
+/// asserted by `category_pair_is_disjoint`.
+pub fn category_range(app_id: &str, instance_id: &str) -> String {
+    format!(
+        "s0:c{},c{}",
+        app_category(app_id),
+        HALF + instance_category(app_id, instance_id)
+    )
+}
 
 pub fn current_label() -> Option<(String, String, String, String)> {
     let s = std::fs::read_to_string("/proc/self/attr/current").ok()?;
@@ -263,7 +304,10 @@ pub fn self_reexec_with_category(app_id: &str, instance_id: &str) -> Result<()> 
     // current range against this target, so the target must be in
     // that canonical form. Writing either form as the exec context
     // parses to the same range; reporting only happens on read.
-    self_reexec_to_range(&format!("s0:c{}", instance_category(app_id, instance_id)))
+    // Decision #68 task 13.2: the range is the coupled pair
+    // `s0:c{app},c{512+instance}` (disjoint halves), not a single
+    // `cN`.
+    self_reexec_to_range(&category_range(app_id, instance_id))
 }
 
 /// The **broker** (shared by all instances): narrow our own range to
@@ -500,7 +544,7 @@ mod tests {
             instance_category("claw", "1"),
             instance_category("claw", "1")
         );
-        assert!(instance_category("claw", "1") < NUM_CATEGORIES);
+        assert!(instance_category("claw", "1") < HALF);
         // foldhash (fixed seed): these two inputs hash to distinct
         // categories. The exact values are not asserted — they are an
         // implementation detail of the hash — only that they differ
@@ -509,6 +553,60 @@ mod tests {
             instance_category("claw", "1"),
             instance_category("claw", "2")
         );
+    }
+
+    #[test]
+    fn app_category_is_stable_and_in_the_low_half() {
+        assert_eq!(app_category("claw"), app_category("claw"));
+        assert!(app_category("claw") < HALF);
+        // Distinct apps hash to distinct app-halves (the exact values
+        // are an implementation detail; only the differ-ness matters).
+        assert_ne!(app_category("claw"), app_category("goose"));
+    }
+
+    #[test]
+    fn category_pair_is_disjoint_and_independent() {
+        // Decision #68 task 13.2: the two halves are disjoint by
+        // construction (a < 512, 512 <= 512+b), and each dimension is
+        // independent — the invariant the MCS dominance check relies on.
+        for (app, inst) in [
+            ("claw", "1"),
+            ("claw", "2"),
+            ("goose", "1"),
+            ("firefox", "dev"),
+        ] {
+            let a = app_category(app);
+            let b = instance_category(app, inst);
+            assert!(a < HALF, "app half {a} must be < {HALF}");
+            assert!(HALF + b >= HALF && HALF + b < NUM_CATEGORIES);
+        }
+        // Same app, different instance: the app half is identical, the
+        // instance half differs (the instance dimension is alive).
+        assert_eq!(app_category("claw"), app_category("claw"));
+        assert_ne!(
+            instance_category("claw", "1"),
+            instance_category("claw", "2")
+        );
+        // Different apps sharing a static default instance-id (the
+        // realistic case): the instance halves differ *because the
+        // input is the whole tuple* — this is what the coupling buys
+        // over an independent split (where hash("1") would be shared).
+        assert_ne!(
+            instance_category("claw", "1"),
+            instance_category("goose", "1")
+        );
+        // The range string carries both halves, disjoint. The format
+        // is `s0:c{a},c{512+b}` — strip the `s0:c` / `c` prefixes by
+        // splitting on the commas and trimming the leading `c`.
+        let r = category_range("claw", "1");
+        assert!(r.starts_with("s0:c"), "{r}");
+        let halves: Vec<u32> = r["s0:c".len()..]
+            .split(',')
+            .map(|p| p.trim_start_matches('c').parse().unwrap())
+            .collect();
+        assert_eq!(halves.len(), 2, "{r}");
+        assert!(halves[0] < HALF);
+        assert!(halves[1] >= HALF);
     }
 
     /// Task 8.6: the stock re-exec must be a no-op in unconfined

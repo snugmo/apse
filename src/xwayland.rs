@@ -581,12 +581,10 @@ fn xsocket_context(cfg: &Config) -> Option<String> {
 
 /// The level the `x/` dir (and, through the target-low
 /// inheritance, the MIT auth file beneath it) must carry in
-/// confined mode: the instance's MCS category (decision #48).
+/// confined mode: the instance's MCS category pair (decision #48,
+/// extended to the coupled pair by decision #68 task 13.2).
 fn xsocket_level(cfg: &Config) -> String {
-    format!(
-        "s0:c{}",
-        crate::mcs::instance_category(&cfg.app_id, &cfg.instance_id)
-    )
+    crate::mcs::category_range(&cfg.app_id, &cfg.instance_id)
 }
 
 /// How long the readiness gate waits for Xwayland's displayfd before
@@ -707,7 +705,7 @@ mod tests {
         };
         assert_eq!(
             xsocket_level(&cfg),
-            format!("s0:c{}", crate::mcs::instance_category("firefox", "1"))
+            crate::mcs::category_range("firefox", "1")
         );
     }
 
