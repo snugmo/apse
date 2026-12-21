@@ -194,8 +194,11 @@ pending canonicalization; when editing one, update the other.)*
   instance dirs — the arm-socket location class, unreachable by the
   sandbox), **never reusing** an existing file, via a temp name +
   `rename(2)` for atomic publish (the S1 shim-plant fix: an app that
-  plants a `.so` is overwritten, not loaded). The app's copy is bound
-  into the sandbox at a dedicated read-only path
+  plants a `.so` is overwritten, not loaded). The rootfs build
+  **copies** the host file into the `/var/tmp` scratch and relabels
+  the copy to `apse_shim_t` (the bind shares the copy's inode, so
+  that is the label the sandbox's loader sees — LESSONS #41), then
+  binds it into the sandbox at a dedicated read-only path
   `/run/apse-shim/pdeathsig-restore-<sig>.so` (outside the
   RW-granted instance dir; Landlock `Read`-only grant — the second
   layer behind the module's no-write grant on `apse_shim_t`). No

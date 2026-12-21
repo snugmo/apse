@@ -228,8 +228,10 @@ assembles:
     so a cc-less host (a stock Fedora Sway Atomic desktop) still gets
     the belt. The source of truth is `$XDG_RUNTIME_DIR/apse/` (the
     parent of the instance dirs — unreachable by the sandbox, so an
-    app cannot plant a shim there); the build binds it into the sandbox
-    at a dedicated **read-only** path `/run/apse-shim/pdeathsig-restore-10.so`
+    app cannot plant a shim there); the build copies it into the
+    `/var/tmp` scratch, relabels the copy to the module's
+    `apse_shim_t`, and binds it into the sandbox at a dedicated
+    **read-only** path `/run/apse-shim/pdeathsig-restore-10.so`
     (outside the read-write-granted instance dir; Landlock grants it
     `Read` only). The app's `LD_PRELOAD` names that path.
 11. **The swap**: `A` `chdir`s into the new root and `pivot_root`s on

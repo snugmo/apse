@@ -187,8 +187,11 @@ things are**; behavior lives in README.md, decisions in PLAN.md.)*
   `.so` to the module's `apse_shim_t` — a 7.2 `PROT_EXEC` mapping needs
   `file:execute`, which the confined consumers hold only on that type,
   LESSONS #41 — and the xattr paths go over as `CString` (LESSONS #43).
-  The app's copy is bound into the sandbox at a dedicated read-only
-  path `/run/apse-shim/pdeathsig-restore-<sig>.so` (outside the
+  The rootfs build copies the host file into the `/var/tmp` scratch and
+  relabels the copy to `apse_shim_t` (the bind shares the copy's inode,
+  so that is the label the sandbox's loader sees), then binds it into
+  the sandbox at a dedicated read-only path
+  `/run/apse-shim/pdeathsig-restore-<sig>.so` (outside the
   RW-granted instance dir; Landlock `Read`-only grant — the second
   layer behind the module's no-write grant on `apse_shim_t`); the file
   is signal-suffixed, `pdeathsig-restore-<sig>.so`, so `SIGUSR1` (the
