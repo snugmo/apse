@@ -713,9 +713,15 @@ rw_binds = []
 # app-id alone.
 # app_dir = "/home/you/apps/foo"
 
-# Environment variables added for the app, on top of the session env.
+# Environment variables for the app — its WHOLE environment (the app
+# no longer inherits the launcher's; security review S5). apse starts
+# from a curated allow-list base (PATH, the locale vars, TERM, HOME,
+# the XDG/display set), layers this map on top, then adds the apse-set
+# vars. A variable the launcher exported only reaches the app if it is
+# listed here (or handed over with --env / APSE_PROFILE_ENV).
 [env]
 # JAVA_TOOL_OPTIONS = "-Dawt.toolkit.name=WLToolkit"
+# SSH_AUTH_SOCK = "/run/user/1000/ssh-agent.sock"   # by name, if the app needs it
 
 # AF_UNIX socket paths the app may use, on top of the per-instance dir
 # (the tagged wayland socket).

@@ -1568,7 +1568,27 @@ fn arm_signal_forwarder(
     }))
 }
 
-/// The app's environment (Phase 5.3): the profile's variables, plus
+/// The app's environment (Phase 5.3 + security review S5): the
+/// **whole** environment the app gets — nothing is inherited from
+/// the launcher (the exec `env_clear`s). The base is a curated
+/// allow-list carried from the session environment, then the
+/// apse-set vars and finally the profile's `env` map layer on top
+/// (a user override still wins).
+///
+/// The allow-list (`BASE_ALLOW`): the variables a GUI app needs to
+/// function at all — `PATH`, the locale set (`LANG`/`LC_*`/`LANGUAGE`),
+/// `TERM`, `HOME`/`USER`, and the display/XDG set. Everything else
+/// the launcher exported — tokens, API keys, `SSH_AUTH_SOCK`,
+/// `KRB5CCNAME`, `GNOME_KEYRING_CONTROL` — is dropped unless the
+/// profile's `env` lists it. This kills S5: a shell rc or the systemd
+/// user manager's environment can no longer leak into the app by
+/// mere inheritance; an app that needs a variable gets it by name
+/// in its profile.
+///
+/// `inherit_env = false` (the profile's opt-out) drops the base
+/// entirely: the app's env is the profile's `env` plus the apse-set
+/// vars and nothing else.
+///
 /// — when this run has a tagged Wayland socket — the per-instance
 /// runtime dir as `XDG_RUNTIME_DIR` and the socket's name as
 /// `WAYLAND_DISPLAY`. The app thereby reaches *only* the tagged
@@ -1587,12 +1607,58 @@ fn arm_signal_forwarder(
 /// the loader's default discovery would read `$HOME/.config/vulkan/
 /// icd/`, letting the app inject its own "driver"). The profile's
 /// `env` map layers on top, so a user override still wins.
+///
+/// The apse-set vars (XDG_RUNTIME_DIR, WAYLAND_DISPLAY, the Vulkan
+/// pair, DBUS_SESSION_BUS_ADDRESS, LD_PRELOAD) are added **after**
+/// the base and the profile's `env`, so they are never clobbered by
+/// either.
+///
+/// The allow-list base. Carried from the session environment only
+/// when the variable exists there; `LC_*` is a prefix match (the
+/// locale set is open-ended: `LC_ALL`, `LC_CTYPE`, `LC_MESSAGES`, …).
+const BASE_ALLOW: &[&str] = &[
+    "PATH",
+    "LANG",
+    "LANGUAGE",
+    "TERM",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "XDG_CONFIG_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_DATA_HOME",
+    "XDG_DATA_DIRS",
+    "XDG_CONFIG_DIRS",
+];
+
+fn base_allow_match(key: &str) -> bool {
+    BASE_ALLOW.contains(&key) || key.starts_with("LC_")
+}
+
 fn app_env(
     config: &SandboxConfig,
     runtime_dir: &str,
     vulkan_icds: &[String],
 ) -> std::collections::BTreeMap<String, String> {
-    let mut env = config.profile.env.clone();
+    // S5: the base is the curated allow-list of the session
+    // environment — or nothing at all when the profile opted out
+    // (`inherit_env = false`).
+    let mut env = std::collections::BTreeMap::new();
+    if config.profile.inherit_env {
+        for (k, v) in std::env::vars_os() {
+            if let (Some(k), Some(v)) = (k.into_string().ok(), v.into_string().ok())
+                && base_allow_match(&k)
+            {
+                env.insert(k, v);
+            }
+        }
+    }
+    // The profile's `env` layers on top of the base (a user override
+    // wins); the apse-set vars are added after both, below.
+    for (k, v) in &config.profile.env {
+        env.insert(k.clone(), v.clone());
+    }
     if let Some(spec) = &config.wayland {
         let host_path = crate::wayland::resolve_socket_path(runtime_dir, spec.listen.as_deref());
         let name = host_path.rsplit('/').next().unwrap_or("wayland-1");
@@ -1620,16 +1686,18 @@ fn app_env(
     env
 }
 
-/// Replace this (child) process with `command`, adding the profile's
-/// environment variables on top of the session environment. Never
-/// returns on success; on failure the error is logged and the child
-/// exits with 126.
+/// Replace this (child) process with `command`, giving it exactly
+/// `env` — the environment [`app_env`] built (security review S5:
+/// `env_clear` first, so nothing the launcher exported is
+/// inherited). Never returns on success; on failure the error is
+/// logged and the child exits with 126.
 fn exec_app(command: &[OsString], env: &std::collections::BTreeMap<String, String>) -> ! {
     let (program, args) = command
         .split_first()
         .expect("command is non-empty (checked in run_sandboxed)");
     let mut cmd = std::process::Command::new(program);
     cmd.args(args);
+    cmd.env_clear();
     cmd.envs(env);
     // On success exec(3) never returns: this process is replaced. The
     // returned error means the exec itself failed (bad path,
@@ -1643,8 +1711,8 @@ fn exec_app(command: &[OsString], env: &std::collections::BTreeMap<String, Strin
 mod tests {
     use super::{
         A_S_GONE, SandboxConfig, WaylandSpec, a_pdeath_check, a_s_gone_handler, a_tear_down,
-        remove_owned_runtime_dir, remove_runtime_dir, run_sandboxed, teardown_runtime_dir,
-        waitpid_retry,
+        app_env, base_allow_match, remove_owned_runtime_dir, remove_runtime_dir, run_sandboxed,
+        teardown_runtime_dir, waitpid_retry,
     };
     use crate::sandbox::mounts;
     use crate::sandbox::namespaces::NetworkMode;
@@ -1668,6 +1736,149 @@ mod tests {
         // stays put.
         unsafe { libc::close(raw) };
         std::mem::forget(listener);
+    }
+
+    // ---- security review S5: the app's environment is the whole
+    // environment — a curated allow-list base + the profile's `env`
+    // + the apse-set vars, `env_clear`ed at the exec. ----
+
+    /// The allow-list carries the functional set and the `LC_*`
+    /// prefix; tokens and agent sockets are not on it.
+    #[test]
+    fn the_base_allow_list_covers_the_functional_set() {
+        for k in [
+            "PATH",
+            "LANG",
+            "LC_ALL",
+            "LC_CTYPE",
+            "LC_MESSAGES",
+            "TERM",
+            "HOME",
+            "USER",
+            "XDG_CONFIG_HOME",
+            "XDG_CACHE_HOME",
+            "XDG_DATA_HOME",
+        ] {
+            assert!(base_allow_match(k), "{k} must be on the allow-list");
+        }
+        for k in [
+            "SSH_AUTH_SOCK",
+            "KRB5CCNAME",
+            "GNOME_KEYRING_CONTROL",
+            "AWS_SECRET_ACCESS_KEY",
+            "GITHUB_TOKEN",
+            "NOTIFY_SOCKET",
+            "DBUS_SESSION_BUS_ADDRESS",
+            "LD_PRELOAD",
+            "DISPLAY",
+        ] {
+            assert!(!base_allow_match(k), "{k} must NOT be on the allow-list");
+        }
+    }
+
+    /// A full-sandbox test's config: ad-hoc profile, no wayland, no
+    /// keyring, no Vulkan.
+    fn s5_config(inherit: bool) -> SandboxConfig {
+        let mut p = crate::profile::Profile::adhoc();
+        p.inherit_env = inherit;
+        SandboxConfig {
+            app_id: "s5".to_string(),
+            instance_id: "1".to_string(),
+            network: NetworkMode::Shared,
+            profile: p,
+            config: crate::profile::Config::default(),
+            gpu: false,
+            vulkan: false,
+            wayland: None,
+            debug: false,
+            machine_id: Default::default(),
+            keyring: false,
+        }
+    }
+
+    /// The base is the allow-list of the session environment: a
+    /// planted token/agent variable is dropped, the functional set
+    /// is carried.
+    #[test]
+    fn app_env_carries_the_allow_list_and_drops_the_secrets() {
+        // `with_env` takes ENV_LOCK itself (the lock is not reentrant).
+        crate::testutil::with_env(
+            &[
+                ("PATH", Some("/usr/bin:/bin")),
+                ("LANG", Some("en_US.UTF-8")),
+                ("LC_CTYPE", Some("en_US.UTF-8")),
+                ("TERM", Some("xterm-256color")),
+                ("SSH_AUTH_SOCK", Some("/run/user/1000/ssh-agent.sock")),
+                ("GITHUB_TOKEN", Some("ghp_secret")),
+                ("KRB5CCNAME", Some("FILE:/tmp/krb5cc")),
+            ],
+            || {
+                let env = app_env(&s5_config(true), "/tmp/s5-runtime", &[]);
+                assert_eq!(env.get("PATH").map(String::as_str), Some("/usr/bin:/bin"));
+                assert_eq!(env.get("LANG").map(String::as_str), Some("en_US.UTF-8"));
+                assert_eq!(env.get("LC_CTYPE").map(String::as_str), Some("en_US.UTF-8"));
+                assert_eq!(env.get("TERM").map(String::as_str), Some("xterm-256color"));
+                assert!(
+                    !env.contains_key("SSH_AUTH_SOCK"),
+                    "SSH_AUTH_SOCK must not be inherited"
+                );
+                assert!(
+                    !env.contains_key("GITHUB_TOKEN"),
+                    "a token must not be inherited"
+                );
+                assert!(
+                    !env.contains_key("KRB5CCNAME"),
+                    "KRB5CCNAME must not be inherited"
+                );
+            },
+        );
+    }
+
+    /// The profile's `env` layers on top of the base (a user override
+    /// wins), and an app can declare a variable the allow-list does
+    /// not carry — by name, in its profile.
+    #[test]
+    fn the_profile_env_layers_on_top_and_can_add_anything() {
+        // `with_env` takes ENV_LOCK itself (the lock is not reentrant).
+        let mut cfg = s5_config(true);
+        cfg.profile
+            .env
+            .insert("PATH".to_string(), "/opt/app/bin".to_string());
+        cfg.profile
+            .env
+            .insert("JAVA_TOOL_OPTIONS".to_string(), "-Dfoo=bar".to_string());
+        crate::testutil::with_env(&[("PATH", Some("/usr/bin"))], || {
+            let env = app_env(&cfg, "/tmp/s5-runtime", &[]);
+            assert_eq!(env.get("PATH").map(String::as_str), Some("/opt/app/bin"));
+            assert_eq!(
+                env.get("JAVA_TOOL_OPTIONS").map(String::as_str),
+                Some("-Dfoo=bar")
+            );
+        });
+    }
+
+    /// `inherit_env = false`: the base is dropped entirely — the app's
+    /// env is the profile's `env` plus the apse-set vars only.
+    #[test]
+    fn inherit_env_false_drops_the_base() {
+        // `with_env` takes ENV_LOCK itself (the lock is not reentrant).
+        let mut cfg = s5_config(false);
+        cfg.profile.env.insert("DEMO".to_string(), "1".to_string());
+        crate::testutil::with_env(
+            &[("PATH", Some("/usr/bin")), ("GITHUB_TOKEN", Some("x"))],
+            || {
+                let env = app_env(&cfg, "/tmp/s5-runtime", &[]);
+                assert_eq!(env.get("DEMO").map(String::as_str), Some("1"));
+                assert!(
+                    !env.contains_key("PATH"),
+                    "inherit_env = false must drop the base PATH"
+                );
+                assert!(
+                    !env.contains_key("GITHUB_TOKEN"),
+                    "inherit_env = false must drop everything else too"
+                );
+            },
+        );
     }
 
     /// Decision #40: the run's teardown must not destroy a

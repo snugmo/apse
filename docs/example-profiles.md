@@ -22,6 +22,15 @@ Conventions used throughout:
 - `--wayland` on the run command is what gives the app the tagged
   socket; profiles don't carry it (it's per-run, and the relay/
   clipboard policies live on the `apse wayland --proxy` side).
+- The app's **environment is its whole environment** (security review
+  S5): apse no longer hands the app the launcher's exported variables
+  — it builds a curated allow-list base (PATH, the locale vars, TERM,
+  HOME, the XDG/display set), layers the profile's `[env]` on top, and
+  adds its own (XDG_RUNTIME_DIR, WAYLAND_DISPLAY, …). A variable the
+  app needs that the allow-list does not carry — an agent socket, a
+  token — is listed **by name** in `[env]` (or handed over per-run with
+  `--env KEY=VALUE`). `inherit_env = false` drops the base entirely
+  for an app that declares everything it needs.
 
 ---
 

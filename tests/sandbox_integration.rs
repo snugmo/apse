@@ -367,10 +367,20 @@ fn run_probe(
     }
     cmd.args(["--", PYTHON, "-c", script]);
     cmd.env("XDG_RUNTIME_DIR", &xdg);
-    cmd.env("APSE_TEST_INST", instance_name(inst));
+    // S5 (security review): the app's environment is no longer the
+    // launcher's — apse `env_clear`s and hands the app a curated
+    // allow-list base + the profile's `env`. The probe's own
+    // variables therefore go through the profile's `[env]` (the
+    // sanctioned channel), not the launcher's environment: the
+    // `APSE_PROFILE_ENV` the apse CLI reads carries them as
+    // `KEY=VALUE` lines. `XDG_RUNTIME_DIR` is the one exception —
+    // apse reads it host-side to locate the session runtime dir, and
+    // it is on the app's allow-list base anyway.
+    let mut profile_env = format!("APSE_TEST_INST={}\n", instance_name(inst));
     for (k, v) in extra_env {
-        cmd.env(k, v);
+        profile_env.push_str(&format!("{k}={v}\n"));
     }
+    cmd.env("APSE_PROFILE_ENV", &profile_env);
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
     // Its own process group: a timed-out run is killed as a group

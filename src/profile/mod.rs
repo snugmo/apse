@@ -58,9 +58,23 @@ pub(crate) struct Profile {
     /// data lives in the private per-app tree or an explicit
     /// `rw_binds`).
     pub app_dir: Option<String>,
-    /// Environment variables added for the app (on top of the
-    /// session environment).
+    /// Environment variables the app gets — the app's **whole**
+    /// environment (security review S5): apse starts from a curated
+    /// base (the allow-list in `sandbox::app_env` — `PATH`, the
+    /// locale vars, `TERM`, `HOME`, the XDG/display vars) and layers
+    /// this map on top, then `env_clear`s before the exec, so nothing
+    /// the launcher exported (tokens, `SSH_AUTH_SOCK`,
+    /// `KRB5CCNAME`, …) reaches the app unless it is listed here.
     pub env: BTreeMap<String, String>,
+    /// Whether the curated base env is carried at all. `true` (the
+    /// default): the app gets the allow-list base plus `env` and the
+    /// apse-set vars (wayland, Vulkan, keyring). `false` (opt-out,
+    /// security review S5): the app's env is **only** `env` plus the
+    /// apse-set vars — for an app that declares every variable it
+    /// needs (the profile is then the complete environment). The
+    /// escape hatch for apps whose env must not even carry `PATH`
+    /// from the host.
+    pub inherit_env: bool,
     /// AF_UNIX socket paths the app may use, on top of the
     /// per-instance dir (the tagged wayland socket — Phase 5).
     pub unix_sockets: Vec<String>,
@@ -96,6 +110,7 @@ impl Default for Profile {
             rw_binds: Vec::new(),
             app_dir: None,
             env: BTreeMap::new(),
+            inherit_env: true,
             unix_sockets: Vec::new(),
             ipc: "shm".to_string(),
             signals: "isolated".to_string(),

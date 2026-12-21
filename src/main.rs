@@ -158,13 +158,48 @@ fn run_sandbox(args: &RunArgs, command: &[std::ffi::OsString]) -> Result<()> {
     }
     // The app profile (TOML file, then built-in, then the ad-hoc
     // default — a malformed file is a hard error).
-    let profile = match profile::load(&args.app_id)? {
+    let mut profile = match profile::load(&args.app_id)? {
         Some(p) => p,
         None => profile::Profile::adhoc(),
     };
     // The global config (decision #64 — the app-dir discovery tiers;
     // a malformed file is a hard error).
     let cfg = profile::load_config()?.unwrap_or_default();
+    // S5 (security review): the app's environment is no longer the
+    // launcher's — `exec_app` `env_clear`s and hands the app only the
+    // curated allow-list base + the profile's `env` + the apse-set
+    // vars. `--env KEY=VALUE` (repeatable) and the `APSE_PROFILE_ENV`
+    // variable (same `KEY=VALUE`-per-line shape) layer on top of the
+    // profile's `[env]`: the sanctioned channel for a caller that
+    // must hand a variable over (the integration suite's probe
+    // harness, a wrapper script). A malformed entry is a hard error —
+    // the same stance as a malformed profile.
+    let mut extra_env: std::collections::BTreeMap<String, String> =
+        std::collections::BTreeMap::new();
+    if let Some(blob) = std::env::var("APSE_PROFILE_ENV")
+        .ok()
+        .filter(|s| !s.is_empty())
+    {
+        for line in blob.lines() {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let (k, v) = line.split_once('=').with_context(|| {
+                format!("APSE_PROFILE_ENV: malformed entry {line:?} (want KEY=VALUE)")
+            })?;
+            extra_env.insert(k.trim().to_string(), v.to_string());
+        }
+    }
+    for entry in &args.env {
+        let (k, v) = entry
+            .split_once('=')
+            .with_context(|| format!("--env: malformed entry {entry:?} (want KEY=VALUE)"))?;
+        extra_env.insert(k.trim().to_string(), v.to_string());
+    }
+    for (k, v) in extra_env {
+        profile.env.insert(k, v);
+    }
     let gpu = if args.gpu {
         true
     } else if args.no_gpu {

@@ -1958,3 +1958,22 @@ write-up.
     you assumed.
     — *the pdeathsig shim carry, 2026-12-21; `src/sandbox/mounts.rs`,
     `selinux/apse.cil`, decision #69.*
+
+138. **`env_clear` + an allow-list base breaks every test harness that
+    handed the app its variables through the launcher's environment.**
+    The S5 fix (the app's environment is the *whole* environment: a
+    curated allow-list base + the profile's `[env]` + the apse-set
+    vars, `env_clear`ed at the exec) is correct for the product, but
+    the integration suite's python probes read their own variables
+    (`APSE_TEST_INST`, `PROBE_PORT`) with `os.environ[...]` — and those
+    used to arrive by inheritance. The fix is not to weaken S5 for the
+    tests: the probes' variables now travel through the *sanctioned*
+    channel (`APSE_PROFILE_ENV` / `--env KEY=VALUE`, layered onto the
+    profile's `[env]`), which is exactly the path a real caller uses to
+    hand a variable over. Durable rule: when a confinement change
+    narrows what reaches the sandboxed process, audit the test harness
+    and any wrapper scripts for variables they assumed would ride
+    along — and route them through the new sanctioned channel, never
+    through a hole in the confinement.
+    — *the S5 env allow-list, 2026-12-21; `src/sandbox/mod.rs`,
+    `src/main.rs`, `tests/sandbox_integration.rs`.*

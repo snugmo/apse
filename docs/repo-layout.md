@@ -252,7 +252,11 @@ things are**; behavior lives in README.md, decisions in PLAN.md.)*
   failed relabel leaves it at `s0`, logged) — sd-notify, #33)
 - `src/profile/` — per-app TOML profiles (`gpu`, `ro_binds`, `rw_binds`,
   `app_dir` (decision #63 — a standalone app dir rename-bound at
-  `/opt/apse/<app-id>`), `env`, …; `deny_unknown_fields`; the app's
+  `/opt/apse/<app-id>`), `env` (the app's **whole** environment —
+  `exec_app` `env_clear`s and `app_env` builds a curated allow-list
+  base from the session env, layers `env` on top, then the apse-set
+  vars; `inherit_env` (default `true`) opts the base out — security
+  review S5), …; `deny_unknown_fields`; the app's
   home is always the private per-(app, instance) tree — #43/#44,
   #68) — plus the
   optional **global** `~/.config/apse/config.toml` (`Config`, decision

@@ -332,6 +332,17 @@ pub(crate) struct RunArgs {
     /// (the binary not relabeled to `apse_exec_t`)
     #[arg(long)]
     pub(crate) no_selinux: bool,
+    /// Extra environment variables for the app, each as `KEY=VALUE`
+    /// (repeatable). Layered on top of the profile's `[env]` — the
+    /// sanctioned channel for an app's environment now that apse
+    /// `env_clear`s before the exec (security review S5): a variable
+    /// the launcher exported no longer reaches the app by mere
+    /// inheritance, so a caller that needs to hand one over (the
+    /// integration suite's probe harness, a wrapper script) names it
+    /// here. An `APSE_PROFILE_ENV` environment variable of the same
+    /// `KEY=VALUE`-per-line shape is honoured as well.
+    #[arg(long = "env", value_name = "KEY=VALUE")]
+    pub(crate) env: Vec<String>,
     /// Command and its arguments, run inside the sandbox
     /// (everything after `--`; e.g. `apse run -- /bin/sh -c 'id'`)
     #[arg(trailing_var_arg = true, required = true)]
@@ -442,6 +453,7 @@ impl ShellArgs {
             machine_id: self.machine_id,
             keyring: self.keyring,
             no_selinux: self.no_selinux,
+            env: Vec::new(),
             // The payload belongs to `shell_command`, not here.
             command: Vec::new(),
         }

@@ -7,8 +7,8 @@ fixed (`6bd9ca0`), S13 fixed (`bbd2093`), S16 fixed (a) (`56cccde` (a)
 and `5a3c0d5` (b)), S17 fixed (`73afba7`, proposal C —
 quality-sweep-B #3), S18 fixed (scoped, same commit), S19 fixed part 1
 (`4f3c932` state tree, `99d19a1` relabel, `f73c7b6` collision
-backstop — parts 2 and 3 remain), S4 fixed (`bc1b811`); S5
-deferred (needs more careful handling); the rest remain.**
+backstop — parts 2 and 3 remain), S4 fixed (`bc1b811`), S5 fixed
+(`87904dd`); the rest remain.**
 Started 2026-12-18 as a
 static review (the container it ran in has no compositor, no session bus
 and a read-only cgroupfs, so `apse run` cannot start there). Continues in a
@@ -39,10 +39,10 @@ Related: `docs/quality-sweep-2026-12-b.md` (#1 is S1 below; #2 is S12;
 
 | Asset | Mount ns / chroot | Landlock | Supervisor | SELinux (confined only) | Known bypasses |
 |---|---|---|---|---|---|
-| Real `$HOME` docs | absent from rootfs | no grant | **none for reads** (S14) | no file read on `user_home_t` ✔ | S1, S2, S3, S4 (inherited fd), S9 |
-| `~/.ssh` | absent | no grant | none for reads | no read on `ssh_home_t` ✔ | as above; `SSH_AUTH_SOCK` in env (S5) |
+| Real `$HOME` docs | absent from rootfs | no grant | **none for reads** (S14) | no file read on `user_home_t` ✔ | S1, S2, S3, S9 (S4 ✔, S5 ✔) |
+| `~/.ssh` | absent | no grant | none for reads | no read on `ssh_home_t` ✔ | as above (`SSH_AUTH_SOCK` in env: S5 ✔) |
 | Another app's state | absent | no grant | none for reads | per-(app, instance) tree at the instance's MCS pair (S19 part 1 ✔) | S12 removes mount + Landlock at once |
-| Host session bus / Secret Service | socket absent | no pathname-connect mediation (Landlock ≤ V6) | AF_UNIX check, racy (S15) | — | S2 (dbus-proxy pass-through), S4 + S15 chain |
+| Host session bus / Secret Service | socket absent | no pathname-connect mediation (Landlock ≤ V6) | AF_UNIX check, racy (S15) | — | S2 (dbus-proxy pass-through), S15 (S4 ✔ killed the dir-fd half) |
 | Other apps' clipboard/screen | — | — | — | — | S6 ✔, S7 ✔, S8 ✔ (deny-set; Xwayland's untagged connection still open — S9) |
 
 Landlock itself held up: filesystem rules use `HardRequirement` (no silent
@@ -142,7 +142,7 @@ asserts the sweep kills it and spares stdio. Live on the enforcing VM:
 a parent-planted non-CLOEXEC fd pair never reaches the app —
 `ls -l /proc/self/fd` shows only 0/1/2 — and zero AVCs from the run.)*
 
-### S5 — The app inherits the whole host environment — ✔ code
+### S5 — The app inherits the whole host environment — ✔ code — **fixed** (`87904dd`)
 `exec_app` uses `Command` without `env_clear`; `app_env`
 (`src/sandbox/mod.rs:1493`) only *adds* variables. Tokens and API keys
 exported in a shell rc or the systemd user manager, `SSH_AUTH_SOCK`,
@@ -150,6 +150,27 @@ exported in a shell rc or the systemd user manager, `SSH_AUTH_SOCK`,
 **Fix:** start from an allow-list (`PATH`, `LANG`/`LC_*`, `TERM`, `HOME`,
 `USER`, display vars, the XDG vars apse sets) plus the profile's `env`.
 **Live:** `apse run -- env` from a normal session.
+*(Fixed in `87904dd`: the app's environment is now the **whole**
+environment — `exec_app` `env_clear`s first. `app_env` builds a
+curated allow-list base carried from the session environment
+(`PATH`, `LANG`/`LC_*`/`LANGUAGE`, `TERM`, `HOME`/`USER`/`LOGNAME`/
+`SHELL`, the XDG set), layers the profile's `env` on top (a user
+override wins), then adds the apse-set vars (XDG_RUNTIME_DIR,
+WAYLAND_DISPLAY, the Vulkan pair, DBUS_SESSION_BUS_ADDRESS,
+LD_PRELOAD) last so neither clobbers them. A new profile field
+`inherit_env` (default `true`) opts the base out entirely — the app's
+env is then the profile's `env` + the apse-set vars only. A caller
+that must hand a variable over (the integration suite's probe harness,
+a wrapper script) uses the sanctioned channel: `--env KEY=VALUE`
+(repeatable) or the `APSE_PROFILE_ENV` variable (same shape); a
+malformed entry is a hard error, the same stance as a malformed
+profile. Unit tests in `src/sandbox/mod.rs` cover the allow-list, the
+profile layering and the opt-out; the integration suite's probes now
+take their variables through `APSE_PROFILE_ENV`. Live on the enforcing
+VM: a launcher exporting `SSH_AUTH_SOCK`/`KRB5CCNAME`/`GITHUB_TOKEN`/
+a fake secret — none reach the app; `apse run -- env` shows only the
+allow-list base + the apse-set vars; the profile `[env]`, `--env` and
+`APSE_PROFILE_ENV` channels all work; zero AVCs from the runs.)*
 
 ### S6 — Clipboard: the default gives any focused sandboxed app the clipboard — ✔ code *(fixed `a91d7ed`)*
 `ClipboardPolicy::Allow` is the default (`src/proxy/clipboard.rs:53-60`);
