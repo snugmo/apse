@@ -174,18 +174,25 @@ things are**; behavior lives in README.md, decisions in PLAN.md.)*
   (`bprm->secureexec`: setuid/setgid/caps or a *denied* `noatsecure`;
   `commit_creds` on an actual credential change); `PR_GET_PDEATHSIG`
   writes the value to the `arg2` pointer) and `ensure_shim` (the
-  on-demand-compiled `LD_PRELOAD` `.so` whose constructor re-arms the
-  signal after an exec; in confined mode it also relabels the `.so` to
-  the module's `apse_shim_t` — a 7.2 `PROT_EXEC` mapping needs
+  `LD_PRELOAD` `.so` whose constructor re-arms the signal after an exec
+  — a **build-time artifact**, decision #69: `build.rs` compiles it from
+  `shim/pdeathsig-restore.c` at apse's build time and the bytes are
+  embedded with `include_bytes!`, so a run never invokes a compiler and
+  a cc-less host (a stock Fedora Sway Atomic desktop) still gets the
+  belt. `ensure_shim` writes the embedded bytes into
+  `$XDG_RUNTIME_DIR/apse/` — the **parent** of the instance dirs, the
+  arm-socket location class, unreachable by the sandbox — **never
+  reusing** an existing file, via a temp name + `rename(2)` for atomic
+  publish (the S1 shim-plant fix); in confined mode it relabels the
+  `.so` to the module's `apse_shim_t` — a 7.2 `PROT_EXEC` mapping needs
   `file:execute`, which the confined consumers hold only on that type,
-  LESSONS #41 — and runs the `cc` under a *pinned* exec context, so the
-  vforked compiler stays `apse_t` instead of the module's
-  `typetransition` dragging it into `apse_app_t`, LESSONS #42; the xattr
-  paths go over as `CString` — a raw Rust byte buffer is not
-  NUL-terminated and the kernel reads past it (LESSONS #43); the file is
-  signal-suffixed, `pdeathsig-restore-<sig>.so`, so `SIGUSR1` (the run
-  pipeline) and `SIGTERM` (the satellite) don't collide in the shared
-  per-instance runtime dir)
+  LESSONS #41 — and the xattr paths go over as `CString` (LESSONS #43).
+  The app's copy is bound into the sandbox at a dedicated read-only
+  path `/run/apse-shim/pdeathsig-restore-<sig>.so` (outside the
+  RW-granted instance dir; Landlock `Read`-only grant — the second
+  layer behind the module's no-write grant on `apse_shim_t`); the file
+  is signal-suffixed, `pdeathsig-restore-<sig>.so`, so `SIGUSR1` (the
+  run pipeline) and `SIGTERM` (the satellite) don't collide)
 - `src/wayland/` — the tagged Wayland socket for the `run` pipeline:
   `listener` (socket activation / `--listen`), `roundtrip` (bounded
   sync), `context` (the `wp_security_context_v1` exchange)
@@ -410,6 +417,18 @@ things are**; behavior lives in README.md, decisions in PLAN.md.)*
   `apse_shim_t`, the `xserver_t` fix, the per-instance MCS categories,
   `;` line comments) and `README.md` (the design: what the MCS actually
   isolates, the enforcing-mode tuning history)
+- `build.rs` — the build script: compiles the `pdeathsig` restore shim
+  (decision #69) from `shim/pdeathsig-restore.c` into `OUT_DIR`
+  (`shim-<sig>.so`, one per signal — SIGUSR1, SIGTERM), embedded by
+  `src/pdeathsig.rs` with `include_bytes!`. A build host without a C
+  compiler degrades to empty stubs (the documented pre-exec-belt-only
+  fallback), never a build failure. No `.so` is committed — the source
+  is the artifact's single source of truth.
+- `shim/pdeathsig-restore.c` — the pdeathsig shim's C source (decision
+  #69): a five-line `prctl(PR_SET_PDEATHSIG, @SIGNAL@)` constructor,
+  compiled to an `LD_PRELOAD` `.so` at apse's build time. `@SIGNAL@` is
+  the one build-time substitution (the signal number — the only
+  system-specific value; everything else is glibc-ABI-stable).
 - `PLAN.md` — rework plan: architecture, decisions log, phase/task list
 - `LESSONS.md` — a short, living record of hard-won lessons from past
   work; add a line whenever a change teaches something durable, and

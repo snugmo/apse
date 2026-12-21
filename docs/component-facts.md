@@ -184,6 +184,22 @@ pending canonicalization; when editing one, update the other.)*
   MCS pair with the app — the `podman exec` analog, the "agent harness /
   sidecar beside the main app" use case. The `run` and `shell` bodies
   share one pipeline (`run_sandbox` in `src/main.rs`).
+- **The pdeathsig shim is a build-time artifact (decision #69, S1):**
+  the `LD_PRELOAD` `.so` that re-arms `PR_SET_PDEATHSIG` after the
+  SID-changing exec is compiled by `build.rs` at apse's build time
+  (from `shim/pdeathsig-restore.c`) and embedded with `include_bytes!`
+  — a run never invokes a compiler, so a cc-less host (a stock Fedora
+  Sway Atomic desktop) still gets the belt. `ensure_shim` writes the
+  embedded bytes into `$XDG_RUNTIME_DIR/apse/` (the parent of the
+  instance dirs — the arm-socket location class, unreachable by the
+  sandbox), **never reusing** an existing file, via a temp name +
+  `rename(2)` for atomic publish (the S1 shim-plant fix: an app that
+  plants a `.so` is overwritten, not loaded). The app's copy is bound
+  into the sandbox at a dedicated read-only path
+  `/run/apse-shim/pdeathsig-restore-<sig>.so` (outside the
+  RW-granted instance dir; Landlock `Read`-only grant — the second
+  layer behind the module's no-write grant on `apse_shim_t`). No
+  committed `.so`, ever.
 - The signalfd loops (the proxy relay and the phase-7.2/7.3 satellites;
   the broker has none — it is a `poll(2)` main loop) block **every** signal except the
   seven kernel-generated fatal faults. The mask must be built from
