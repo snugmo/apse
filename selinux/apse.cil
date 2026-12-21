@@ -678,6 +678,12 @@
 ; Without these two grants the scratch leaks (EACCES, field-verified
 ; 2026-12-18 on the enforcing dev VM).
 (allow apse_t tmp_t (chr_file (getattr unlink)))
+; the same teardown class on the `/var/tmp` scratch's `user_tmp_t`
+; default (the scratch lives under `/var/tmp/.apse/`, whose default
+; label is `user_tmp_t` — LESSONS #125's field finding applied to
+; the newer scratch location; found by the 2026-12-21 confined
+; decision-#69 run).
+(allow apse_t user_tmp_t (chr_file (getattr unlink)))
 ; task 8.10: A generates the per-instance /etc files (the
 ; `create` of the O_CREAT open and the `write` of the O_WRONLY|
 ; O_TRUNC one — truncation is checked as `write`, the kernel
@@ -994,7 +1000,15 @@
 ; (LESSONS #53), so the `file_type (filesystem (mount))` rule above
 ; never reaches `fs_t`; the explicit mount grant is needed. (The
 ; `getattr` is the mount's superblock stat.)
-(allow apse_t fs_t (filesystem (getattr mount)))
+; `unmount`: the S17 root swap's second half (`detach_old_root`)
+; `umount2(MNT_DETACH)`es the **old root** — the host's root fs, whose
+; superblock carries `fs_t`. Same `fs_t`-is-not-`file_type` gap as
+; the fonts-overlay mount above (LESSONS #53): the attribute rule
+; `file_type (filesystem (unmount))` never reaches `fs_t`, so the
+; detach is denied — and it is on the run's critical path (B bails
+; when the detach fails), so the gap is real under enforcing. Found
+; by the 2026-12-21 confined decision-#69 verification run.
+(allow apse_t fs_t (filesystem (getattr mount unmount)))
 ; the shim compile's PATH walk (decision #42): S's `cc` vfork
 ; and the exec that follows it inherit the session's PATH,
 ; whose home entry (`~/.local/bin` — `home_bin_t`) the walk
@@ -1140,7 +1154,14 @@
 ; in the per-instance runtime dir (`user_tmp_t`) and `rename`s it
 ; into place. Found by the 2026-12-17 confined Firefox run (the
 ; `#2e7` rename denial against `user_tmp_t`).
-(allow apse_t user_tmp_t (file (append create getattr ioctl open read write unlink rename link relabelfrom)))
+; `setattr`: the rootfs build's `std::fs::copy` of the carried
+; pdeathsig shim into the `/var/tmp` scratch (`{scratch}/shim/` —
+; `user_tmp_t` by the scratch's parent default) fchmods the
+; destination (decision #69's carry), and the carry relabels that
+; copy to `apse_shim_t` so the bound inode presents the shim type
+; to the sandbox. Found by the first confined decision-#69 run
+; (2026-12-21, the `file user_tmp_t setattr` AVC on the copy).
+(allow apse_t user_tmp_t (file (append create getattr ioctl open read write unlink rename link relabelfrom setattr)))
 (allow apse_t user_tmp_t (sock_file (create getattr open read write unlink setattr)))
 ; the relay receives the compositor's shm fds (the XKB keymap file,
 ; clipboard buffers) over SCM_RIGHTS — the receive-side `fd:use`
@@ -1160,9 +1181,20 @@
 ; without any fs type, would carry `unlabeled_t`; kept for that).
 ; The teardown sweep unlinks the `.so` (it keeps its label until
 ; then).
-(allow apse_t apse_shim_t (file (getattr relabelto unlink)))
+; decision #69: the supervisor (apse_t) reads the shim to carry it
+; into the sandbox (the rootfs build's scratch copy) — apse's own
+; artifact type, so the read is legitimate. The app (apse_app_t) and
+; the host X server (xserver_t) keep only execute/map/open/read (no
+; write); the write side stays with apse_t's relabelto.
+(allow apse_t apse_shim_t (file (getattr relabelto unlink read open)))
 (allow apse_shim_t tmpfs_t (filesystem (associate)))
 (allow apse_shim_t unlabeled_t (filesystem (associate)))
+; the scratch copy of the shim (decision #69's carry) is relabelled
+; to this type on `/var/tmp`, whose superblock carries `fs_t` (the
+; root fs) — the same associate shape as the tmpfs pair above
+; (found by the 2026-12-21 confined decision-#69 run: the AVC's
+; tcontext was `fs_t`, not the `var_t` of the containing dir).
+(allow apse_shim_t fs_t (filesystem (associate)))
 ; decision #47: the `x/` subdir (see the `apse_xsocket_t` type
 ; comment). The satellite creates it (the named filetrans above
 ; labels the fresh inode), chmods it, creates the X socket in
