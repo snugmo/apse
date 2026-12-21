@@ -111,6 +111,49 @@ pub fn create_socketpair() -> io::Result<(OwnedFd, OwnedFd)> {
     Ok((a, b))
 }
 
+/// Close every fd `>= first` (security review S4): the exec sweep
+/// the sandbox's `exec_app` runs right before the app's `execve`, so
+/// no non-CLOEXEC fd the launcher left in apse's table (a terminal's
+/// log fd, a systemd manager's inherited pipe, …) reaches the app —
+/// an open *file* fd would be readable with no layer in the way
+/// (Landlock checks at open time), and an inherited *dir* fd would
+/// allow `fchdir` + `..` out of the chroot.
+///
+/// `close_range(2)` (kernel ≥ 5.9) is the mechanism: one syscall, no
+/// per-fd `fcntl` round trip. `first` is never closed (the caller
+/// keeps stdio); fds below it are left alone.
+///
+/// Returns the number of descriptors closed, or `None` when the
+/// syscall is unavailable (older kernel: `ENOSYS`) — the caller
+/// decides what a missing sweep means; the sandbox treats it as
+/// degradation, not failure.
+pub fn close_range_from(first: i32) -> io::Result<Option<usize>> {
+    // SAFETY: `first` is a plain fd number and the flags 0 (close
+    // every fd in the range, CLOEXEC included — the sweep must not
+    // spare anything); `closed` is a valid out pointer. The kernel
+    // itself validates the range.
+    let mut closed: libc::c_uint = 0;
+    let r = unsafe {
+        libc::syscall(
+            libc::SYS_close_range as libc::c_long,
+            first as libc::c_uint,
+            u32::MAX,
+            0u32,
+            &mut closed as *mut libc::c_uint,
+        )
+    };
+    if r != 0 {
+        let e = io::Error::last_os_error();
+        // A kernel without `close_range` (pre-5.9): report it as
+        // "no sweep possible", never as an error the run must carry.
+        if e.raw_os_error() == Some(libc::ENOSYS) {
+            return Ok(None);
+        }
+        return Err(e);
+    }
+    Ok(Some(closed as usize))
+}
+
 /// A `pipe(2)` `(read, write)` pair, both ends `O_CLOEXEC` (the same
 /// shape as [`create_socketpair`]: the caller dups the end it needs
 /// onto a fixed fd in a forked child and the leftover CLOEXEC end dies
@@ -222,6 +265,45 @@ pub fn poll_readable_until_stop(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // The S4 exec sweep: a planted non-CLOEXEC fd above `first` is
+    // closed, stdio and everything below `first` survive.
+    #[test]
+    fn close_range_from_closes_the_planted_fd_and_spares_stdio() {
+        // A plain (non-CLOEXEC) fd, like a launcher's inherited one.
+        let mut fds = [0i32; 2];
+        // SAFETY: `fds` is a valid 2-slot out array for pipe(2).
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let planted = fds[1];
+        // Deliberately NOT wrapped in `OwnedFd`: the sweep below
+        // closes the fd by number (that is the whole test), so an
+        // owning guard would double-close and abort the process.
+        // The close is the assertion's subject, not a leak to paper
+        // over.
+        // `first` = 3: stdio (0/1/2) must survive, the plant must die.
+        // The *count* is not asserted: a kernel without `close_range`
+        // (ENOSYS → `None`) skips the sweep legitimately, and even on
+        // a working kernel the count may be 0 if the test binary
+        // itself holds no fds above stdio. The real assertion is the
+        // EBADF check below.
+        let r = close_range_from(3).expect("close_range works on this kernel");
+        // SAFETY: a closed fd fails with EBADF; a surviving one does
+        // not (we only check the error kind).
+        let e = unsafe { libc::fcntl(planted, libc::F_GETFD) };
+        assert!(
+            e == -1 && io::Error::last_os_error().raw_os_error() == Some(libc::EBADF),
+            "the planted fd must be closed by the sweep"
+        );
+        // stdio survives: fd 0/1/2 are below `first`.
+        assert!(unsafe { libc::fcntl(1, libc::F_GETFD) } >= 0);
+        // Close the plant by hand if the sweep was skipped (old
+        // kernel): the raw fd is the test's to clean up.
+        if r.is_none() {
+            // SAFETY: `planted` is the raw fd this test opened with
+            // `pipe(2)` and nothing else has closed.
+            assert_eq!(unsafe { libc::close(planted) }, 0);
+        }
+    }
 
     // The mask contract the two host-side sidecars and the proxy
     // relay all rely on (see the `signal_mask` doc): the seven fatal

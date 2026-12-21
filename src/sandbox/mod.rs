@@ -819,6 +819,26 @@ fn b_branch(state: RunState) -> ! {
         let e = std::io::Error::last_os_error();
         warn!("B: re-arming the pdeathsig failed: {e}");
     }
+    // Security review S4: the fd sweep — close every fd `>= 3` right
+    // before the exec, so no non-CLOEXEC descriptor the launcher left
+    // in apse's table (a terminal's log fd, a systemd manager's
+    // inherited pipe) reaches the app. The two handoff fds (`pw`,
+    // `ar`) are `O_CLOEXEC` and were dropped above; stdio (0/1/2) is
+    // the app's and stays. The sweep runs after the floors are
+    // installed — `close_range` is not trapped by the seccomp-notify
+    // filter (only `openat`/AF_UNIX are), and a pre-floor sweep would
+    // close the very fds the handoff verification needs. A missing
+    // sweep (a pre-5.9 kernel without `close_range`) or a failing one
+    // only warns: the run degrades to the pre-S4 behavior, the floors
+    // still hold.
+    match apse::fds::close_range_from(3) {
+        Ok(Some(n)) => log::debug!("B: fd sweep closed {n} descriptor(s) before exec"),
+        Ok(None) => warn!(
+            "B: close_range is unavailable on this kernel; the app may \
+             inherit non-CLOEXEC descriptors (security review S4)"
+        ),
+        Err(e) => warn!("B: the pre-exec fd sweep failed ({e}); continuing without it"),
+    }
     let mut env = app_env(state.config, &state.runtime_dir, &state.vulkan_icds);
     if state.shim.is_some() {
         // The shim (decision #69): the sandbox sees it at the

@@ -7,8 +7,8 @@ fixed (`6bd9ca0`), S13 fixed (`bbd2093`), S16 fixed (a) (`56cccde` (a)
 and `5a3c0d5` (b)), S17 fixed (`73afba7`, proposal C —
 quality-sweep-B #3), S18 fixed (scoped, same commit), S19 fixed part 1
 (`4f3c932` state tree, `99d19a1` relabel, `f73c7b6` collision
-backstop — parts 2 and 3 remain); S4, S5 deferred
-(need more careful handling); the rest remain.**
+backstop — parts 2 and 3 remain), S4 fixed (`bc1b811`); S5
+deferred (needs more careful handling); the rest remain.**
 Started 2026-12-18 as a
 static review (the container it ran in has no compositor, no session bus
 and a read-only cgroupfs, so `apse run` cannot start there). Continues in a
@@ -117,7 +117,7 @@ Without TIOCSTI, escape-sequence/answerback tricks remain. **Fix:**
 seccomp filter is the structural fix; `setsid` changes session semantics
 and needs more careful testing.)*
 
-### S4 — No fd sweep before exec — ✔ code, live for real launchers
+### S4 — No fd sweep before exec — ✔ code, live — **fixed** (`bc1b811`)
 `exec_app` (`src/sandbox/mod.rs:1530`) has no `close_range`/CLOEXEC sweep;
 any non-CLOEXEC fd apse inherits reaches the app. An open *file* fd is
 readable with no layer in the way (Landlock checks at open time). An
@@ -127,6 +127,20 @@ denies opens), and from there a relative pathname `connect()` to e.g.
 `close_range(3, ~0U, 0)` in B right before exec. **Live:**
 `ls -l /proc/self/fd` when launched from sway's `exec`, a terminal, a
 systemd unit, and a launcher like fuzzel/wofi.
+*(Fixed in `bc1b811`: `apse::fds::close_range_from(3)` — a raw
+`close_range(2)` syscall (kernel ≥ 5.9), called in `b_branch` right
+after the pdeathsig arm and before `app_env`/`exec_app`, so stdio
+(0/1/2) survives and every descriptor ≥ 3 (CLOEXEC or not) dies at
+the exec. Placement is after the seccomp-notify filter and the
+Landlock floors are installed (`close_range` is not trapped — only
+`openat`/`AF_UNIX` are), after the handoff ack (decision #26), and
+after the handoff fds (`pw`, `ar`) were dropped — both were
+`O_CLOEXEC` anyway. A pre-5.9 kernel returns `ENOSYS`: the run logs a
+warn and continues without the sweep (graceful degradation, not
+failure). Unit test in `src/fds.rs` plants a non-CLOEXEC pipe fd and
+asserts the sweep kills it and spares stdio. Live on the enforcing VM:
+a parent-planted non-CLOEXEC fd pair never reaches the app —
+`ls -l /proc/self/fd` shows only 0/1/2 — and zero AVCs from the run.)*
 
 ### S5 — The app inherits the whole host environment — ✔ code
 `exec_app` uses `Command` without `env_clear`; `app_env`
