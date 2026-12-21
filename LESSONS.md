@@ -1918,3 +1918,25 @@ write-up.
     equivalence with a parse test — do not flatten.
     — *`apse shell`, 2026-12-20; `src/cli.rs` (`ShellArgs`,
     `shell_flags_match_run_defaults`).*
+136. **A `LD_PRELOAD` shim compiled on demand is a plant surface — and
+    a cc-less host silently loses the belt.** The pdeathsig restore shim
+    (decision #42/#37) was compiled at run time into the per-instance
+    runtime dir, which the sandbox bind-carries read-write: an app could
+    plant a `.so` there and the *host* Xwayland sidecar would
+    `LD_PRELOAD` it (S1 — code exec on the host, full user privileges).
+    Even without the plant, a stock Fedora Sway Atomic desktop has no
+    `cc`, so the compile failed and the post-exec belt degraded silently
+    (a SIGKILL'd supervisor would leave its child behind). Fix (decision
+    #69): compile the shim at **apse's build time** (`build.rs` + the C
+    source in the repo), embed the bytes with `include_bytes!`, and
+    write them never-reused into `$XDG_RUNTIME_DIR/apse/` — the parent
+    of the instance dirs, the arm-socket location class, unreachable by
+    the sandbox. The app's copy is bound into the sandbox at a dedicated
+    read-only path (`/run/apse-shim/...`, outside the RW-granted
+    instance dir) with a Landlock `Read`-only grant. Durable rule: a
+    security-relevant artifact that a sandboxed process could *write*
+    must not be produced by a run-time compiler writing into a
+    sandbox-reachable dir — build it at build time, write it into a dir
+    the sandbox cannot reach, and never reuse an existing file.
+    — *the pdeathsig shim, 2026-12-21; `build.rs`, `src/pdeathsig.rs`,
+    decision #69.*
