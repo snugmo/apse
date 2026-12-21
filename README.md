@@ -111,9 +111,9 @@ assembles:
    dir, decision #28) — the only place outside the new root. It carries
    the pieces the rebuild would destroy — the `/dev` nodes, the
    `sys/devices`, `sys/class` and `sys/dev` trees, the per-instance runtime dir
-   (item 6), and the per-instance state tree (item 8) — out to the side
-   first; the per-instance `etc/` files (item 9) are written into the
-   runtime dir here.
+   (item 6), the per-instance state tree (item 8), and the
+   pdeathsig shim (item 10c) — out to the side first; the per-instance
+   `etc/` files (item 9) are written into the runtime dir here.
 2. The **new root**: a fresh tmpfs (mode `755`) on the scratch's
    `root/` dir, with a skeleton of the standard top-level dirs
    (`usr`, `etc`, `opt`, `proc`, `dev`, `sys`, `run`, `tmp`, `var`,
@@ -221,6 +221,17 @@ assembles:
     `/usr/local/share/apse/apps` (the system tier) — configurable via
     `app_dir_tiers` in `~/.config/apse/config.toml`. So an app
     extracted to the convention needs **no `app_dir` at all**.
+10c. The **pdeathsig shim** (decision #69): the `LD_PRELOAD` `.so` that
+    re-arms the parent-death signal after the SID-changing exec (the
+    kernel clears it on any confined exec). Its bytes are compiled at
+    **apse's build time** and embedded — a run never invokes a compiler,
+    so a cc-less host (a stock Fedora Sway Atomic desktop) still gets
+    the belt. The source of truth is `$XDG_RUNTIME_DIR/apse/` (the
+    parent of the instance dirs — unreachable by the sandbox, so an
+    app cannot plant a shim there); the build binds it into the sandbox
+    at a dedicated **read-only** path `/run/apse-shim/pdeathsig-restore-10.so`
+    (outside the read-write-granted instance dir; Landlock grants it
+    `Read` only). The app's `LD_PRELOAD` names that path.
 11. **The swap**: `A` `chdir`s into the new root and `pivot_root`s on
     it (the old root is moved aside, **not yet detached**); `B` — PID 1
     of the new pid ns — mounts the fresh namespaced `/proc` over the
@@ -244,9 +255,11 @@ the whitelist root — the usrmerge names are redundant with `/` but
 harmless: the rules are inode-based), and on `/opt` when the layout
 gives it its own tree (item 3's lstat rule) or the run has a resolved
 app dir (item 10b — the app reads its code from `/opt/apse/<app-id>`);
-**read-write** on `/dev`, `/tmp`, the per-instance dir, and `$HOME`; the
-profile's `ro_binds` (read), `rw_binds` (read-write), `unix_sockets`
-(connect). The host netns stays shared by default (`--network=none` adds
+**read-write** on `/dev`, `/tmp`, the per-instance dir, and `$HOME`;
+**read** on the pdeathsig shim's dedicated path (item 10c — outside the
+read-write-granted instance dir, so the app can map it but not write
+it); the profile's `ro_binds` (read), `rw_binds` (read-write),
+`unix_sockets` (connect). The host netns stays shared by default (`--network=none` adds
 `block_network()`); **signal mode** `isolated` (the app may only signal
 itself and its descendants — Landlock V6) or `all`; **IPC mode** `shm`
 (POSIX shared memory only) or `full`. Applied in three stages pre-exec
