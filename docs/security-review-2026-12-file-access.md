@@ -1,9 +1,10 @@
 # Security review — reaching the user's files from inside the sandbox
 
-**Status: open — S2 fixed (`20adf53`), S3 fixed (`bbd2093`), S6 fixed
-(`a91d7ed`), S7 fixed (`c4818e2`), S8 fixed (`40b842b`), S12 fixed
-(`6bd9ca0`), S13 fixed (`bbd2093`), S16 fixed (a) (`56cccde` (a) and
-`5a3c0d5` (b)), S17 fixed (`73afba7`, proposal C —
+**Status: open — S1 fixed (`dccb22d`, decision #69 — the shim is a
+build-time artifact), S2 fixed (`20adf53`), S3 fixed (`bbd2093`), S6
+fixed (`a91d7ed`), S7 fixed (`c4818e2`), S8 fixed (`40b842b`), S12
+fixed (`6bd9ca0`), S13 fixed (`bbd2093`), S16 fixed (a) (`56cccde` (a)
+and `5a3c0d5` (b)), S17 fixed (`73afba7`, proposal C —
 quality-sweep-B #3), S18 fixed (scoped, same commit), S19 fixed part 1
 (`4f3c932` state tree, `99d19a1` relabel, `f73c7b6` collision
 backstop — parts 2 and 3 remain); S4, S5 deferred
@@ -51,7 +52,7 @@ abstract-socket scope, Truncate and IoctlDev degrade on old kernels.
 
 ## Critical / high
 
-### S1 — App can plant the pdeathsig shim that host Xwayland preloads (code exec on host) — ✔ code
+### S1 — App can plant the pdeathsig shim that host Xwayland preloads (code exec on host) — ✔ code — **fixed** (`dccb22d`, decision #69)
 `src/pdeathsig.rs:83` reuses an existing `pdeathsig-restore-15.so` in
 `$XDG_RUNTIME_DIR/apse/<app>-<inst>/`; that host dir is bind-carried into
 the sandbox read-write (`src/sandbox/mounts.rs:914` → `:1228`, Landlock RW
@@ -68,6 +69,23 @@ cannot reach (`$XDG_RUNTIME_DIR/apse/`, or the `/var/tmp/.apse/<inst>`
 scratch) with `O_NOFOLLOW`, or embed the shim at build time. **Live:**
 from inside, `cc -shared -fPIC -o $XDG_RUNTIME_DIR/pdeathsig-restore-15.so`
 a constructor that writes a marker file, then restart the xwayland sidecar.
+
+**Status (2026-12-21).** Fixed by decision #69 (`dccb22d`): the shim is
+now a **build-time artifact** — compiled by `build.rs` at apse's build
+time and embedded with `include_bytes!`, so a run never invokes a
+compiler and there is nothing to plant. `ensure_shim` writes the
+embedded bytes into `$XDG_RUNTIME_DIR/apse/` (the parent of the
+instance dirs — the arm-socket location class, unreachable by the
+sandbox), **never reusing** an existing file, via a temp name +
+`rename(2)` for atomic publish; a planted file is overwritten, not
+loaded. The app's copy is bound into the sandbox at a dedicated
+read-only path (`/run/apse-shim/...`, outside the RW-granted instance
+dir) with a Landlock `Read`-only grant — the second layer behind the
+module's no-write grant on `apse_shim_t`. This also closes the
+cc-less-host functional gap (a stock Fedora Sway Atomic desktop has no
+`cc`, so the belt used to degrade silently; now it is baked in). No
+committed `.so` — the C source stays in the repo (`shim/pdeathsig-restore.c`),
+the artifact is produced fresh per build and per arch.
 
 ### S2 — `apse dbus-proxy` defaults to a full pass-through of the host session bus — ✔ code — **fixed**
 `src/dbus_proxy.rs:125-139`: `--filter` is only passed when rules exist;

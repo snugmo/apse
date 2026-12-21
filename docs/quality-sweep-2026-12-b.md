@@ -1,8 +1,9 @@
 # Quality sweep B — December 2026
 
 **Status: open — the security-relevant and correctness findings are
-fixed; what remains is #1 (the shim-plant escape — architectural) and
-the cleanup/test-hygiene items.** Fixed so far (2026-12-18/20): #2, #3
+fixed; what remains is the cleanup/test-hygiene items.** Fixed so far
+(2026-12-18/21): #1 (the shim-plant escape — `dccb22d`, decision #69:
+the shim is a build-time artifact), #2, #3
 (proposal C — the split `pivot_root` swap + the userns-deny seccomp
 filter, `73afba7`), #4, #5, #6, #7, #8 (re-verified: it was NOT actually
 fixed), #9 (both halves), #10, #11, #12, #13, #14,
@@ -14,7 +15,8 @@ pre-exec `/dev/null` detach clobbering the spec stdio fds), #16, #17, #18 (the t
 (the duplication — all but the two fake-compositor state structs,
 which are a false abstraction), #25's forked-helper halves, and the
 whole Nits section including the keyringd teardown-sleep bullet
-(this round). **Open:** #1 (the shim-plant escape — architectural). A
+(this round). **Open:** the cleanup/test-hygiene items (#1, the
+shim-plant escape, is fixed — `dccb22d`). A
 second sweep, run the evening of 2026-12-18 after the morning sweep
 (`docs/quality-sweep-2026-12.md`)
 and the 6.5.9 work landed. Same shape: four parallel read-only review
@@ -42,7 +44,13 @@ verify before fixing.
 ## Security-relevant
 
 1. **✔ `src/pdeathsig.rs:83`, `src/xwayland.rs:323` — the app can plant
-   the shim that host Xwayland `LD_PRELOAD`s (sandbox escape).**
+   the shim that host Xwayland `LD_PRELOAD`s (sandbox escape).** *(fixed
+   in `dccb22d` — decision #69: the shim is a build-time artifact,
+   embedded bytes written never-reused into `$XDG_RUNTIME_DIR/apse/`,
+   the arm-socket location class; the app's copy is bound at a
+   dedicated read-only `/run/apse-shim/...` path with a Landlock
+   `Read`-only grant. See `docs/security-review-2026-12-file-access.md`
+   S1 for the full write-up.)*
    `ensure_shim` reuses any existing `pdeathsig-restore-<sig>.so` in the
    per-instance runtime dir `$XDG_RUNTIME_DIR/apse/<app>-<inst>/` (and in
    confined mode relabels it to `apse_shim_t`). That same host dir is
@@ -464,7 +472,8 @@ teardown-sleep bullet fixed this round — see below)*
 
 ## Suggested triage order
 
-1. #1 (shim plant — an escape), #2 (`..` app id), #8 (supervisor stops).
+1. ~~#1 (shim plant — an escape)~~ *(fixed — `dccb22d`, decision #69)*,
+   #2 (`..` app id), #8 (supervisor stops).
 2. ~~#3 (`pivot_root` or deny `CLONE_NEWUSER`)~~ *(done — proposal C)*,
    #4 (`--focus` trust), #5/#6 (audit escaping, memfd classification).
 3. #9–#13 (copy-out gate and relay robustness), #14–#18.
