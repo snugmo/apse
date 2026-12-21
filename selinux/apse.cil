@@ -464,8 +464,12 @@
 ; shape as the `apse_shim_t` rule above — see it for why
 ; deliberately no `read`/`execute`): the auth file is unlinked,
 ; the socket is `apse_t`-labeled (the kernel's graft) and is
-; swept by the run teardown, not the user.
-(allow unconfined_t apse_xsocket_t (dir (getattr open read search rmdir)))
+; swept by the run teardown, not the user. `remove_name` +
+; `write` on the dir are the unlink-of-a-socket-*inside*-it
+; checks (the 2026-12-21 field run: a stale `xwayland.sock`
+; survived a user `rm -rf` — `unlink` on the sock_file is not
+; enough without the parent dir's `remove_name`/`write`).
+(allow unconfined_t apse_xsocket_t (dir (getattr open read search remove_name write rmdir)))
 (allow unconfined_t apse_xsocket_t (file (getattr unlink)))
 (allow unconfined_t apse_xsocket_t (sock_file (unlink)))
 ; the user can signal the sandboxed app's host-visible process
