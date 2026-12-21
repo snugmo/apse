@@ -1940,3 +1940,21 @@ write-up.
     the sandbox cannot reach, and never reuse an existing file.
     — *the pdeathsig shim, 2026-12-21; `build.rs`, `src/pdeathsig.rs`,
     decision #69.*
+137. **A bind shares the *source's* inode — so a copied bind source must
+    be relabelled to match, or the confined consumer cannot map it.** The
+    decision-#69 shim carry copies the host `.so` into the `/var/tmp`
+    scratch and `MS_BIND`s the copy into the sandbox. A plain bind
+    shares the *copy's* inode, so the label the sandbox's loader sees is
+    the copy's default `user_tmp_t` — not `apse_shim_t` — and the
+    confined app's `file:execute` grant (only on `apse_shim_t`, LESSONS
+    #41) never matched. The live enforcing run exposed it only after
+    the copy itself failed on a missing `setattr` (`std::fs::copy`
+    fchmods the destination) — two denials, one root cause: the carry's
+    copy is a *new* inode whose label must be set deliberately. Durable
+    rule: when a rootfs build carries a file by copy+bind, relabel the
+    copy to the label the confined consumer's grant keys on, and grant
+    the copy's own write path (`setattr`, the `associate` of the scratch
+    fs) — a fresh inode inherits neither the source's label nor a grant
+    you assumed.
+    — *the pdeathsig shim carry, 2026-12-21; `src/sandbox/mounts.rs`,
+    `selinux/apse.cil`, decision #69.*
