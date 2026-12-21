@@ -22,152 +22,127 @@
 //!
 //! * **pre-exec**: set the signal after the fork, before the exec (the fork
 //!   reset makes this the only way to arm it);
-//! * **post-exec (the shim)**: a small on-demand-compiled `LD_PRELOAD` `.so`
-//!   whose constructor re-arms the signal after the transition. `prctl(2)` is
-//!   not trapped by the sandbox's seccomp-notify filter, so the constructor is
-//!   safe under it; the loader's `openat` of the `.so` *is* trapped but
-//!   permitted (the file sits in the app's own writable runtime dir). In
-//!   confined mode the `.so` is relabelled to the module's `apse_shim_t` and
-//!   the on-demand `cc` runs under a pinned exec context — see
-//!   `selinux/README.md` (LESSONS #41–43).
+//! * **post-exec (the shim)**: a small `LD_PRELOAD` `.so` whose ELF
+//!   constructor re-arms the signal after the transition. The `.so` is
+//!   compiled at **apse's build time** (`build.rs` + the C source in
+//!   `shim/pdeathsig-restore.c`) and the bytes are embedded with
+//!   `include_bytes!` — a run never invokes a compiler, so a host
+//!   without one (a stock Fedora Sway Atomic desktop) still gets the
+//!   belt (decision #69). `prctl(2)` is not trapped by the sandbox's
+//!   seccomp-notify filter, so the constructor is safe under it; the
+//!   loader's `openat` of the `.so` *is* trapped but permitted. In
+//!   confined mode the `.so` is relabelled to the module's
+//!   `apse_shim_t` — see `selinux/README.md` (LESSONS #41–43).
 //!
-//! A failed shim build (no `cc` on the host) degrades to the pre-exec belt
-//! alone: the protected process then runs without the post-exec backstop, and
-//! a supervisor that dies with a cleared belt leaves it behind until something
-//! else kills it (the same degradation decision #37 documents for the
-//! `Xwayland` satellite).
+//! A host whose build host had no C compiler produces empty stub
+//! artifacts; `ensure_shim` then degrades to the pre-exec belt alone
+//! (the protected process runs without the post-exec backstop, and a
+//! supervisor that dies with a cleared belt leaves it behind until
+//! something else kills it — the same degradation decision #37
+//! documents for the `Xwayland` satellite).
 
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 
-pub(crate) fn shim_src(sig: i32) -> String {
-    format!(
-        r#"
-#define _GNU_SOURCE
-#include <signal.h>
-#include <sys/prctl.h>
-__attribute__((constructor)) static void apse_restore_pdeathsig(void) {{
-    prctl(PR_SET_PDEATHSIG, {sig});
-}}
-"#
-    )
+/// The embedded shim bytes, compiled by `build.rs` (decision #69).
+/// An empty slice means the build host had no C compiler — the
+/// runtime degrades to the pre-exec belt alone.
+const SHIM_USR1: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shim-10.so"));
+const SHIM_TERM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shim-15.so"));
+
+/// The embedded shim bytes for `sig` (numeric signal number), or
+/// `None` when the build produced no real artifact (no C compiler on
+/// the build host — see `build.rs`).
+fn embedded_shim(sig: i32) -> Option<&'static [u8]> {
+    let bytes = match sig {
+        10 => SHIM_USR1,
+        15 => SHIM_TERM,
+        _ => return None,
+    };
+    if bytes.is_empty() { None } else { Some(bytes) }
 }
 
-/// Compile (or reuse) the pdeathsig-restore shim in `dir` for
-/// `sig` (numeric signal number).
+/// The directory the pdeathsig shim is written to: the **parent** of
+/// the per-instance runtime dirs (`$XDG_RUNTIME_DIR/apse/`), the same
+/// location class as the arm socket (decision #6.5.9) — a dir the
+/// sandbox never sees (the instance dir is bind-carried into the
+/// sandbox read-write; the parent is not), so an app cannot plant a
+/// shim there (decision #69 / S1). Same resolution as
+/// `sandbox::mounts::instance_runtime_dir`'s parent (the
+/// `/run/user/<uid>` fallback).
+pub fn shim_dir() -> Option<std::path::PathBuf> {
+    let xdg = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            let uid = nix::unistd::getuid().as_raw();
+            std::path::PathBuf::from(format!("/run/user/{uid}"))
+        });
+    Some(xdg.join("apse"))
+}
+
+/// Write the embedded pdeathsig-restore shim for `sig` into `dir`,
+/// **never reusing** an existing file (decision #69 — the S1
+/// shim-plant fix).
 ///
-/// The object is named `pdeathsig-restore-<sig>.so`: the
-/// per-instance runtime dir is shared by the `run` pipeline
-/// (`SIGUSR1`) and the satellites (`SIGTERM`), and
-/// `ensure_shim` reuses whatever file is already there — so
-/// different signals must not collide on one name.
+/// The object is named `pdeathsig-restore-<sig>.so`. It is written
+/// via a unique temp name + `rename(2)` (atomic publish — a host
+/// consumer never sees a partial or a swapped-in file), and any
+/// pre-existing file is replaced, never trusted: an app that plants
+/// one is overwritten, not loaded.
 ///
-/// In confined mode the `.so` is (re)labeled to the module's
-/// `apse_shim_t` type after compilation — and on the reuse
-/// path, when a file left by an older build does not carry it yet
-/// (see the module docs for why a confined consumer cannot map a
-/// mislabeled `.so`).
+/// In confined mode the `.so` is relabelled to the module's
+/// `apse_shim_t` type (a confined consumer cannot map a mislabeled
+/// `.so` — LESSONS #41).
 ///
-/// In confined mode the `cc` spawn additionally runs under a
-/// pinned exec context (`pin_self_exec_context` /
-/// `clear_exec_context` below): the compiler is vforked from
-/// this process and shares its cred, and the module's
-/// `typetransition` rules would otherwise carry it into
-/// `apse_app_t` (see those functions for why that matters).
-///
-/// Returns the `.so` path, or `None` (with a warning) when no
-/// compiler is available (see the module docs for the
+/// Returns the `.so` path, or `None` when no embedded artifact exists
+/// (the build host had no C compiler — see the module docs for the
 /// degradation).
 pub fn ensure_shim(dir: &str, sig: i32) -> Option<PathBuf> {
+    let bytes = embedded_shim(sig)?;
     let dir = std::path::Path::new(dir);
-    let so = dir.join(format!("pdeathsig-restore-{sig}.so"));
-    if so.exists() {
-        relabel_if_needed(&so);
-        return Some(so);
-    }
-    let c = dir.join(format!("pdeathsig-restore-{sig}.c"));
-    if std::fs::write(&c, shim_src(sig)).is_err() {
-        eprintln!("apse: warning: could not write the pdeathsig-restore shim source {c:?}");
+    // The shim dir (`$XDG_RUNTIME_DIR/apse/`) may not exist yet — a
+    // fresh host, or the first run before any instance dir is made.
+    // Create it (owner-only: it holds the shims every instance maps).
+    if let Err(e) = std::fs::create_dir_all(dir) {
+        eprintln!(
+            "apse: warning: could not create the pdeathsig shim dir {}: {e}",
+            dir.display()
+        );
         return None;
     }
-    pin_self_exec_context();
-    let compiled = match std::process::Command::new("cc")
-        .arg("-shared")
-        .arg("-fPIC")
-        .arg("-o")
-        .arg(&so)
-        .arg(&c)
-        .status()
-    {
-        Ok(s) if s.success() => true,
-        _ => {
-            eprintln!(
-                "apse: warning: could not compile the pdeathsig-restore shim {c:?}; \
-                 a SIGKILL'd supervisor would leave its child behind"
-            );
-            false
-        }
-    };
-    clear_exec_context();
-    if !compiled {
+    // Owner-only, like the arm socket's dir and the instance dir:
+    // the shims are apse's own artifacts, no other user may read or
+    // replace them. Best-effort (a pre-existing dir keeps its mode).
+    let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    let so = dir.join(format!("pdeathsig-restore-{sig}.so"));
+    // A unique temp name in the same dir, so the `rename` is atomic
+    // and a concurrent reader never sees a partial file.
+    let tmp = dir.join(format!(
+        ".pdeathsig-restore-{sig}.{}.tmp",
+        std::process::id()
+    ));
+    if std::fs::write(&tmp, bytes).is_err() {
+        eprintln!(
+            "apse: warning: could not write the pdeathsig-restore shim {}",
+            tmp.display()
+        );
+        return None;
+    }
+    if let Err(e) = std::fs::rename(&tmp, &so) {
+        let _ = std::fs::remove_file(&tmp);
+        eprintln!(
+            "apse: warning: could not publish the pdeathsig-restore shim {}: {e}",
+            so.display()
+        );
         return None;
     }
     relabel_if_needed(&so);
     Some(so)
 }
 
-/// Write the current process's own context into the one-shot exec
-/// context (`/proc/self/attr/exec`), so that a child which `exec`s
-/// out of this process's *shared cred* — the `cc` below, vforked by
-/// the std `Command` — lands in **exactly this** context. The
-/// explicit context bypasses the module's `typetransition` rules
-/// (`apse_t + bin_t:process` → `apse_app_t` would otherwise
-/// carry the compiler into the app domain, which lacks the
-/// `tmp_t` dir/file grants for its temp files — a hard failure when
-/// the CWD is not a writable `user_tmp_t` dir, and denials even
-/// when it is) — and because the old and new SID are identical,
-/// `check_nnp_nosuid` (`security/selinux/hooks.c`) takes its
-/// `new_crsec->sid == old_crsec->sid` fast path: no `noatsecure`,
-/// no NNP/NOSUID checks at all.
-///
-/// The write is *one-shot per cred*: the consuming child's `exec`
-/// copies the cred (`bprm_set_creds`) and zeroes its own copy of
-/// `exec_sid`, while this process's cred keeps the pending SID
-/// until `clear_exec_context` — so the two are always paired.
-fn pin_self_exec_context() {
-    if !crate::mcs::is_confined() {
-        return;
-    }
-    let cur = match std::fs::read_to_string("/proc/self/attr/current") {
-        Ok(c) => c.trim().to_string(),
-        Err(_) => return, // no readable current context; nothing to pin
-    };
-    if std::fs::write("/proc/self/attr/exec", &cur).is_err() {
-        eprintln!(
-            "apse: warning: could not pin the exec context before the shim compile \
-             ({cur:?}); the compiler may transition into apse_app_t (the module's \
-             typetransition) and hit temp-file denials"
-        );
-    }
-}
-
-/// Clear the one-shot exec context pending on this process's cred
-/// (an empty `attr/exec` write zeroes `exec_sid` — the 7.2 setattr
-/// path treats a zero-length value as "no context"), so that
-/// children forked *later* (the S→A→B pipeline, the satellite
-/// processes) do not inherit a stale one: if their own
-/// `attr/exec` write ever fails, a stale pending context would
-/// make them `exec` into *this* context instead of the module's
-/// `typetransition` target.
-fn clear_exec_context() {
-    if !crate::mcs::is_confined() {
-        return;
-    }
-    let _ = std::fs::write("/proc/self/attr/exec", "");
-}
-
 /// The SELinux context the shim `.so` must carry for a confined
 /// consumer to map it: the module's `apse_shim_t` type at level
-/// `s0` (objects created in the instance dir take the parent's low
+/// `s0` (objects created in the runtime parent take the parent's low
 /// level, and `s0` is dominated by every `s0:cN`, so every
 /// instance's consumers can map it).
 fn shim_context() -> Option<String> {

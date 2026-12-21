@@ -174,6 +174,20 @@ pub(crate) fn capability_set(
             .allow_path("/run/host", AccessMode::Read)
             .context("granting /run/host (the user-fonts overlay)")?;
     }
+    // The pdeathsig shim (decision #69): bound into the sandbox at
+    // the dedicated read-only path `/run/apse-shim/...`, **outside**
+    // the RW-granted instance dir, so the app's loader can map it
+    // but cannot write it. The grant is `Read` only — the second
+    // layer behind the module's no-write grant on `apse_shim_t`
+    // (confined mode). Keyed on `shim_target_exists` so S (no such
+    // path) skips it and B (post-build) grants it — the same
+    // skip-consistency shape as the fonts/resolv guards above; an
+    // unconditional grant would hard-error on S's missing path.
+    if mounts::shim_target_exists(libc::SIGUSR1) {
+        caps = caps
+            .allow_file(mounts::sandbox_shim_target(libc::SIGUSR1), AccessMode::Read)
+            .context("granting read access to the pdeathsig shim")?;
+    }
     // The per-instance /run dir (the tagged Wayland socket's home —
     // Phase 5), and its socket subtree.
     caps = caps

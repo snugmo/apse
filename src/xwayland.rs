@@ -317,9 +317,22 @@ pub fn run(cfg: Config) -> Result<()> {
     let listen_fd = listen.as_fd().as_raw_fd();
     let df_child_fd = df_child.as_fd().as_raw_fd();
 
-    // The pdeathsig-restore shim (decision #37; see
-    // `crate::pdeathsig`), if it builds.
-    let shim = crate::pdeathsig::ensure_shim(&dir, libc::SIGTERM);
+    // The pdeathsig-restore shim (decision #37 / #69; see
+    // `crate::pdeathsig`), if the build embedded one. It goes into
+    // `$XDG_RUNTIME_DIR/apse/` (the parent of the instance dir —
+    // decision #69 / S1: a dir the sandbox never sees, so the host
+    // X server never loads an app-planted `.so`). Xwayland runs on
+    // the host, so it resolves the host path directly.
+    let shim = match crate::pdeathsig::shim_dir() {
+        Some(shim_dir) => {
+            let shim_dir_s = shim_dir.to_string_lossy().into_owned();
+            crate::pdeathsig::ensure_shim(&shim_dir_s, libc::SIGTERM)
+        }
+        None => {
+            log::warn!("no runtime dir for the pdeathsig shim; the post-exec belt is unavailable");
+            None
+        }
+    };
 
     let argv = xwayland_argv(&cfg, &auth);
     let wl_display = wayland_display(&cfg)?;

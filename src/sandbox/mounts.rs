@@ -886,12 +886,19 @@ pub(crate) fn build_rootfs(cfg: &SandboxConfig, app_dir: Option<&str>) -> Result
     // 1) Scratch: carry out of the tree what must survive the
     //    swap (after it, the scratch is under the old root —
     //    out of the app's reach).
+    // The pdeathsig shim (decision #69): the host file in
+    // `$XDG_RUNTIME_DIR/apse/`, carried into the scratch and bound
+    // into the sandbox at a dedicated read-only path (see
+    // `bind_shim`). `None` when the run has no shim (unconfined, or
+    // the build embedded no artifact).
+    let shim = shim_host_path(cfg);
     scratch_and_carry(
         cfg,
         &scratch,
         &host_runtime,
         &state_root,
         machine_id.as_deref(),
+        shim.as_deref(),
     )?;
     // 2) The new root: a fresh tmpfs with the static skeleton.
     new_root(&root, &home)?;
@@ -910,6 +917,15 @@ pub(crate) fn build_rootfs(cfg: &SandboxConfig, app_dir: Option<&str>) -> Result
     rebuild_dev(&root, &scratch, cfg.gpu)?;
     rebuild_sys(&root, &scratch)?;
     rebuild_run(&root, &scratch, uid, &inst_name, cfg.keyring)?;
+    // The pdeathsig shim (decision #69): bound into the sandbox at a
+    // dedicated read-only path (`/run/apse-shim/...`), **outside** the
+    // RW-granted instance dir, so the app's loader can map it but the
+    // instance-dir RW grant does not cover it (the Landlock floor
+    // grants it `Read` only — see `policy.rs`). Only when the run has
+    // a shim.
+    if let Some(shim) = &shim {
+        bind_shim(&root, &scratch, shim)?;
+    }
     rebuild_tmp(&root, &cfg.profile)?;
     // 5) The app's home and XDG dirs (decision #43): the
     //    state tree bound over the standard locations.
@@ -970,6 +986,7 @@ fn scratch_and_carry(
     host_runtime: &str,
     state_root: &str,
     machine_id: Option<&str>,
+    shim: Option<&str>,
 ) -> Result<()> {
     // 1) Scratch: carry out of the tree what must survive the
     //    swap. It lives on `/var/tmp` — a plain rootfs directory
@@ -991,6 +1008,26 @@ fn scratch_and_carry(
         format!("{scratch}/state"),
     ] {
         std::fs::create_dir_all(&d).with_context(|| format!("creating the scratch dir {d}"))?;
+    }
+    // The pdeathsig shim (decision #69): carried into the scratch so
+    // the rootfs build can bind it into the sandbox at a dedicated
+    // read-only path (`bind_shim`). The source is the host file in
+    // `$XDG_RUNTIME_DIR/apse/` (written by `ensure_shim` before the
+    // fork); a plain `MS_BIND` shares the dentry, so the file the
+    // build binds is the one `ensure_shim` wrote. Only when the run
+    // has a shim (confined mode with an embedded artifact).
+    if let Some(shim) = shim {
+        std::fs::create_dir_all(format!("{scratch}/shim"))
+            .with_context(|| format!("creating the scratch dir {scratch}/shim"))?;
+        let src = std::path::Path::new(shim);
+        let tgt = format!(
+            "{scratch}/shim/{}",
+            src.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("shim.so")
+        );
+        std::fs::copy(src, &tgt)
+            .with_context(|| format!("copying the pdeathsig shim {shim} into the scratch"))?;
     }
     // Other users must not walk the scratch on the host: it carries
     // the per-instance runtime dir (the home of the tagged Wayland
@@ -1382,6 +1419,93 @@ fn rebuild_run(root: &str, scratch: &str, uid: u32, inst_name: &str, keyring: bo
                 .context("binding the bus socket dir into the sandbox")?;
         }
     }
+    Ok(())
+}
+
+/// The host path of the pdeathsig shim for this run, or `None` when
+/// the run has no shim (unconfined, or the build embedded no
+/// artifact). The shim lives in `$XDG_RUNTIME_DIR/apse/` (decision
+/// #69), written by `ensure_shim` before the fork; this resolves the
+/// same path the satellite/run pipeline wrote it to.
+fn shim_host_path(_cfg: &SandboxConfig) -> Option<String> {
+    if !apse::mcs::is_confined() {
+        return None;
+    }
+    // The run pipeline's shim is SIGUSR1 (decision #42); the
+    // xwayland satellite's is SIGTERM, but the satellite runs on the
+    // host and does not need a sandbox bind.
+    let sig = libc::SIGUSR1;
+    let dir = apse::pdeathsig::shim_dir()?;
+    let so = dir.join(format!("pdeathsig-restore-{sig}.so"));
+    if !so.exists() {
+        return None;
+    }
+    Some(so.to_string_lossy().into_owned())
+}
+
+/// The sandbox-absolute path the pdeathsig shim is bound to (the
+/// same string `policy.rs`'s read grant and the app's `LD_PRELOAD`
+/// key on). Deliberately **outside** the per-instance runtime dir
+/// (which is RW-granted): a dedicated `/run/apse-shim/` dir, the
+/// decision-#61 DNS-bind shape — a fresh path under the new root's
+/// `/run`, created here, bound from the scratch carry.
+pub(crate) fn sandbox_shim_target(sig: i32) -> String {
+    format!("/run/apse-shim/pdeathsig-restore-{sig}.so")
+}
+
+/// Whether the pdeathsig shim is bound into the sandbox at
+/// [`sandbox_shim_target`] **in the current view** — the guard
+/// `policy::capability_set`'s read grant keys on (the same shape as
+/// [`user_fonts_target_exists`]): S (host root) has no such path —
+/// false; B (after the build) has it — true when the bind ran. The
+/// grant must not hard-error on a missing path, so the condition
+/// guarantees it. Only ever present in confined mode (the shim is
+/// written only then).
+pub(crate) fn shim_target_exists(sig: i32) -> bool {
+    Path::new(&sandbox_shim_target(sig)).exists()
+}
+
+/// Bind the carried pdeathsig shim into the sandbox at
+/// [`sandbox_shim_target`]. The source is the scratch copy (the
+/// carry); the target is a fresh path under the new root's `/run`
+/// (created here, like the DNS bind's target). A plain `MS_BIND`
+/// shares the dentry, so the bound file is the one `ensure_shim`
+/// wrote — read-only to the app via the Landlock `Read` grant (the
+/// instance-dir RW grant does not cover `/run/apse-shim/`) and, in
+/// confined mode, by the module's no-write grant on `apse_shim_t`.
+fn bind_shim(root: &str, scratch: &str, shim: &str) -> Result<()> {
+    let src_name = std::path::Path::new(shim)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("shim.so");
+    let src = format!("{scratch}/shim/{src_name}");
+    if !Path::new(&src).exists() {
+        bail!(
+            "the shim bind's source {src} is missing: scratch_and_carry \
+             must stage it before the build"
+        );
+    }
+    // The signal number is in the file name (`pdeathsig-restore-<sig>.so`).
+    let sig: i32 = src_name
+        .trim_start_matches("pdeathsig-restore-")
+        .trim_end_matches(".so")
+        .parse()
+        .with_context(|| format!("parsing the signal number from {src_name}"))?;
+    let tgt = format!("{root}{}", sandbox_shim_target(sig));
+    if let Some(dir) = Path::new(&tgt).parent() {
+        std::fs::create_dir_all(dir)
+            .with_context(|| format!("creating {:?} (the shim bind's dir)", dir))?;
+    }
+    // `mount(2)` needs an existing target dentry — create the file first.
+    std::fs::File::create(&tgt).with_context(|| format!("creating the shim bind target {tgt}"))?;
+    let canon = |p: &str| -> String {
+        std::fs::canonicalize(p)
+            .unwrap_or_else(|_| Path::new(p).to_path_buf())
+            .to_string_lossy()
+            .into_owned()
+    };
+    mount(&canon(&src), &canon(&tgt), "none", libc::MS_BIND, "")
+        .with_context(|| format!("binding {tgt} (the pdeathsig shim)"))?;
     Ok(())
 }
 

@@ -320,21 +320,34 @@ fn build_run_state<'a>(command: &'a [OsString], config: &'a SandboxConfig) -> Re
     // root-owned). Lands in the state tree's `config/` subdir, so A's
     // carry + step 5 bind it in; must run before the fork.
     mounts::write_fontconfig_hook(config)?;
-    // decision #42: the pdeathsig-restore shim (B's post-exec
-    // re-arm; see `apse::pdeathsig`), built here — before any
-    // fork — into the instance runtime dir, which the rootfs carry
-    // brings into the sandbox at `sandbox_runtime` (defined below).
-    // Only in confined mode: a confined exec changes the process's
-    // SID, and the kernel unconditionally clears pdeathsig on any
-    // SID change (`selinux_bprm_committing_creds`,
+    // decision #42 / #69: the pdeathsig-restore shim (B's post-exec
+    // re-arm; see `apse::pdeathsig`), written here — before any
+    // fork — into the **parent** of the instance runtime dir
+    // (`$XDG_RUNTIME_DIR/apse/`, the same location class as the arm
+    // socket), which the sandbox never sees: the instance dir is
+    // bind-carried into the sandbox read-write, the parent is not.
+    // The bytes are embedded at build time (decision #69), so no
+    // compiler runs here; a host whose build had no C compiler gets
+    // no artifact and degrades to the pre-exec belt alone. Only in
+    // confined mode: a confined exec changes the process's SID, and
+    // the kernel unconditionally clears pdeathsig on any SID change
+    // (`selinux_bprm_committing_creds`,
     // `security/selinux/hooks.c:2545`); unconfined, the pre-exec
     // setting below already survives the exec, and there is no
-    // reason to put an `LD_PRELOAD` in front of the app. A failed
-    // build (or relabel) degrades to the pre-exec belt alone
-    // (logged in `ensure_shim`) — an app's launch must never
-    // depend on the shim existing.
+    // reason to put an `LD_PRELOAD` in front of the app.
     let shim = if apse::mcs::is_confined() {
-        apse::pdeathsig::ensure_shim(&runtime_dir, libc::SIGUSR1)
+        match apse::pdeathsig::shim_dir() {
+            Some(shim_dir) => {
+                let dir_s = shim_dir.to_string_lossy().into_owned();
+                apse::pdeathsig::ensure_shim(&dir_s, libc::SIGUSR1)
+            }
+            None => {
+                log::warn!(
+                    "no runtime dir for the pdeathsig shim; the post-exec belt is unavailable"
+                );
+                None
+            }
+        }
     } else {
         None
     };
@@ -368,7 +381,7 @@ fn build_run_state<'a>(command: &'a [OsString], config: &'a SandboxConfig) -> Re
                 // a concurrent sidecar that created the same dir
                 // loses nothing either way.
                 if !runtime_dir_preexisting {
-                    remove_owned_runtime_dir(&runtime_dir, shim.as_deref(), spec.listen.as_deref());
+                    remove_owned_runtime_dir(&runtime_dir, spec.listen.as_deref());
                 }
                 return Err(e).context("creating the tagged Wayland socket");
             }
@@ -807,10 +820,14 @@ fn b_branch(state: RunState) -> ! {
         warn!("B: re-arming the pdeathsig failed: {e}");
     }
     let mut env = app_env(state.config, &state.runtime_dir, &state.vulkan_icds);
-    if let Some(shim) = &state.shim {
-        let shim_in = std::path::Path::new(&state.sandbox_runtime)
-            .join(shim.file_name().expect("the shim path has a file name"));
-        let shim_s = shim_in.to_string_lossy().into_owned();
+    if state.shim.is_some() {
+        // The shim (decision #69): the sandbox sees it at the
+        // dedicated read-only path `/run/apse-shim/pdeathsig-restore-10.so`
+        // (bound in by `mounts::bind_shim`, outside the RW-granted
+        // instance dir). The app's loader maps it from there; the
+        // Landlock floor grants it `Read` only, and in confined mode
+        // the module grants no write on `apse_shim_t`.
+        let shim_s = mounts::sandbox_shim_target(libc::SIGUSR1);
         // Append, never clobber: a profile may set
         // its own LD_PRELOAD.
         if let Some(existing) = env.get("LD_PRELOAD").cloned() {
@@ -1137,21 +1154,23 @@ fn remove_runtime_dir(dir: &str, own_tagged: Option<&str>) {
 
 /// Best-effort removal of an instance runtime dir **this run
 /// created** — the pre-fork failure path (decision #49). Removes
-/// only what this run can have put in it: its pdeathsig-restore
-/// shim files and the `--listen`'s intermediate subdirectories —
-/// then `rmdir`s the dir itself.
+/// only what this run can have put in it: the `--listen`'s
+/// intermediate subdirectories — then `rmdir`s the dir itself.
+/// (The pdeathsig shim is no longer here: decision #69 moved it to
+/// `$XDG_RUNTIME_DIR/apse/`, shared and never reused, so a run must
+/// not remove it.)
 ///
 /// It never sweeps shared state, and the non-destroying form covers
 /// the one race — a sidecar creating the *same* dir concurrently:
 /// its files are untouched by our by-name removals, the `rmdir`
 /// fails `ENOTEMPTY`, and the dir survives (logged) until a later
 /// run's lazy teardown.
-fn remove_owned_runtime_dir(dir: &str, shim: Option<&std::path::Path>, listen: Option<&str>) {
-    if let Some(so) = shim {
-        // The `.so` and its source (same stem, `.c` extension).
-        let _ = std::fs::remove_file(so);
-        let _ = std::fs::remove_file(so.with_extension("c"));
-    }
+fn remove_owned_runtime_dir(dir: &str, listen: Option<&str>) {
+    // The pdeathsig shim is no longer this run's to clean up: it
+    // lives in `$XDG_RUNTIME_DIR/apse/` (decision #69), shared across
+    // instances and rewritten (never reused) by every run, so a run
+    // must not remove it — a concurrent instance's satellite or a
+    // later run may be about to map it.
     // The `listen`'s intermediate dirs between the instance dir
     // and the socket path. An absolute `listen` resolves outside
     // the instance dir: none of its parents are ever touched.
@@ -1721,24 +1740,14 @@ mod tests {
         let tmp = crate::testutil::TmpDir::new("runtime-owned");
         let inst = tmp.path().join("inst");
         std::fs::create_dir(&inst).unwrap();
-        // This run's shim (the confined-mode artifact of the
-        // pre-fork preparation).
-        let so = inst.join("pdeathsig-restore-10.so");
-        std::fs::write(&so, "x").unwrap();
-        std::fs::write(inst.join("pdeathsig-restore-10.c"), "x").unwrap();
         // A `listen` with a directory component: the intermediate
         // dir (the socket file itself is already unlinked by the
         // preparation's `inspect_err`).
         let sub = inst.join("sub");
         std::fs::create_dir(&sub).unwrap();
 
-        remove_owned_runtime_dir(inst.to_str().unwrap(), Some(so.as_path()), Some("sub/wl-x"));
+        remove_owned_runtime_dir(inst.to_str().unwrap(), Some("sub/wl-x"));
 
-        assert!(!so.exists(), "the run's shim .so must go");
-        assert!(
-            !inst.join("pdeathsig-restore-10.c").exists(),
-            "the run's shim source must go"
-        );
         assert!(!sub.exists(), "the empty intermediate dir must go");
         assert!(!inst.exists(), "the now-empty dir itself must go");
     }
@@ -1748,25 +1757,16 @@ mod tests {
         let tmp = crate::testutil::TmpDir::new("runtime-owned-race");
         let inst = tmp.path().join("inst");
         std::fs::create_dir(&inst).unwrap();
-        // This run's shim, and (the race) a sidecar that created
-        // the same dir concurrently: a live socket plus its own
-        // signal-suffixed shim.
-        let so = inst.join("pdeathsig-restore-10.so");
-        std::fs::write(&so, "x").unwrap();
+        // (The race) a sidecar that created the same dir
+        // concurrently: a live socket.
         let live = inst.join("wayland-1");
         let live_l = UnixListener::bind(&live).unwrap();
-        std::fs::write(inst.join("pdeathsig-restore-15.so"), "y").unwrap();
 
-        remove_owned_runtime_dir(inst.to_str().unwrap(), Some(so.as_path()), None);
+        remove_owned_runtime_dir(inst.to_str().unwrap(), None);
 
-        assert!(!so.exists(), "the run's own shim is removed");
         assert!(live.exists(), "a racing sidecar's live socket must survive");
         UnixStream::connect(&live)
             .unwrap_or_else(|e| panic!("the kept socket must still serve: {e}"));
-        assert!(
-            inst.join("pdeathsig-restore-15.so").exists(),
-            "a racing sidecar's shim (a different name) must survive"
-        );
         assert!(inst.exists(), "the dir must survive while its files remain");
         drop(live_l);
     }
@@ -1785,7 +1785,6 @@ mod tests {
 
         remove_owned_runtime_dir(
             inst.to_str().unwrap(),
-            None,
             Some(outside.join("wl-abs").to_str().unwrap()),
         );
 
