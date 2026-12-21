@@ -1013,9 +1013,15 @@ fn scratch_and_carry(
     // the rootfs build can bind it into the sandbox at a dedicated
     // read-only path (`bind_shim`). The source is the host file in
     // `$XDG_RUNTIME_DIR/apse/` (written by `ensure_shim` before the
-    // fork); a plain `MS_BIND` shares the dentry, so the file the
-    // build binds is the one `ensure_shim` wrote. Only when the run
-    // has a shim (confined mode with an embedded artifact).
+    // fork). The copy is relabelled to `apse_shim_t` afterwards:
+    // the bind shares the *copy's* inode, so the label the sandbox
+    // (and its loader) sees is this file's — the confined app's
+    // `file:execute` grant is only on `apse_shim_t` (LESSONS #41).
+    // A failed relabel only warns: the copy keeps its default
+    // `user_tmp_t` label and the app's loader cannot map it (the
+    // documented degradation — the post-exec belt is unavailable,
+    // the pre-exec belt still stands). Only when the run has a
+    // shim (confined mode with an embedded artifact).
     if let Some(shim) = shim {
         std::fs::create_dir_all(format!("{scratch}/shim"))
             .with_context(|| format!("creating the scratch dir {scratch}/shim"))?;
@@ -1028,6 +1034,20 @@ fn scratch_and_carry(
         );
         std::fs::copy(src, &tgt)
             .with_context(|| format!("copying the pdeathsig shim {shim} into the scratch"))?;
+        // The copy's label must match the source's (the host file is
+        // `apse_shim_t` in confined mode — `ensure_shim` relabels
+        // it); carry the *source's* label rather than hard-coding
+        // the type, so the two never diverge. Best-effort.
+        if let Some(label) = apse::mcs::path_label(src)
+            && let Err(e) = apse::mcs::set_path_label(Path::new(&tgt), &label)
+        {
+            log::warn!(
+                "could not label the shim copy {} as {label:?} ({e}); \
+                 the app cannot map it — the post-exec pdeathsig belt \
+                 is unavailable",
+                tgt
+            );
+        }
     }
     // Other users must not walk the scratch on the host: it carries
     // the per-instance runtime dir (the home of the tagged Wayland
